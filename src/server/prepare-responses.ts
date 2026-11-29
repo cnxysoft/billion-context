@@ -28,7 +28,7 @@ import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeq
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { compressBreakerArmed } from "../stream.js";
-import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, registerPendingDurability, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -42,7 +42,7 @@ import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
-import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js";
+import { estimateCoreMessages, estimateCoreMessagesUpper, estimateResponsesInputArrayTokens } from "../preflight.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
@@ -57,7 +57,7 @@ import { applyImageRescaleItems } from "../image-rescale.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrementalResponsesPrefixEntry, evictResponsesPrefixEntry, seedResponsesPrefixCache, setResponsesPrefixImageTotals, setResponsesPrefixPinCache, setResponsesPrefixUpperChars, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
+import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrementalResponsesPrefixEntry, evictResponsesPrefixEntry, seedResponsesPrefixCache, type ResponsesPrefixEntry, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressSeqs } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
@@ -97,7 +97,7 @@ export async function prepareResponses(
     decide?: DecideConfig,
     onIncomingImages?: (images: IncomingImageCandidate[]) => void,
     deferDurabilityIngest?: boolean,
-    prefixCache?: { hit?: ResponsesPrefixFastpathHit; seed?: ResponsesPrefixSeedContext },
+    prefixCache?: { hit?: ResponsesPrefixFastpathHit; seed?: ResponsesPrefixSeedContext; chainClean?: boolean },
 ): Promise<Prepared> {
     const tPrep0 = performance.now();
     const sessionId = session.id;
@@ -272,6 +272,10 @@ export async function prepareResponses(
     let pendingPrefixSeed: (() => void) | undefined;
     let pendingStage0Cursor: (() => void) | undefined;
     let pendingPinCache: Stage0PrefixPinCache | undefined;
+    let pendingImageTotals: { key: string; prior: number; nImages: number } | undefined;
+    let pendingUpperChars: number | undefined;
+    let pendingImageCandidates: IncomingImageCandidate[] | undefined;
+    let committedPrefixEntry: ResponsesPrefixEntry | null = null;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
     try {
@@ -329,7 +333,7 @@ export async function prepareResponses(
             ];
             log("info", `[${sessionId}] [responses-prefix-cache] HIT prefix=${fastpathHit.entry.prefixRawWireCount} tail=${fastpathHit.tailItems.length} sha256=${fastpathHit.sha256Ms}ms parse=${fastpathHit.parseMs}ms proj=${inc.projMs}ms`);
             if (Array.isArray(parsed.input) && !echoReplaced && compactionDropped === 0 && tailMarkerCarriers === 0 && !isCompactionTrigger && compactForm === undefined) {
-                commitIncrementalResponsesPrefixEntry({
+                committedPrefixEntry = commitIncrementalResponsesPrefixEntry({
                     sessionId,
                     hit: fastpathHit,
                     nextPostStripInput: parsed.input,
@@ -342,10 +346,16 @@ export async function prepareResponses(
                     nextMarkerCounts: markerCounts,
                     nextRawTextComparable: fastpathHit.entry.prefixRawTextComparable && isComparableWireHistory(fastpathHit.tailItems),
                     nextMayCarryImages: fastpathHit.entry.prefixMayCarryImages || bodyMightCarryImages(fastpathHit.tailJsonText, "responses"),
+                    nextChainClean: fastpathHit.entry.prefixChainClean === true && prefixCache?.chainClean === true,
+                    tailRawInputTokens: tailPostStrip !== undefined ? estimateResponsesInputArrayTokens(tailPostStrip) : undefined,
                 });
             }
         } else {
-            if (fastpathHit !== undefined) {
+            // Evict any stale entry for this session on a cold miss (or
+            // incremental fallback) so an unseeded edit/rewind can never leave
+            // a stale entry resident to be poisoned or falsely hit later (C1).
+            evictResponsesPrefixEntry(sessionId);
+            if (fastpathHit !== undefined && fastpathHit.entry.sessionId !== sessionId) {
                 evictResponsesPrefixEntry(fastpathHit.entry.sessionId);
             }
             canonicalSysDev = canonicalResponsesSystem(parsed);
@@ -378,7 +388,24 @@ export async function prepareResponses(
                     if (!args) return;
                     seedArgs = undefined;
                     const seeded = seedResponsesPrefixCache(args);
-                    if (seeded.seeded) {
+                    if (seeded.seeded && seeded.entry !== undefined) {
+                        if (pendingPinCache !== undefined) {
+                            pendingPinCache.prefixHash = seeded.entry.prefixHash;
+                            seeded.entry.prefixPinCache = pendingPinCache;
+                            pendingPinCache = undefined;
+                        }
+                        if (pendingImageTotals !== undefined) {
+                            seeded.entry.prefixImageTotals = pendingImageTotals;
+                            pendingImageTotals = undefined;
+                        }
+                        if (pendingUpperChars !== undefined) {
+                            seeded.entry.prefixUpperChars = pendingUpperChars;
+                            pendingUpperChars = undefined;
+                        }
+                        if (pendingImageCandidates !== undefined) {
+                            seeded.entry.prefixImageCandidates = pendingImageCandidates;
+                            pendingImageCandidates = undefined;
+                        }
                         log("info", `[${sessionId}] [responses-prefix-cache] SEED items=${args.seed.rawWireCount} bytes=${seeded.bytes} took=${seeded.tookMs}ms${deferDurabilityIngest === true ? " (deferred)" : ""}`);
                     }
                 };
@@ -392,7 +419,27 @@ export async function prepareResponses(
             }
         }
         tProjEnd = performance.now();
-        if (onIncomingImages) incomingImages = collectIncomingImageCandidates(projection.msgs);
+        if (onIncomingImages) {
+            if (inc !== null && fastpathHit !== undefined && fastpathHit.entry.prefixImageCandidates !== undefined) {
+                const tailCandidates = collectIncomingImageCandidates(inc.tailMsgs);
+                incomingImages = tailCandidates.length > 0
+                    ? fastpathHit.entry.prefixImageCandidates.concat(tailCandidates)
+                    : fastpathHit.entry.prefixImageCandidates;
+            } else {
+                incomingImages = collectIncomingImageCandidates(projection.msgs);
+            }
+            if (committedPrefixEntry !== null) {
+                committedPrefixEntry.prefixImageCandidates = incomingImages;
+            } else if (pendingPrefixSeed !== undefined) {
+                pendingImageCandidates = incomingImages;
+            }
+        } else {
+            if (committedPrefixEntry !== null) {
+                committedPrefixEntry.prefixImageCandidates = [];
+            } else if (pendingPrefixSeed !== undefined) {
+                pendingImageCandidates = [];
+            }
+        }
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
             const covered = coveredRealHistoryIds(session.state.blocks);
             const gap = foldCoverage(covered, projection.msgs.map(message => message.id));
@@ -440,6 +487,9 @@ export async function prepareResponses(
         // pluginLaneServerHistory gate); the pinned `msgs` flows through the
         // render below to the kernel/store. No double-pin.
         const pureAppendTail = inc !== null ? inc.tailMsgs.length : undefined;
+        const hitPinCache = fastpathHit !== undefined && fastpathHit.entry.sessionId === sessionId
+            ? fastpathHit.entry.prefixPinCache
+            : undefined;
         const s0 = runStage0({
             sessionId,
             lane: "responses",
@@ -455,14 +505,20 @@ export async function prepareResponses(
             // two cannot drift apart.
             convBound: session.metadata["egressAuthority"] === true ? (typeof session.metadata["pluginAgent"] === "string" && session.metadata["pluginAgent"] !== "") : undefined,
             pureAppendTail,
-            prefixPinCache: fastpathHit?.entry.sessionId === sessionId ? fastpathHit.entry.prefixPinCache : undefined,
-            onPrefixPinCache: (c) => {
-                pendingPinCache = c;
-                setResponsesPrefixPinCache(sessionId, c);
-            },
+            expectedPrefixHash: fastpathHit?.entry.prefixHash,
+            nextPrefixHash: committedPrefixEntry?.prefixHash ?? (pendingPrefixSeed !== undefined ? "__pending_seed__" : undefined),
+            prefixPinCache: hitPinCache,
+            canTakePinCacheOwnership: committedPrefixEntry !== null && fastpathHit?.entry.sessionId === sessionId,
             deferCursor: deferDurabilityIngest === true && !egressPlaneGateOn(),
             log,
         });
+        if (s0.nextPinCache !== undefined) {
+            if (committedPrefixEntry !== null) {
+                committedPrefixEntry.prefixPinCache = s0.nextPinCache;
+            } else if (pendingPrefixSeed !== undefined) {
+                pendingPinCache = s0.nextPinCache;
+            }
+        }
         if (s0.deferredCursor !== undefined) pendingStage0Cursor = s0.deferredCursor;
         if (s0.pinned !== null) {
             msgs = s0.pinned;
@@ -520,33 +576,38 @@ export async function prepareResponses(
             log("info", `[${sessionId}] input items: ${Array.isArray(parsed.input) ? parsed.input.map((i: ResponseInputItem) => i.type).join(",") : "(string)"}`);
         }
         const imgOrigin = billingUpstream ?? upstreamOrigin;
+        const billing = imageBillingFor(opts, imgOrigin);
+        const cap = imageTokenCapFor(opts, imgOrigin);
+        const imgKey = `${billing}:${cap ?? ""}`;
         let inboundImageReserve: number;
         if (inc !== null && fastpathHit !== undefined && tailPostStrip !== undefined) {
-            const billing = imageBillingFor(opts, imgOrigin);
-            const cap = imageTokenCapFor(opts, imgOrigin);
-            const imgKey = `${billing}:${cap ?? ""}`;
-            if (!fastpathHit.entry.prefixMayCarryImages && !bodyMightCarryImages(fastpathHit.tailJsonText, "responses")) {
-                inboundImageReserve = 0;
-                setResponsesPrefixImageTotals(sessionId, { key: imgKey, prior: 0, nImages: 0 });
-            } else {
-                let prefixTotals = fastpathHit.entry.prefixImageTotals;
-                if (!prefixTotals || prefixTotals.key !== imgKey) {
-                    const prefixBody = { input: fastpathHit.entry.prefixPostStripInput };
-                    const pPrior = imageTokensInParsedBody("responses", prefixBody, billing, cap);
-                    const pCount = pPrior > 0 ? countImagesInParsedBody("responses", prefixBody) : 0;
-                    prefixTotals = { key: imgKey, prior: pPrior, nImages: pCount };
-                    fastpathHit.entry.prefixImageTotals = prefixTotals;
-                }
-                const tailBody = { input: tailPostStrip };
-                const tPrior = imageTokensInParsedBody("responses", tailBody, billing, cap);
-                const tCount = tPrior > 0 ? countImagesInParsedBody("responses", tailBody) : 0;
-                const totalPrior = prefixTotals.prior + tPrior;
-                const totalCount = prefixTotals.nImages + tCount;
-                setResponsesPrefixImageTotals(sessionId, { key: imgKey, prior: totalPrior, nImages: totalCount });
-                inboundImageReserve = imageReserveFromTotals(session, opts, imgOrigin, totalPrior, totalCount);
+            // Always run imageTokensInParsedBody on the tiny O(tail) slice (never
+            // gate on data-URL-only bodyMightCarryImages, so remote HTTP image
+            // URLs and #3398 opaque user parts are always priced identically — M1).
+            let prefixTotals = fastpathHit.entry.prefixImageTotals;
+            if (!prefixTotals || prefixTotals.key !== imgKey) {
+                const prefixBody = { input: fastpathHit.entry.prefixPostStripInput };
+                const pPrior = imageTokensInParsedBody("responses", prefixBody, billing, cap);
+                const pCount = pPrior > 0 ? countImagesInParsedBody("responses", prefixBody) : 0;
+                prefixTotals = { key: imgKey, prior: pPrior, nImages: pCount };
+                fastpathHit.entry.prefixImageTotals = prefixTotals;
             }
+            const tailBody = { input: tailPostStrip };
+            const tPrior = imageTokensInParsedBody("responses", tailBody, billing, cap);
+            const tCount = tPrior > 0 ? countImagesInParsedBody("responses", tailBody) : 0;
+            const totalPrior = prefixTotals.prior + tPrior;
+            const totalCount = prefixTotals.nImages + tCount;
+            if (committedPrefixEntry !== null) {
+                committedPrefixEntry.prefixImageTotals = { key: imgKey, prior: totalPrior, nImages: totalCount };
+            }
+            inboundImageReserve = imageReserveFromTotals(session, opts, imgOrigin, totalPrior, totalCount);
         } else {
-            inboundImageReserve = imageReserveFor(session, "responses", parsed, opts, imgOrigin);
+            const pPrior = imageTokensInParsedBody("responses", parsed, billing, cap);
+            const pCount = pPrior > 0 ? countImagesInParsedBody("responses", parsed) : 0;
+            if (pendingPrefixSeed !== undefined) {
+                pendingImageTotals = { key: imgKey, prior: pPrior, nImages: pCount };
+            }
+            inboundImageReserve = imageReserveFromTotals(session, opts, imgOrigin, pPrior, pCount);
         }
         tImgInEnd = performance.now();
         let precomputedUpperChars: number | undefined;
@@ -559,7 +620,12 @@ export async function prepareResponses(
             let tailChars = 0;
             for (const m of inc.tailMsgs) tailChars += (m.text ?? "").length;
             precomputedUpperChars = prefixChars + tailChars;
-            setResponsesPrefixUpperChars(sessionId, precomputedUpperChars);
+            if (committedPrefixEntry !== null) {
+                committedPrefixEntry.prefixUpperChars = precomputedUpperChars;
+            }
+        } else if (pendingPrefixSeed !== undefined && renderMsgs === msgs) {
+            precomputedUpperChars = estimateCoreMessagesUpper(renderMsgs);
+            pendingUpperChars = precomputedUpperChars;
         }
         const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, inboundImageReserve, precomputedUpperChars);
         // Absorb markers ride in the kernel's processTurn output (gated by
@@ -595,12 +661,29 @@ export async function prepareResponses(
         // #3686: host policy — a declared plugin host with a codex-shaped UA is not codex.
         const codexLane = !isCompactionTrigger && isCodexHost(req.headers);
         const dshLane = !isCompactionTrigger && laneDecisions.profile.compactsClientSide; // #3417 registry property (dsh native compaction, #2432)
-        const pureAppendPrefixClean = pureAppendTail !== undefined && hasCleanFoldReconcileWitness(
+        const pureAppendPrevLen = pureAppendTail !== undefined ? msgs.length - pureAppendTail : 0;
+        const pureAppendStrictClean = pureAppendTail !== undefined && hasCleanFoldReconcileWitness(
             session,
-            msgs.length - pureAppendTail,
-            msgs[msgs.length - pureAppendTail - 1]?.id,
+            pureAppendPrevLen,
+            msgs[pureAppendPrevLen - 1]?.id,
             msgs[0]?.id,
+            true,
         );
+        // On a settled steady-state residual witness (0 claims, >0 permanently
+        // missing historical ids), the prefix already had zero local compaction
+        // checkpoints on the prior turn — scan only the appended O(tail) slice
+        // so a newly appended compaction summary is never missed (H1) while
+        // avoiding a 49K-message foldCoverage scan on every steady turn.
+        const pureAppendResidualSafe = !pureAppendStrictClean
+            && pureAppendTail !== undefined
+            && hasCleanFoldReconcileWitness(session, pureAppendPrevLen, msgs[pureAppendPrevLen - 1]?.id, msgs[0]?.id, false)
+            && (() => {
+                const tailSlice = msgs.slice(pureAppendPrevLen);
+                if (codexLane && carriesCodexLocalCompactionSummary(tailSlice)) return false;
+                if (dshLane && (carriesBiliSnapshotCheckpoint(tailSlice) || carriesDshLocalCompactionSummary(tailSlice))) return false;
+                return true;
+            })();
+        const pureAppendPrefixClean = pureAppendStrictClean || pureAppendResidualSafe;
         if ((codexLane || dshLane) && !pureAppendPrefixClean && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
             const localGap = foldCoverage(coveredBeforeLocalCompact, msgs.map((m) => m.id));
@@ -685,7 +768,7 @@ export async function prepareResponses(
         // — and it stays the RAW client resend (never the D-lane view: its
         // synthetic acp_summary anchor is not a transcript message).
         snapshotMessages(session, originalMessages);
-        if (deferDurabilityIngest !== true || egressPlaneGateOn() || judgeBaseline !== undefined) {
+        if (deferDurabilityIngest !== true || !getStore().hasShadow || egressPlaneGateOn() || judgeBaseline !== undefined) {
             snapFlush = await SessionStore.flushOrSkip(session);
         }
         tFlushEnd = performance.now();
@@ -1112,8 +1195,6 @@ export async function prepareResponses(
         pendingPrefixSeed = undefined;
         const cursorFn = pendingStage0Cursor;
         pendingStage0Cursor = undefined;
-        const pinCacheToAttach = pendingPinCache;
-        pendingPinCache = undefined;
         if (cursorFn) cursorFn();
         getStore().ingestRowsNow(session);
         // #5874 P2-final: the in-request snapshot flush above already persisted
@@ -1121,7 +1202,11 @@ export async function prepareResponses(
         // (stats probes land at the next flush) or the flush never landed.
         if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
         if (seedFn) seedFn();
-        if (pinCacheToAttach !== undefined) setResponsesPrefixPinCache(sessionId, pinCacheToAttach);
+        // Clear any unconsumed seed metadata if seeding was skipped or returned false.
+        pendingPinCache = undefined;
+        pendingImageTotals = undefined;
+        pendingUpperChars = undefined;
+        pendingImageCandidates = undefined;
     };
     let deferredDurabilityCommit: (() => void) | undefined;
     if (deferDurabilityIngest === true) {
@@ -1131,6 +1216,7 @@ export async function prepareResponses(
             committed = true;
             commitDurability();
         };
+        registerPendingDurability(session, deferredDurabilityCommit);
     } else {
         commitDurability();
     }

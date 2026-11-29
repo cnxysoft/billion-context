@@ -19,7 +19,7 @@ import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { compressBreakerArmed } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, registerPendingDurability, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { recordConflict } from "../conflict-watch.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -279,7 +279,7 @@ export async function prepareGoogle(
         // — and it stays the RAW client resend (never the D-lane view: its
         // synthetic acp_summary anchor is not a transcript message).
         snapshotMessages(session, originalMessages);
-        if (deferDurabilityIngest !== true || egressPlaneGateOn() || judgeBaseline !== undefined) {
+        if (deferDurabilityIngest !== true || !getStore().hasShadow || egressPlaneGateOn() || judgeBaseline !== undefined) {
             snapFlush = await SessionStore.flushOrSkip(session);
         }
         // #4528: split the kernel pass from its post-processing scan passes so
@@ -533,6 +533,7 @@ export async function prepareGoogle(
             committed = true;
             commitDurability();
         };
+        registerPendingDurability(session, deferredDurabilityCommit);
     } else {
         commitDurability();
     }

@@ -43,6 +43,10 @@ import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
 import { checkR3Identity, FoundationRejectError, r3FaultTracker } from "./plane.js";
 
 export interface Stage0PrefixPinCache {
+    /** SHA-256 of the wire prefix bytes this pin cache corresponds to.
+     *  Prevents cross-turn content poisoning when an unseeded edit leaves a
+     *  prior prefix entry resident (C1). */
+    prefixHash: string;
     declaredIds: string[];
     pinnedMsgs: BiliMessage[];
     idSet: Set<string>;
@@ -87,11 +91,20 @@ export interface Stage0Input {
      *  cache HIT). When paired with `prefixPinCache`, allows O(tail) validation
      *  and message pinning instead of cloning 49K+ objects every turn. */
     pureAppendTail?: number;
+    /** SHA-256 of the verified prefix bytes on a HIT turn (must equal
+     *  `prefixPinCache.prefixHash` for the fastpath to arm). */
+    expectedPrefixHash?: string;
+    /** SHA-256 of the new prefix bytes being committed this turn (stamped on
+     *  the returned `nextPinCache`). */
+    nextPrefixHash?: string;
     prefixPinCache?: Stage0PrefixPinCache;
-    onPrefixPinCache?: (cache: Stage0PrefixPinCache) => void;
+    /** True ONLY when the caller already replaced the old prefix cache entry so
+     *  mutating `prefixPinCache` in place cannot alias any live cached entry. */
+    canTakePinCacheOwnership?: boolean;
     /** When true (egressPlane=off, deferDurabilityIngest=true) and this turn is a
-     *  pure-append continuation of an already-synced cursor, return the SQLite
-     *  cursor update as `deferredCursor` so forward() overlaps it with RTT. */
+     *  pure-append continuation of an already-synced cursor on a conversation-bound
+     *  sid, return the SQLite cursor update as `deferredCursor` so forward() overlaps
+     *  it with RTT. */
     deferCursor?: boolean;
     log: (level: string, msg: string) => void;
 }
@@ -117,8 +130,11 @@ export interface Stage0Result {
      *  ledger pins the prefix, ride only x-bili-pf-tail-ids. null = neither
      *  form was attempted (no field, no valid tail-ids) — no signal. */
     pinMode: "full" | "incremental" | null;
+    /** Updated pin cache to attach ONLY onto this turn's newly committed or
+     *  seeded ResponsesPrefixEntry (never onto a stale entry by sessionId). */
+    nextPinCache?: Stage0PrefixPinCache;
     /** Deferred SQLite l1_world cursor refresh (populated only when deferCursor=true
-     *  on an already-synced pure-append continuation). */
+     *  on an already-synced pure-append continuation for a convBound sid). */
     deferredCursor?: () => void;
 }
 
@@ -189,6 +205,7 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     let pinned: BiliMessage[] | null = null;
     let fastPinHit = false;
     let activePinCache: Stage0PrefixPinCache | undefined = opts.prefixPinCache;
+    let nextPinCache: Stage0PrefixPinCache | undefined;
     // #7064 §8: the pin-mode signal (see Stage0Result.pinMode). Set wherever
     // EITHER declared form arrives; the full form ALWAYS wins when present
     // (bootstrap / reanchor must be able to run regardless of mode).
@@ -213,6 +230,8 @@ export function runStage0(opts: Stage0Input): Stage0Result {
             if (
                 !wireHit &&
                 activePinCache !== undefined &&
+                opts.expectedPrefixHash !== undefined &&
+                activePinCache.prefixHash === opts.expectedPrefixHash &&
                 opts.pureAppendTail !== undefined &&
                 opts.pureAppendTail >= 0
             ) {
@@ -247,15 +266,54 @@ export function runStage0(opts: Stage0Input): Stage0Result {
                         if (tailV.ok && noDup) {
                             if (tailIds.length === 0) {
                                 pinned = activePinCache.pinnedMsgs.slice();
+                                if (opts.nextPrefixHash !== undefined) {
+                                    nextPinCache = opts.canTakePinCacheOwnership === true
+                                        ? {
+                                            prefixHash: opts.nextPrefixHash,
+                                            declaredIds: activePinCache.declaredIds,
+                                            pinnedMsgs: pinned,
+                                            idSet: activePinCache.idSet,
+                                            cursorSynced: activePinCache.cursorSynced,
+                                        }
+                                        : {
+                                            prefixHash: opts.nextPrefixHash,
+                                            declaredIds: activePinCache.declaredIds.slice(),
+                                            pinnedMsgs: pinned,
+                                            idSet: new Set(activePinCache.idSet),
+                                            cursorSynced: activePinCache.cursorSynced,
+                                        };
+                                }
                             } else {
                                 const tailPinned = applyMsgIdPin(msgs.slice(prevLen), tailV.ids);
                                 pinned = activePinCache.pinnedMsgs.concat(tailPinned);
-                                for (let i = 0; i < tailIds.length; i++) {
-                                    activePinCache.declaredIds.push(tailIds[i]!);
-                                    activePinCache.idSet.add(tailIds[i]!);
+                                if (opts.nextPrefixHash !== undefined) {
+                                    if (opts.canTakePinCacheOwnership === true) {
+                                        for (let i = 0; i < tailIds.length; i++) {
+                                            activePinCache.declaredIds.push(tailIds[i]!);
+                                            activePinCache.idSet.add(tailIds[i]!);
+                                        }
+                                        nextPinCache = {
+                                            prefixHash: opts.nextPrefixHash,
+                                            declaredIds: activePinCache.declaredIds,
+                                            pinnedMsgs: pinned,
+                                            idSet: activePinCache.idSet,
+                                            cursorSynced: activePinCache.cursorSynced,
+                                        };
+                                    } else {
+                                        const nextDeclared = activePinCache.declaredIds.concat(tailIds);
+                                        const nextIdSet = new Set(activePinCache.idSet);
+                                        for (let i = 0; i < tailIds.length; i++) nextIdSet.add(tailIds[i]!);
+                                        nextPinCache = {
+                                            prefixHash: opts.nextPrefixHash,
+                                            declaredIds: nextDeclared,
+                                            pinnedMsgs: pinned,
+                                            idSet: nextIdSet,
+                                            cursorSynced: activePinCache.cursorSynced,
+                                        };
+                                    }
                                 }
-                                activePinCache.pinnedMsgs = pinned;
                             }
+                            if (nextPinCache !== undefined) activePinCache = nextPinCache;
                             fastPinHit = true;
                         }
                     }
@@ -269,14 +327,15 @@ export function runStage0(opts: Stage0Input): Stage0Result {
                 pinned = wireHit
                     ? applyWireMsgIdPin(msgs, wireG!, v.ids)
                     : applyMsgIdPin(msgs, v.ids);
-                if (!wireHit && opts.onPrefixPinCache !== undefined) {
-                    activePinCache = {
+                if (!wireHit && opts.nextPrefixHash !== undefined) {
+                    nextPinCache = {
+                        prefixHash: opts.nextPrefixHash,
                         declaredIds: v.ids.slice(),
                         pinnedMsgs: pinned,
                         idSet: new Set(v.ids),
                         cursorSynced: false,
                     };
-                    opts.onPrefixPinCache(activePinCache);
+                    activePinCache = nextPinCache;
                 }
             } else if (armed) {
                 // #7064 D2: conversation-bound sids never take the R3 fault
@@ -439,6 +498,7 @@ export function runStage0(opts: Stage0Input): Stage0Result {
                     throw err;
                 } else {
                     const why = err instanceof Error ? err.message : String(err);
+                    if (pinCacheForCursor !== undefined) pinCacheForCursor.cursorSynced = false;
                     // A stage-0 storage fault (corrupt cursor row / schema edge —
                     // R4-shaped): clear the cursor best-effort and take the
                     // legacy path this turn (one-round convergence: the next
@@ -452,11 +512,15 @@ export function runStage0(opts: Stage0Input): Stage0Result {
                 }
             }
         };
-        if (opts.deferCursor === true && fastPinHit && pinCacheForCursor?.cursorSynced === true) {
+        // Only defer the SQLite cursor refresh on conversation-bound sids (#7064 D2)
+        // where R3 faults never fire (preserving the M3.2b pre-processTurn 400 contract
+        // for non-bound sids).
+        if (opts.deferCursor === true && fastPinHit && pinCacheForCursor?.cursorSynced === true && convBound()) {
             deferredCursor = () => {
                 try {
                     runCursor();
                 } catch (err) {
+                    if (pinCacheForCursor !== undefined) pinCacheForCursor.cursorSynced = false;
                     log("warn", `[${sessionId}] [2x2:${lane}] deferred stage-0 cursor failed (${err instanceof Error ? err.message : String(err)})`);
                 }
             };
@@ -465,7 +529,14 @@ export function runStage0(opts: Stage0Input): Stage0Result {
             runCursor();
         }
     }
-    return { pinned, cohortRan: armed, anchorAdvanced, pinMode, ...(deferredCursor !== undefined ? { deferredCursor } : {}) };
+    return {
+        pinned,
+        cohortRan: armed,
+        anchorAdvanced,
+        pinMode,
+        ...(nextPinCache !== undefined ? { nextPinCache } : {}),
+        ...(deferredCursor !== undefined ? { deferredCursor } : {}),
+    };
 }
 
 // #7064 §8 (2026-11-19 owner ruling, the ed71f127 deadlock fix): the

@@ -319,6 +319,7 @@ function indexImageCandidates(
     candidates: readonly IncomingImageCandidate[],
     state: CompressionState,
     sessionId: string,
+    skipExistingRefs?: ReadonlyMap<string, IndexedImage[]>,
 ): Map<string, IndexedImage[]> {
     const index = new Map<string, IndexedImage[]>();
     const byRaw = state?.messageRefs?.byRaw;
@@ -326,6 +327,10 @@ function indexImageCandidates(
     for (const { rawId, images } of candidates) {
         const ref = byRaw[rawId];
         if (!ref) continue;
+        // On byte-verified pure-append HIT turns, historical prefix refs already
+        // present in `existing` have immutable bytes and are already spilled on
+        // disk — skip redundant per-image statSync + base64 header decode.
+        if (skipExistingRefs !== undefined && skipExistingRefs.has(ref)) continue;
         const arr = index.get(ref) ?? [];
         if (!index.has(ref)) index.set(ref, arr);
         images.forEach((im, i) => {
@@ -359,10 +364,11 @@ export function refreshIncomingImageIndex(
     sessionId: string,
     existing: Map<string, IndexedImage[]> | undefined,
     candidates?: readonly IncomingImageCandidate[],
+    skipExistingRefs = false,
 ): Map<string, IndexedImage[]> {
     const fresh = candidates === undefined
         ? buildIncomingImageIndex(parsed, protocol, state, sessionId)
-        : indexImageCandidates(candidates, state, sessionId);
+        : indexImageCandidates(candidates, state, sessionId, skipExistingRefs ? existing : undefined);
     if (fresh.size === 0) return existing ?? new Map();
     const merged = existing ? new Map(existing) : new Map<string, IndexedImage[]>();
     const seen = new Set<string>();

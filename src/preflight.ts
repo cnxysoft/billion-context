@@ -570,6 +570,10 @@ function countSubtreeTokens(root: unknown, rootKey: string | undefined): number 
     return tokens;
 }
 
+export function estimateResponsesInputArrayTokens(items: readonly unknown[]): number {
+    return countSubtreeTokens(items, "input");
+}
+
 export function estimateRawBodyTokens(parsed: unknown): number {
     if (typeof parsed === "string") return defaultCountTokens(parsed);
     if (!parsed || typeof parsed !== "object") return 0;

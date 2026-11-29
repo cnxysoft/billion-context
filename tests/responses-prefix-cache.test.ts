@@ -21,8 +21,10 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setStoreForTest, SessionStore } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { _resetSessionsForTest, createSession, peekSession, warmMostRecentSessionNow } from "../src/session.ts";
+import { _resetSessionsForTest, createSession, peekSession, registerPendingDurability, warmMostRecentSessionNow, withSessionLock } from "../src/session.ts";
 import { hasCleanFoldReconcileWitness, reconcileFoldCoverage } from "../src/fold-reconcile.ts";
+import { runStage0 } from "../src/snapshot/stage0.ts";
+import { stripResponsesText } from "../src/loop/tag-echo-filter.ts";
 import { reconcilePluginFoldCallIds } from "../src/plugin.ts";
 import { dropCompressReasoningIds } from "../src/reasoning-drop.ts";
 import type { CoreMessage } from "acp-kernel";
@@ -299,7 +301,7 @@ test("buildIncrementalResponsesProjection achieves 100% parity with full respons
         nextRawTextComparable: true,
         nextMayCarryImages: true,
     });
-    assert.equal(committed, true);
+    assert.ok(committed !== null);
 
     const tail3Items: ResponseInputItem[] = [
         { type: "message", role: "user", content: "继续" },
@@ -721,6 +723,7 @@ test("responses prefix cache defers SEED + flushOrSkip into RTT overlap and matc
         ingestRowsCalls++;
         return origIngest(s);
     };
+    Object.defineProperty(store, "hasShadow", { get: () => true, configurable: true });
     _setStoreForTest(store);
     setRegistryForTest({});
 
@@ -881,7 +884,8 @@ test("reconcileFoldCoverage steady-residual witness matches full path with perma
     const r2Full = reconcileFoldCoverage(sFull, msgs2, { mode: "repair", sessionId: sFull.id, inboundMessageCount: msgs2.length, log: (_l, m) => logsFull.push(m) });
     assert.deepEqual(r2Fast, r2Full);
     assert.equal(sFast.metadata.foldDriftStreak, sFull.metadata.foldDriftStreak);
-    assert.equal(hasCleanFoldReconcileWitness(sFast, msgs2.length, msgs2[msgs2.length - 1]!.id, msgs2[0]!.id), true);
+    assert.equal(hasCleanFoldReconcileWitness(sFast, msgs2.length, msgs2[msgs2.length - 1]!.id, msgs2[0]!.id, true), false);
+    assert.equal(hasCleanFoldReconcileWitness(sFast, msgs2.length, msgs2[msgs2.length - 1]!.id, msgs2[0]!.id, false), true);
 
     // Turn 3: pure append of 2 messages -> O(tail) witness hits and matches full pass verbatim
     const msgs3 = makeMsgs(54);
@@ -902,4 +906,210 @@ test("reconcileFoldCoverage steady-residual witness matches full path with perma
     const r4Full = reconcileFoldCoverage(sFull, msgs4, { mode: "repair", sessionId: sFull.id, inboundMessageCount: msgs4.length, log: (_l, m) => logsFull.push(m) });
     assert.deepEqual(r4Fast, r4Full);
     assert.equal(r4Fast.unmatched, 11);
+});
+
+test("C2: withSessionLock drains pending RTT durability commit before next locked turn", async () => {
+    const s = createSession("c2-lock-drain", { protocol: "responses", upstreamOrigin: "http://127.0.0.1" });
+    const events: string[] = [];
+    let ran = 0;
+    const commit = () => {
+        ran++;
+        events.push(`commit#${ran}`);
+    };
+    registerPendingDurability(s, commit);
+
+    await withSessionLock(s, () => {
+        events.push("locked-turn-2");
+    });
+
+    // Calling the original timer callback afterward must be safe (caller guards with committed flag),
+    // and withSessionLock must have drained pending durability BEFORE entering locked-turn-2.
+    assert.deepEqual(events, ["commit#1", "locked-turn-2"]);
+});
+
+test("C1/H2: runStage0 rejects Stage0PrefixPinCache on prefixHash mismatch and does not mutate unowned cache", () => {
+    const makeMsgs = (texts: string[]): BiliMessage[] => texts.map((t, i) => ({
+        id: `h_${String(i).padStart(16, "0")}`,
+        role: i % 2 === 0 ? "user" : "assistant",
+        contentType: "text",
+        text: t,
+        wireIndex: i,
+    }));
+    const v0 = makeMsgs(["alpha", "beta"]);
+    const v1 = makeMsgs(["alpha-edited", "beta"]);
+    const ids = ["host-id-0", "host-id-1"];
+
+    // Seed pin cache for V1 with hash H_V1.
+    const r1 = runStage0({
+        sessionId: "c1-hash-sess",
+        lane: "responses",
+        msgs: v1,
+        incomingMsgIds: ids,
+        incomingSeqs: null,
+        pluginMode: true,
+        convBound: true,
+        nextPrefixHash: "hash_v1",
+        log: () => {},
+    });
+    assert.ok(r1.nextPinCache !== undefined);
+    assert.equal(r1.nextPinCache!.prefixHash, "hash_v1");
+
+    // Rewind to V0 (hash_v0) with same host IDs: pin cache has hash_v1 -> MUST NOT reuse V1's pinnedMsgs!
+    const r2 = runStage0({
+        sessionId: "c1-hash-sess",
+        lane: "responses",
+        msgs: v0,
+        incomingMsgIds: ids,
+        incomingSeqs: null,
+        pluginMode: true,
+        convBound: true,
+        pureAppendTail: 0,
+        expectedPrefixHash: "hash_v0",
+        nextPrefixHash: "hash_v0",
+        prefixPinCache: r1.nextPinCache,
+        canTakePinCacheOwnership: false,
+        log: () => {},
+    });
+    assert.ok(r2.pinned !== null);
+    assert.equal(r2.pinned![0]!.text, "alpha", "Must pin V0 content, never poisoned V1 content");
+
+    // Pure-append HIT with matching hash_v1 but canTakePinCacheOwnership=false must NOT mutate r1.nextPinCache!
+    const v1Plus = makeMsgs(["alpha-edited", "beta", "gamma"]);
+    const idsPlus = [...ids, "host-id-2"];
+    const r3 = runStage0({
+        sessionId: "c1-hash-sess",
+        lane: "responses",
+        msgs: v1Plus,
+        incomingMsgIds: idsPlus,
+        incomingSeqs: null,
+        pluginMode: true,
+        convBound: true,
+        pureAppendTail: 1,
+        expectedPrefixHash: "hash_v1",
+        nextPrefixHash: "hash_v1_plus",
+        prefixPinCache: r1.nextPinCache,
+        canTakePinCacheOwnership: false,
+        log: () => {},
+    });
+    assert.equal(r3.pinned?.length, 3);
+    assert.equal(r1.nextPinCache!.declaredIds.length, 2, "Unowned prefixPinCache must not be mutated in place");
+    assert.equal(r1.nextPinCache!.pinnedMsgs.length, 2);
+});
+
+test("H1: reconcileFoldCoverage does not arm residual witness while zombie-reap countdown (rec.z) is active", () => {
+    const healthyMsgs: CoreMessage[] = Array.from({ length: 40 }, (_, i) => ({
+        id: `h_healthy_${String(i).padStart(8, "0")}`,
+        role: i % 2 === 0 ? "user" : "assistant",
+        contentType: "text",
+        text: `healthy conversation message number ${i}`,
+    }));
+    const zombieOrigMsgs: CoreMessage[] = Array.from({ length: 6 }, (_, i) => ({
+        id: `h_zombie_${String(i).padStart(8, "0")}`,
+        role: i % 2 === 0 ? "user" : "assistant",
+        contentType: "text",
+        text: `original zombie substrate alpha${i} beta${i} gamma${i}`,
+    }));
+    const zombieRewrittenMsgs: CoreMessage[] = Array.from({ length: 6 }, (_, i) => ({
+        id: `h_rewritten_${String(i).padStart(8, "0")}`,
+        role: i % 2 === 0 ? "assistant" : "user",
+        contentType: "text",
+        text: `completely unrelated alien rewrite zeta${i} theta${i} omega${i} `.repeat(20),
+    }));
+
+    const makeProxySession = () => {
+        const s = createSession("h1-zombie-reap", { protocol: "responses", upstreamOrigin: "http://127.0.0.1" });
+        s.state.blocks.push(
+            {
+                blockId: "b_healthy",
+                active: true,
+                startRef: "m00001",
+                endRef: "m00040",
+                summary: "Healthy block",
+                directMessageIds: healthyMsgs.map((m) => m.id),
+                directBlockIds: [],
+                descendantBlockIds: [],
+                effectiveMessageIds: healthyMsgs.map((m) => m.id),
+                originalTokens: 800,
+                summaryTokens: 40,
+                tier: 1,
+                createdAt: 1,
+            } as unknown as (typeof s.state.blocks)[number],
+            {
+                blockId: "b_zombie",
+                active: true,
+                startRef: "m00041",
+                endRef: "m00052",
+                summary: "Zombie block",
+                directMessageIds: zombieOrigMsgs.map((m) => m.id),
+                directBlockIds: [],
+                descendantBlockIds: [],
+                effectiveMessageIds: zombieOrigMsgs.map((m) => m.id),
+                originalTokens: 400,
+                summaryTokens: 30,
+                tier: 1,
+                createdAt: 2,
+            } as unknown as (typeof s.state.blocks)[number],
+        );
+        return s;
+    };
+
+    const sFast = makeProxySession();
+    const sFull = makeProxySession();
+    // Pass 0: both blocks observed intact (b_zombie in the middle so replacing it
+    // is a genuine mid-history rewrite, not a sanctioned tail truncation).
+    const initialMsgs = [...healthyMsgs.slice(0, 20), ...zombieOrigMsgs, ...healthyMsgs.slice(20)];
+    assert.deepEqual(
+        reconcileFoldCoverage(sFast, initialMsgs, { mode: "repair", sessionId: sFast.id, inboundMessageCount: initialMsgs.length }),
+        reconcileFoldCoverage(sFull, initialMsgs, { mode: "repair", sessionId: sFull.id, inboundMessageCount: initialMsgs.length }),
+    );
+
+    // Passes 1..3: b_zombie substrate replaced mid-history with unrelated messages, followed by pure appends.
+    // Pass 1 -> z=1, Pass 2 -> z=2 (MUST NOT arm residual witness!), Pass 3 -> z=3 -> b_zombie reaped!
+    const baseDrifted = [...healthyMsgs.slice(0, 20), ...zombieRewrittenMsgs, ...healthyMsgs.slice(20)];
+    for (let turn = 0; turn < 3; turn++) {
+        const tail: CoreMessage[] = Array.from({ length: turn * 2 }, (_, i) => ({
+            id: `h_tail_${String(i).padStart(8, "0")}`,
+            role: i % 2 === 0 ? "user" : "assistant",
+            contentType: "text",
+            text: `appended follow-up turn ${i}`,
+        }));
+        const msgs = [...baseDrifted, ...tail];
+        const rFast = reconcileFoldCoverage(sFast, msgs, { mode: "repair", sessionId: sFast.id, inboundMessageCount: msgs.length, pureAppendTail: turn === 0 ? undefined : 2 });
+        const rFull = reconcileFoldCoverage(sFull, msgs, { mode: "repair", sessionId: sFull.id, inboundMessageCount: msgs.length });
+        assert.deepEqual(rFast, rFull, `Pass ${turn + 1} must match full reconcileFoldCoverage`);
+    }
+    assert.equal(sFast.state.blocks.some((b) => b.blockId === "b_zombie" && b.active), false, "Zombie block must be reaped at pass 3");
+    assert.equal(sFull.state.blocks.some((b) => b.blockId === "b_zombie" && b.active), false);
+});
+
+test("H5 (KDD #10): stripResponsesText leaves reasoning items and thinking parts byte-verbatim", () => {
+    const rawReasoningText = "\n\n<｜DSML｜function_calls>\n\x3cacp ref=\"m00001\"\x3einternal thought\x3c/acp\x3e";
+    const ev = {
+        type: "response.completed",
+        response: {
+            output: [
+                {
+                    type: "reasoning",
+                    id: "rs_1",
+                    summary: [{ type: "summary_text", text: rawReasoningText }],
+                    content: [{ type: "reasoning_text", text: rawReasoningText }],
+                },
+                {
+                    type: "message",
+                    role: "assistant",
+                    content: [
+                        { type: "reasoning_text", text: rawReasoningText },
+                        { type: "output_text", text: "\n\nHello visible prose" },
+                    ],
+                },
+            ],
+        },
+    };
+    const stripped = stripResponsesText(ev, false, undefined, { stripDsml: true, trimLeadingNewlines: true }) as typeof ev;
+    const reasoningItem = stripped.response.output[0] as { summary: Array<{ text: string }>; content: Array<{ text: string }> };
+    const messageItem = stripped.response.output[1] as { content: Array<{ text: string }> };
+    assert.equal(reasoningItem.summary[0]!.text, rawReasoningText, "reasoning summary_text must stay byte-verbatim");
+    assert.equal(reasoningItem.content[0]!.text, rawReasoningText, "reasoning content text must stay byte-verbatim");
+    assert.equal(messageItem.content[0]!.text, rawReasoningText, "embedded reasoning_text part must stay byte-verbatim");
+    assert.equal(messageItem.content[1]!.text, "Hello visible prose", "visible output_text should still be stripped");
 });

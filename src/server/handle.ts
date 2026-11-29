@@ -24,7 +24,7 @@ import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSes
 import { buildCompressSystemPrompt } from "../compress-tool.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
 import { externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
-import { estimateRawBodyTokens } from "../preflight.js";
+import { estimateRawBodyTokens, estimateResponsesInputArrayTokens } from "../preflight.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { countImagesInRawBody, imageTokensInParsedBody } from "../image-tokens.js";
 import { APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusal, decodeApigCredential, inboundSignedScheme, recordSignedRefusal, signedRefusal } from "../apig-resign.js";
@@ -89,7 +89,7 @@ import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
-import { isResponsesPrefixCacheEnabled, tryMatchResponsesPrefix, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
+import { evictResponsesPrefixEntry, isResponsesPrefixCacheEnabled, tryMatchResponsesPrefix, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
@@ -982,9 +982,23 @@ async function handleRequest(
     // Gated like the legacy artifact fallback (chainContentDetection) and
     // skipped when x-bili-hop is present (that path already decides).
     let chainSkip = false;
+    let responsesChainClean = false;
     if (protocol && hopMarker === undefined && opts.chainContentDetection !== false && parsed !== null && typeof parsed === "object") {
         try {
-            const chainCtx = evaluateChain(parsed, protocol);
+            let chainCtx;
+            if (responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixChainClean === true) {
+                // Verified prefix already had 0 chain checkpoints and 0 malformed
+                // markers — check envelope + appended tail first (O(tail)), and
+                // fall back to full evaluateChain if any candidate/malformed appears.
+                const tailChainCtx = evaluateChain({ ...responsesFastpathHit.envelope, input: responsesFastpathHit.tailItems }, protocol);
+                chainCtx = tailChainCtx.verdict === "none" ? tailChainCtx : evaluateChain(parsed, protocol);
+            } else {
+                chainCtx = evaluateChain(parsed, protocol);
+            }
+            if (chainCtx.verdict === "none") {
+                responsesChainClean = true;
+                if (responsesSeedCtx !== undefined) responsesSeedCtx.chainClean = true;
+            }
             if (chainCtx.verdict !== "none") {
                 const sel = chainCtx.selected;
                 const selTxt = sel ? ` (v=${sel.v} processor=${sel.processor} issued-at=${sel.issuedAt} request-id=${sel.requestId})` : "";
@@ -2132,7 +2146,19 @@ async function handleRequest(
         // and shrinks after native compaction boundaries, which is when the
         // re-send really gets cheaper.
         if (parsed !== null && typeof parsed === "object") {
-            session.metadata.rawInputTokens = estimateRawBodyTokens(parsed) + imageTokensInParsedBody(protocol, parsed, imageBillingFor(opts, upstreamOrigin), imageTokenCapFor(opts, upstreamOrigin));
+            const billing = imageBillingFor(opts, upstreamOrigin);
+            const cap = imageTokenCapFor(opts, upstreamOrigin);
+            const imgKey = `${billing}:${cap ?? ""}`;
+            const rawBodyTokens = responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixRawInputTokens !== undefined
+                ? estimateRawBodyTokens({ ...responsesFastpathHit.envelope, input: [] })
+                    + responsesFastpathHit.entry.prefixRawInputTokens
+                    + estimateResponsesInputArrayTokens(responsesFastpathHit.tailItems)
+                : estimateRawBodyTokens(parsed);
+            const rawImgTokens = responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixImageTotals?.key === imgKey
+                ? responsesFastpathHit.entry.prefixImageTotals.prior
+                    + imageTokensInParsedBody("responses", { input: responsesFastpathHit.tailItems }, billing, cap)
+                : imageTokensInParsedBody(protocol, parsed, billing, cap);
+            session.metadata.rawInputTokens = rawBodyTokens + rawImgTokens;
         }
         let deferredIdentifiedChain: unknown[] | null = null;
         if (anonAffinity) {
@@ -3450,10 +3476,17 @@ async function handleRequest(
                     // before applyImageRescaleItems, so skip the duplicate
                     // pre-prepare responsesToCore pass here.
                     const deferResponsesImageIndex = protocol === "responses" && !responsesCompact;
+                    const reuseIncomingImageIndex = deferResponsesImageIndex
+                        && responsesFastpathHit !== undefined
+                        && responsesFastpathHit.entry.sessionId === session.id
+                        && session.incomingImageIndex !== undefined
+                        && session.incomingImageIndex.size > 0;
                     if (protocol && !countTokens) {
-                        session.incomingImageIndex = bodyMayCarryImages && !deferResponsesImageIndex
-                            ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
-                            : new Map<string, IndexedImage[]>();
+                        if (!reuseIncomingImageIndex) {
+                            session.incomingImageIndex = bodyMayCarryImages && !deferResponsesImageIndex
+                                ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
+                                : new Map<string, IndexedImage[]>();
+                        }
                         if (session.lastImgPrune === undefined || Date.now() - session.lastImgPrune > 60_000) {
                             session.lastImgPrune = Date.now();
                             pruneRetrieveImgExports(session.id);
@@ -3587,9 +3620,9 @@ async function handleRequest(
                             ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
                             : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyMayCarryImages ? (images) => {
                                 projectedIncomingImages = images;
-                                session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex, images);
+                                session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex, images, reuseIncomingImageIndex);
                                 projectedIncomingImagesIndexed = true;
-                            } : undefined, respondFailFast, (fpHit !== undefined || fpSeed !== undefined) ? { hit: fpHit, seed: fpSeed } : undefined);
+                            } : undefined, respondFailFast, (fpHit !== undefined || fpSeed !== undefined) ? { hit: fpHit, seed: fpSeed, chainClean: responsesChainClean } : undefined);
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
@@ -3995,6 +4028,12 @@ async function handleRequest(
                 // original 400 through verbatim.
                 const overflowRefold = pendingForward.prepared
                     ? async (realWindow: number | undefined): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
+                          if (protocol === "responses") {
+                              evictResponsesPrefixEntry(session.id);
+                              if (parsed && typeof parsed === "object" && Array.isArray((parsed as { input?: unknown }).input)) {
+                                  (parsed as { input: unknown[] }).input = (parsed as { input: unknown[] }).input.slice();
+                              }
+                          }
                           const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow));
                           if (!next || String(next.body) === String(pendingForward.body)) return null;
                           pendingForward.body = next.body;
@@ -4003,10 +4042,10 @@ async function handleRequest(
                       }
                     : undefined;
                 const releaseRequestInput = () => {
-                    // #4753: refolding is finished before streaming starts. Drop
-                    // the input-only bindings even if forward's wrapper retains
-                    // the callback; accepted outbound bodies still support
-                    // retries.
+                    // #4753: refolding is finished before streaming starts. Materialize
+                    // lazy wireHash before dropping bodyBuffer so rawWireMetadata never
+                    // pins the multi-MiB request buffer across the entire SSE stream (M2).
+                    if (rawWireMetadata !== undefined) void rawWireMetadata.wireHash;
                     bodyBuffer = Buffer.alloc(0);
                     parsed = null;
                     affinityMessagesCache = null;

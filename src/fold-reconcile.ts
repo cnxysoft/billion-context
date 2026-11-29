@@ -1942,31 +1942,49 @@ interface CleanReconcileWitness {
 
 const cleanReconcileWitness = new WeakMap<Session, CleanReconcileWitness>();
 
+function hashStringArrayFnv1a(arr: readonly string[] | undefined): number {
+    let h = 2166136261;
+    if (!arr) return h;
+    for (let i = 0; i < arr.length; i++) {
+        const s = arr[i]!;
+        for (let j = 0; j < s.length; j++) {
+            h ^= s.charCodeAt(j);
+            h = Math.imul(h, 16777619);
+        }
+        h ^= 0xff;
+        h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+}
+
 function blocksStructuralSig(blocks: readonly BlockLike[]): string {
     const parts: string[] = [String(blocks.length)];
     for (let i = 0; i < blocks.length; i++) {
         const b = blocks[i]!;
         const eff = b.effectiveMessageIds;
         const len = eff?.length ?? 0;
+        const rawReason = (b as { deactivatedReason?: unknown }).deactivatedReason;
+        const reason = typeof rawReason === "string" ? rawReason : "";
         parts.push(
-            `${b.blockId ?? ""}:${b.active ? 1 : 0}:${b.expanded ? 1 : 0}:${len}:${len > 0 ? eff![0] : ""}:${len > 0 ? eff![len - 1] : ""}`,
+            `${b.blockId ?? ""}:${b.active ? 1 : 0}:${b.expanded ? 1 : 0}:${reason}:${len}:${hashStringArrayFnv1a(eff)}`,
         );
     }
     return parts.join("|");
 }
 
-/** Whether `session` has a verified steady fold-reconcile witness (clean or
- *  settled zero-claim residual) matching its current blocks and message prefix
- *  (used by prepare-responses to also skip redundant local-compaction O(history)
- *  scans on pure-append fastpath hits). */
+/** Whether `session` has a verified fold-reconcile witness matching its current
+ *  blocks and message prefix. When `strictClean` is true (default), requires
+ *  0 missing ids; when false, also accepts a settled zero-claim residual. */
 export function hasCleanFoldReconcileWitness(
     session: Session,
     prevLen: number,
     prevLastId: string | undefined,
     prevFirstId?: string | undefined,
+    strictClean = true,
 ): boolean {
     const w = cleanReconcileWitness.get(session);
     if (w === undefined || prevLastId === undefined) return false;
+    if (strictClean && w.missingIds.size > 0) return false;
     if (w.prevLen !== prevLen || w.lastId !== prevLastId) return false;
     if (prevFirstId !== undefined && w.firstId !== prevFirstId) return false;
     const blocks = (session.state?.blocks ?? []) as BlockLike[];
@@ -2207,6 +2225,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // deadlock flanks). A user swapping one image cell for text at the same
     // index also qualifies: benign either way (info vs warn; no claim logic).
     let offloadPending = (session.metadata[METADATA_OFFLOAD_PENDING] as Record<string, number> | undefined) ?? {};
+    let rebaseLookupPending = false;
     if (plan.unmatched.length > 0 && opts.storedRowLookup !== undefined) {
         const agentScope = classifyCarrier !== undefined ? String(session.metadata.pluginAgent) : "";
         let checkedNegative = checkedNonRebaseBySession.get(session);
@@ -2218,8 +2237,11 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         for (const id of plan.unmatched) {
             if (expected[id] !== undefined || offloadPending[id] !== undefined) continue;
             if (checkedNegative.has(`${agentScope}\u0000${id}`)) continue;
+            if (needed.length >= MAX_REBASE_LOOKUP_PER_PASS) {
+                rebaseLookupPending = true;
+                break;
+            }
             needed.push(id);
-            if (needed.length >= MAX_REBASE_LOOKUP_PER_PASS) break;
         }
         if (needed.length > 0) {
             const rows = opts.storedRowLookup(needed);
@@ -2993,12 +3015,17 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         expectedRetired: expectedSize,
     };
     // Steady-state residual witness: when a long session carries permanently
-    // missing historical covered ids (0 claims, 0 reaps, episode logs/escalation
-    // already settled), a cryptographically verified pure-append turn cannot
-    // re-anchor any of those historical ids unless a tail item reintroduces one.
+    // missing historical covered ids (0 claims, 0 reaps, no pending zombie-reap
+    // countdowns, no unexamined storedRowLookup batches, and episode logs /
+    // escalation already settled), a cryptographically verified pure-append turn
+    // cannot re-anchor those historical ids unless a tail item reintroduces one.
+    const hasPendingZombieReap = Object.values(nextCov).some((c) => (c.z ?? 0) > 0);
     if (
         plan.claims.size === 0 &&
         reapedCount === 0 &&
+        !hasPendingZombieReap &&
+        !rebaseLookupPending &&
+        Object.keys(offloadPending).length === 0 &&
         !epochConfirmPending(session) &&
         !reasoningOnlyDrop &&
         msgs.length >= SIDE_REQUEST_MAX_MSGS

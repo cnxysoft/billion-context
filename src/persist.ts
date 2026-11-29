@@ -1039,6 +1039,12 @@ export class SessionStore {
         return rows.map((r) => r.sessionId);
     }
 
+    /** True when the unified SQLite/network shadow backend is active and ready
+     *  to receive `ingestRowsNow` writes (false in legacy JSON-file-only mode). */
+    get hasShadow(): boolean {
+        return this.shadow != null && !this.shadow.stats.disabled;
+    }
+
     /** Return the single most-recently-updated persisted session id from the
      *  unified store (ordered by updatedAt desc). Used by post-listen background
      *  warming so an active mega-session that exceeded the synchronous boot byte
@@ -3340,10 +3346,13 @@ export class SessionStore {
                 // which the delta path already routes to the full ingest.
                 const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
                 if (!this.egressProjectionFrozen(session)) {
+                    const startEpoch = session.revisionEpoch ?? 0;
+                    const startReqs = session.stats.requests;
+                    const isStale = (): boolean => (session.revisionEpoch ?? 0) !== startEpoch || session.stats.requests !== startReqs;
                     this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                         tail && tail.length > 0
                             ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                            : undefined, session.contentStore ?? undefined, { asyncVerify: true });
+                            : undefined, session.contentStore ?? undefined, { asyncVerify: true, isStale });
                 }
                 this.noteOwnCommit(session.id, record);
                 return record;

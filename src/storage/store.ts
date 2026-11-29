@@ -3828,6 +3828,7 @@ export class UnifiedStore {
             // on key collision, trimmed entries survive).
             this.applyOrphanBlocks(sessionId, orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null);
         });
+        this.committedBlockSnapshots.delete(sessionId);
     }
 
     deleteSession(sessionId: string): void {
@@ -4372,6 +4373,7 @@ export class UnifiedStore {
             // Publish only after the sweep, while append failures can still roll it back.
             appendFileSync(exportPath, archiveLine);
         });
+        this.committedBlockSnapshots.delete(sessionId);
         loggerLog("info", `[#5312] archived block ${blockId} from ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)`);
         return { ok: true, exportPath, contentRowsDeleted };
     }
@@ -4425,6 +4427,7 @@ export class UnifiedStore {
                 dump.block.active as number, dump.block.created_at as number, dump.block.covered_hash as string, dump.block.payload_json as string,
             );
         });
+        this.committedBlockSnapshots.delete(sessionId);
         const kept: string[] = [];
         for (const l of rawLines) {
             if (!l.trim()) continue;

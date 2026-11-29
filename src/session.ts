@@ -1557,9 +1557,13 @@ export async function warmMostRecentSessionNow(
     }
     if (!topId || sessions.has(topId) || pendingSessionLoads.has(topId) || publishingForks.has(topId)) return null;
     const t0 = performance.now();
-    try {
+    // Single-flight via pendingSessionLoads so a concurrent getSessionAsync(topId)
+    // joins this in-flight load instead of constructing a duplicate Session (#5044).
+    const loadPromise = (async (): Promise<Session> => {
         const reloaded = await store.loadAsync(topId);
-        if (!reloaded || sessions.has(topId)) return null;
+        if (!reloaded || sessions.has(topId) || publishingForks.has(topId)) {
+            return sessions.get(topId) ?? getSession(topId);
+        }
         reloaded.restored = true;
         reloaded.persisted = true;
         reloaded.coldLoadedAt = Date.now();
@@ -1567,9 +1571,16 @@ export async function warmMostRecentSessionNow(
         sessions.set(topId, reloaded);
         const tookMs = Math.round(performance.now() - t0);
         log("info", `[persist] background-warmed hot session ${topId} in ${tookMs}ms`);
-        return topId;
+        return reloaded;
+    })();
+    pendingSessionLoads.set(topId, loadPromise);
+    try {
+        await loadPromise;
+        return sessions.has(topId) ? topId : null;
     } catch {
         return null;
+    } finally {
+        if (pendingSessionLoads.get(topId) === loadPromise) pendingSessionLoads.delete(topId);
     }
 }
 
@@ -1736,6 +1747,37 @@ export function totalInFlight(): number {
  *
  *  For single-agent workflows (the common case) there is no contention and
  *  the chain resolves immediately. The cost is one Promise allocation. */
+const pendingDurabilityBySession = new WeakMap<Session, () => void>();
+
+/** Register a turn's RTT-overlapped durability commit on `session`. Calling
+ *  `flushPendingDurability(session)` (automatically invoked at the start of
+ *  every `withSessionLock(session, ...)` entry) drains it synchronously before
+ *  any subsequent turn, fork, compress, or snapshot can observe or mutate the
+ *  session — eliminating unlocked timer races. */
+export function registerPendingDurability(session: Session, commit: () => void): void {
+    const prev = pendingDurabilityBySession.get(session);
+    if (prev !== undefined) {
+        pendingDurabilityBySession.delete(session);
+        prev();
+    }
+    const wrapped = (): void => {
+        if (pendingDurabilityBySession.get(session) === wrapped) {
+            pendingDurabilityBySession.delete(session);
+        }
+        commit();
+    };
+    pendingDurabilityBySession.set(session, wrapped);
+}
+
+/** Synchronously drain any pending RTT-overlapped durability commit registered
+ *  on `session`. Idempotent and O(1) when nothing is pending. */
+export function flushPendingDurability(session: Session): void {
+    const fn = pendingDurabilityBySession.get(session);
+    if (fn === undefined) return;
+    pendingDurabilityBySession.delete(session);
+    fn();
+}
+
 export async function withSessionLock<T>(session: Session, fn: () => T | Promise<T>): Promise<T> {
     const prev = session.lockChain ?? Promise.resolve();
     let release!: () => void;
@@ -1743,6 +1785,7 @@ export async function withSessionLock<T>(session: Session, fn: () => T | Promise
     session.lockChain = prev.then(() => done);
     await prev;
     try {
+        flushPendingDurability(session);
         return await fn();
     } finally {
         release();

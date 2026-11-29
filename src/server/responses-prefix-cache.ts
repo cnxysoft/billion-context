@@ -3,6 +3,8 @@ import type { BiliMessage, ResponseInputItem, ResponsesProjection, ResponsesRequ
 import { remapResponsesPartBindingSourceId, responsesToCoreWithToolImages } from "../responses-tool-output.js";
 import { markerArtifactCount, stripRawStage, type RawStripCounts } from "../marker/engine.js";
 import type { Stage0PrefixPinCache } from "../snapshot/stage0.js";
+import type { IncomingImageCandidate } from "../image-restore.js";
+import { estimateResponsesInputArrayTokens } from "../preflight.js";
 
 type ResponseLayoutSlot = ResponsesProjection["layout"][number];
 
@@ -31,6 +33,9 @@ export interface ResponsesPrefixEntry {
     prefixRawTextComparable: boolean;
     prefixMayCarryImages: boolean;
     prefixImageTotals?: { key: string; prior: number; nImages: number };
+    prefixImageCandidates?: IncomingImageCandidate[];
+    prefixRawInputTokens?: number;
+    prefixChainClean?: boolean;
     prefixUpperChars?: number;
     prefixPinCache?: Stage0PrefixPinCache;
     prefixPostStripInput: ResponseInputItem[];
@@ -71,6 +76,7 @@ export interface ResponsesPrefixSeedContext {
     rawWireCount: number;
     rawTextComparable: boolean;
     bodyMayCarryImages: boolean;
+    chainClean?: boolean;
 }
 
 export interface IncrementalProjectionResult {
@@ -107,27 +113,6 @@ export function evictResponsesPrefixEntry(sessionId: string): void {
 
 export function getResponsesPrefixCacheStats(): Readonly<typeof stats> & { entries: number } {
     return { ...stats, entries: cacheEntries.length };
-}
-
-/** Attach lazily computed (or incrementally advanced) inbound image totals
- *  onto the active prefix entry for `sessionId`, so warm HIT turns avoid
- *  re-walking 40K+ prefix items on every turn. */
-export function setResponsesPrefixImageTotals(
-    sessionId: string,
-    totals: { key: string; prior: number; nImages: number },
-): void {
-    const entry = cacheEntries.find((e) => e.sessionId === sessionId);
-    if (entry) entry.prefixImageTotals = totals;
-}
-
-export function setResponsesPrefixUpperChars(sessionId: string, chars: number): void {
-    const entry = cacheEntries.find((e) => e.sessionId === sessionId);
-    if (entry) entry.prefixUpperChars = chars;
-}
-
-export function setResponsesPrefixPinCache(sessionId: string, pinCache: Stage0PrefixPinCache): void {
-    const entry = cacheEntries.find((e) => e.sessionId === sessionId);
-    if (entry) entry.prefixPinCache = pinCache;
 }
 
 function shouldDropAllReasoningEnv(): boolean {
@@ -742,7 +727,10 @@ function armTimer(sessionId: string, entryRef: { current?: ResponsesPrefixEntry 
     return timer;
 }
 
-/** Commit an incrementally updated cache entry after a fastpath hit. */
+/** Commit an incrementally updated cache entry after a fastpath hit.
+ *  Returns the newly stored `ResponsesPrefixEntry` (so callers attach derived
+ *  per-entry metadata directly onto THIS entry rather than by sessionId), or
+ *  `null` when the turn is ineligible to advance the cache. */
 export function commitIncrementalResponsesPrefixEntry(params: {
     sessionId: string;
     hit: ResponsesPrefixFastpathHit;
@@ -756,12 +744,14 @@ export function commitIncrementalResponsesPrefixEntry(params: {
     nextMarkerCounts: RawStripCounts;
     nextRawTextComparable: boolean;
     nextMayCarryImages: boolean;
-}): boolean {
-    if (!isResponsesPrefixCacheEnabled()) return false;
+    nextChainClean?: boolean;
+    tailRawInputTokens?: number;
+}): ResponsesPrefixEntry | null {
+    if (!isResponsesPrefixCacheEnabled()) return null;
     const { hit, sessionId, nextPostStripInput, nextProjection } = params;
-    if (nextPostStripInput.length === 0) return false;
+    if (nextPostStripInput.length === 0) return null;
     // Only re-check the latest user item if tail contained one.
-    if (hit.tailItems.length > 0 && !lastUserTurnIsStripInvariant(nextPostStripInput)) return false;
+    if (hit.tailItems.length > 0 && !lastUserTurnIsStripInvariant(nextPostStripInput)) return null;
 
     const prev = hit.entry;
     const sameSession = prev.sessionId === sessionId;
@@ -780,6 +770,10 @@ export function commitIncrementalResponsesPrefixEntry(params: {
         nextToolNames.set(callId, name);
     }
 
+    const nextRawInputTokens = prev.prefixRawInputTokens !== undefined
+        ? prev.prefixRawInputTokens + (params.tailRawInputTokens ?? estimateResponsesInputArrayTokens(hit.tailItems))
+        : undefined;
+
     const entryRef: { current?: ResponsesPrefixEntry } = {};
     const entry: ResponsesPrefixEntry = {
         sessionId,
@@ -790,16 +784,20 @@ export function commitIncrementalResponsesPrefixEntry(params: {
         prefixRawWireCount: prev.prefixRawWireCount + hit.tailItems.length,
         prefixRawTextComparable: params.nextRawTextComparable,
         prefixMayCarryImages: params.nextMayCarryImages,
-        ...(sameSession && prev.prefixPinCache !== undefined ? { prefixPinCache: prev.prefixPinCache } : {}),
-        prefixPostStripInput: nextPostStripInput,
+        ...(nextRawInputTokens !== undefined ? { prefixRawInputTokens: nextRawInputTokens } : {}),
+        ...(params.nextChainClean !== undefined ? { prefixChainClean: params.nextChainClean } : {}),
+        // Clone mutable array/set containers so downstream in-place mutations
+        // (e.g. overflowRefold re-running prepareResponses on parsed.input) can
+        // never corrupt the cached entry (H3).
+        prefixPostStripInput: nextPostStripInput.slice(),
         prefixTypedItems: params.nextTypedItems,
         prefixDroppedEmpty: params.nextDroppedEmpty,
-        prefixMarkerCounts: params.nextMarkerCounts,
-        prefixMsgs: nextProjection.msgs,
-        prefixLayout: nextProjection.layout,
+        prefixMarkerCounts: { ...params.nextMarkerCounts },
+        prefixMsgs: nextProjection.msgs.slice(),
+        prefixLayout: nextProjection.layout.slice(),
         prefixInputSystemParts: prev.prefixInputSystemParts,
-        prefixPreamble: nextProjection.preamble,
-        prefixCustomToolCallIds: nextProjection.customToolCallIds,
+        prefixPreamble: nextProjection.preamble.slice(),
+        prefixCustomToolCallIds: new Set(nextProjection.customToolCallIds),
         prefixDroppedReasoning: nextProjection.droppedReasoning,
         prefixHeadRole: prev.prefixHeadRole,
         prefixBaseIdCounts: nextBaseIdCounts,
@@ -813,7 +811,10 @@ export function commitIncrementalResponsesPrefixEntry(params: {
     };
     entryRef.current = entry;
     storeEntry(entry);
-    return true;
+    // Detach pin cache from replaced same-session entry so ownership transfer
+    // cannot alias any surviving reference.
+    if (sameSession) prev.prefixPinCache = undefined;
+    return entry;
 }
 
 /** Seed the prefix cache on a cold turn (after full `responsesToCore` succeeded). */
@@ -826,7 +827,7 @@ export function seedResponsesPrefixCache(params: {
     typedItems: number;
     droppedEmpty: number;
     markerCounts: RawStripCounts;
-}): { seeded: boolean; tookMs: number; bytes: number } {
+}): { seeded: boolean; tookMs: number; bytes: number; entry?: ResponsesPrefixEntry } {
     if (!isResponsesPrefixCacheEnabled()) return { seeded: false, tookMs: 0, bytes: 0 };
     const { sessionId, seed, parsed, postStripInput, projection } = params;
     if (postStripInput.length === 0) return { seeded: false, tookMs: 0, bytes: 0 };
@@ -858,6 +859,7 @@ export function seedResponsesPrefixCache(params: {
     }
 
     const prefixCanonicalSysDev = extractInputCanonicalSysDev(postStripInput);
+    const prefixRawInputTokens = estimateResponsesInputArrayTokens(postStripInput);
 
     const entryRef: { current?: ResponsesPrefixEntry } = {};
     const entry: ResponsesPrefixEntry = {
@@ -869,6 +871,8 @@ export function seedResponsesPrefixCache(params: {
         prefixRawWireCount: seed.rawWireCount,
         prefixRawTextComparable: seed.rawTextComparable,
         prefixMayCarryImages: seed.bodyMayCarryImages,
+        prefixRawInputTokens,
+        ...(seed.chainClean !== undefined ? { prefixChainClean: seed.chainClean } : {}),
         prefixPostStripInput: postStripInput.slice(),
         prefixTypedItems: params.typedItems,
         prefixDroppedEmpty: params.droppedEmpty,
@@ -894,5 +898,6 @@ export function seedResponsesPrefixCache(params: {
         seeded: true,
         tookMs: Number((performance.now() - t0).toFixed(1)),
         bytes: entry.prefixByteLen,
+        entry,
     };
 }

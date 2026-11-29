@@ -649,7 +649,7 @@ export class UnifiedShadow {
      *  message log authoritatively, so the ingest uses the raw tail whenever
      *  available; both digest legs go through the same override, so parity
      *  accounting stays honest. */
-    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore, opts?: { deferVerify?: boolean; asyncVerify?: boolean }): void {
+    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore, opts?: { deferVerify?: boolean; asyncVerify?: boolean; isStale?: () => boolean }): void {
         // #3931 step 3: network backend — the ingest runs on the serial
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
@@ -786,7 +786,7 @@ export class UnifiedShadow {
                     legacy.state.blocks.length > ASYNC_VERIFY_MIN_BLOCKS
                 );
                 if (useAsync) {
-                    this.scheduleAsyncVerify(legacy);
+                    this.scheduleAsyncVerify(legacy, opts?.isStale);
                 } else {
                     this.stats.verifySamples++;
                     const sessionRow = this.sync.getSessionRow(legacy.id);
@@ -818,12 +818,17 @@ export class UnifiedShadow {
         if (rearmPending) this.pendingVerifySessions.add(sessionId);
     }
 
-    private scheduleAsyncVerify(legacy: LegacySessionLike): void {
+    private scheduleAsyncVerify(legacy: LegacySessionLike, isStale?: () => boolean): void {
         const snapshot: LegacySessionLike = {
             ...legacy,
             state: {
                 ...legacy.state,
-                blocks: [...legacy.state.blocks],
+                blocks: legacy.state.blocks.map((b) => ({
+                    ...b,
+                    ...(Array.isArray((b as { effectiveMessageIds?: unknown }).effectiveMessageIds)
+                        ? { effectiveMessageIds: [...(b as { effectiveMessageIds: string[] }).effectiveMessageIds] }
+                        : {}),
+                })),
                 messageRefs: {
                     byRaw: { ...legacy.state.messageRefs.byRaw },
                     byRef: { ...legacy.state.messageRefs.byRef },
@@ -851,19 +856,29 @@ export class UnifiedShadow {
             job.timer = timer;
         };
 
+        const abortIfStale = (): boolean => {
+            if (!isStale?.()) return false;
+            this.activeAsyncVerify.delete(id);
+            this.pendingVerifySessions.add(id);
+            return true;
+        };
+
         const step = (): void => {
             job.timer = null;
             if (this.closed || this.sync === null || this.activeAsyncVerify.get(id)?.gen !== gen) return;
+            if (abortIfStale()) return;
             try {
                 const sliceStart = performance.now();
                 if (verifier === null) {
                     const sessionRow = this.sync.getSessionRow(id);
                     if (!sessionRow) throw new Error(`session row missing after ingest: ${id}`);
                     verifier = new BatchedViewVerification(snapshot, sessionRow, this.sync.getRefs(id), this.sync.getDeadRefs(id), this.sync.getCcrEntries(id), this.sync.getStateFields(id), this.sync.getOrphanViews(id) ?? {});
+                    if (abortIfStale()) return;
                     scheduleNext();
                     return;
                 }
                 while (!blocksDone) {
+                    if (abortIfStale()) return;
                     const rows = this.sync.getBlocks(id, { limit: VERIFY_BATCH_SIZE, offset: blockOffset });
                     verifier.addBlocks(rows);
                     blockOffset += VERIFY_BATCH_SIZE;
@@ -877,6 +892,7 @@ export class UnifiedShadow {
                     }
                 }
                 while (msgOffset < verifier.messageSeqs.length) {
+                    if (abortIfStale()) return;
                     const seqs = verifier.messageSeqs.slice(msgOffset, msgOffset + VERIFY_BATCH_SIZE);
                     verifier.addMessages(this.sync.getMessages(id, { seqs }));
                     msgOffset += VERIFY_BATCH_SIZE;
@@ -886,6 +902,7 @@ export class UnifiedShadow {
                     }
                 }
                 if (this.closed || this.sync === null || this.activeAsyncVerify.get(id)?.gen !== gen) return;
+                if (abortIfStale()) return;
                 this.activeAsyncVerify.delete(id);
                 this.stats.verifySamples++;
                 const verified = verifier.finish();

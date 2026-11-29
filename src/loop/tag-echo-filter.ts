@@ -1740,11 +1740,19 @@ function stripTextWithOptions(text: string, drop: boolean, requestText?: string,
     return out;
 }
 
+function isReasoningPartType(type: unknown): boolean {
+    return type === "reasoning_text" || type === "summary_text" || type === "thinking" || type === "redacted_thinking";
+}
+
 function stripParts(content: unknown, drop: boolean, requestText?: string, opts?: TextStripOptions): unknown {
     if (!Array.isArray(content)) return content;
     return content.map((part) => {
-        if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
-            return { ...(part as Record<string, unknown>), text: stripTextWithOptions((part as Record<string, unknown>).text as string, drop, requestText, opts) };
+        if (part && typeof part === "object") {
+            const p = part as Record<string, unknown>;
+            if (isReasoningPartType(p.type)) return part;
+            if (typeof p.text === "string") {
+                return { ...p, text: stripTextWithOptions(p.text, drop, requestText, opts) };
+            }
         }
         return part;
     });
@@ -1753,6 +1761,10 @@ function stripParts(content: unknown, drop: boolean, requestText?: string, opts?
 function stripItemContent(it: unknown, drop: boolean, requestText?: string, opts?: TextStripOptions): unknown {
     if (!it || typeof it !== "object") return it;
     const io = it as Record<string, unknown>;
+    // KDD #10: reasoning items are thinking-channel payloads — byte-verbatim,
+    // never rewritten (matches stripOpenaiChatText leaving reasoning_content
+    // alone and the adapters' identity filters).
+    if (io.type === "reasoning") return it;
     let out: Record<string, unknown> | undefined;
     const set = (k: string, v: unknown): void => {
         out ??= { ...io };
