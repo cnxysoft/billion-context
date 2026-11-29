@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { BiliMessage, ResponseInputItem, ResponsesProjection, ResponsesRequestBody } from "acp-kernel/wire";
 import { remapResponsesPartBindingSourceId, responsesToCoreWithToolImages } from "../responses-tool-output.js";
 import { markerArtifactCount, stripRawStage, type RawStripCounts } from "../marker/engine.js";
+import type { Stage0PrefixPinCache } from "../snapshot/stage0.js";
 
 type ResponseLayoutSlot = ResponsesProjection["layout"][number];
 
@@ -30,6 +31,8 @@ export interface ResponsesPrefixEntry {
     prefixRawTextComparable: boolean;
     prefixMayCarryImages: boolean;
     prefixImageTotals?: { key: string; prior: number; nImages: number };
+    prefixUpperChars?: number;
+    prefixPinCache?: Stage0PrefixPinCache;
     prefixPostStripInput: ResponseInputItem[];
     prefixTypedItems: number;
     prefixDroppedEmpty: number;
@@ -115,6 +118,16 @@ export function setResponsesPrefixImageTotals(
 ): void {
     const entry = cacheEntries.find((e) => e.sessionId === sessionId);
     if (entry) entry.prefixImageTotals = totals;
+}
+
+export function setResponsesPrefixUpperChars(sessionId: string, chars: number): void {
+    const entry = cacheEntries.find((e) => e.sessionId === sessionId);
+    if (entry) entry.prefixUpperChars = chars;
+}
+
+export function setResponsesPrefixPinCache(sessionId: string, pinCache: Stage0PrefixPinCache): void {
+    const entry = cacheEntries.find((e) => e.sessionId === sessionId);
+    if (entry) entry.prefixPinCache = pinCache;
 }
 
 function shouldDropAllReasoningEnv(): boolean {
@@ -777,6 +790,7 @@ export function commitIncrementalResponsesPrefixEntry(params: {
         prefixRawWireCount: prev.prefixRawWireCount + hit.tailItems.length,
         prefixRawTextComparable: params.nextRawTextComparable,
         prefixMayCarryImages: params.nextMayCarryImages,
+        ...(sameSession && prev.prefixPinCache !== undefined ? { prefixPinCache: prev.prefixPinCache } : {}),
         prefixPostStripInput: nextPostStripInput,
         prefixTypedItems: params.nextTypedItems,
         prefixDroppedEmpty: params.nextDroppedEmpty,

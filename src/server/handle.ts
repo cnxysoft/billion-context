@@ -840,7 +840,7 @@ async function handleRequest(
     if (!featureEnabled("passDshExtensions")) parsed = withoutDshClientExtensions(parsed);
     // Capture the raw-wire verdict before unwrapping or preparing can mutate
     // parsed. Only these scalars are needed for the post-forward bookkeeping.
-    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, responsesFastpathRawTextComparable) : undefined;
+    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, responsesFastpathRawTextComparable, responsesFastpathHit !== undefined) : undefined;
     // Only Claude Code answers the decline by dropping threads. It defers MCP tools behind tool
     // search, so its bili MCP registration (keyed by its session id) counts when the tools are off the wire.
     const ccSessionId = req.headers["x-claude-code-session-id"];
@@ -4043,6 +4043,7 @@ async function handleRequest(
                     // Transport failures and locally forged replies can return
                     // before the upstream response boundary.
                     pendingForward.prepared?.deferredDurabilityCommit?.();
+                    if (rawWireMetadata !== undefined) void rawWireMetadata.wireHash;
                     deferredIdentifiedChain = null;
                     releaseRequestInput();
                 }

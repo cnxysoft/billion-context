@@ -809,3 +809,97 @@ test("responses prefix cache defers SEED + flushOrSkip into RTT overlap and matc
         _resetSessionsForTest();
     }
 });
+
+test("reconcileFoldCoverage steady-residual witness matches full path with permanent missing ids and invalidates if missing id reappears", () => {
+    const makeMsgs = (count: number): CoreMessage[] => {
+        const arr: CoreMessage[] = [];
+        for (let i = 0; i < count; i++) {
+            arr.push({
+                id: `h_${String(i).padStart(16, "0")}`,
+                role: i % 2 === 0 ? "user" : "assistant",
+                contentType: "text",
+                text: `steady residual msg ${i}`,
+            });
+        }
+        return arr;
+    };
+
+    const msgs1 = makeMsgs(50);
+    // 40 present covered ids + 12 permanently missing historical ids (>= FOLD_DRIFT_ESCALATE_MIN_UNMATCHED=10,
+    // hardDirectMajority 40/52 = 77% — mirrors real long-session steady-state partial interior loss).
+    const missingIds = Array.from({ length: 12 }, (_, i) => `h_missing_${String(i).padStart(8, "0")}`);
+    const makeSessionWithResidual = () => {
+        const s = createSession("fold-residual-sess", { protocol: "responses", upstreamOrigin: "http://127.0.0.1" });
+        s.metadata.pluginAgent = "dsh";
+        // Mirror the real long-session steady-state partial interior loss:
+        // missing covered ids were anchored as text, foldEpisodeOrder predates
+        // the wire (so wireContinuity=false, totalDrift=true), and
+        // hardDirectMajority (40/52 = 77%) notes partial interior loss once.
+        const priorAnchors: Record<string, { c: string; b: number }> = {};
+        for (const id of missingIds) priorAnchors[id] = { c: "text", b: 24 };
+        s.metadata.foldAnchors = priorAnchors;
+        s.metadata.foldEpisodeOrder = [
+            ...msgs1.slice(0, 10).map((m) => m.id),
+            ...missingIds,
+            ...msgs1.slice(10).map((m) => m.id),
+        ];
+        s.metadata.foldDriftStreak = 1;
+        const eff = [...msgs1.slice(0, 40).map((m) => m.id), ...missingIds];
+        s.state.blocks.push({
+            blockId: "b_1",
+            active: true,
+            startRef: "m00001",
+            endRef: "m00052",
+            summary: "Block 1 summary",
+            directMessageIds: eff,
+            directBlockIds: [],
+            descendantBlockIds: [],
+            effectiveMessageIds: eff,
+            originalTokens: 1000,
+            summaryTokens: 60,
+            compressCallId: "call_real_res_1",
+            tier: 1,
+            createdAt: 1,
+        } as unknown as (typeof s.state.blocks)[number]);
+        return s;
+    };
+
+    const sFast = makeSessionWithResidual();
+    const sFull = makeSessionWithResidual();
+    const logsFast: string[] = [];
+    const logsFull: string[] = [];
+
+    // Turn 1: establishes episode order / notes majority loss
+    const r1Fast = reconcileFoldCoverage(sFast, msgs1, { mode: "repair", sessionId: sFast.id, inboundMessageCount: msgs1.length, log: (_l, m) => logsFast.push(m) });
+    const r1Full = reconcileFoldCoverage(sFull, msgs1, { mode: "repair", sessionId: sFull.id, inboundMessageCount: msgs1.length, log: (_l, m) => logsFull.push(m) });
+    assert.deepEqual(r1Fast, r1Full);
+    assert.equal(r1Fast.unmatched, 12);
+
+    // Turn 2: settles continuity / streak classification and arms steady-residual witness
+    const msgs2 = makeMsgs(52);
+    const r2Fast = reconcileFoldCoverage(sFast, msgs2, { mode: "repair", sessionId: sFast.id, inboundMessageCount: msgs2.length, pureAppendTail: 2, log: (_l, m) => logsFast.push(m) });
+    const r2Full = reconcileFoldCoverage(sFull, msgs2, { mode: "repair", sessionId: sFull.id, inboundMessageCount: msgs2.length, log: (_l, m) => logsFull.push(m) });
+    assert.deepEqual(r2Fast, r2Full);
+    assert.equal(sFast.metadata.foldDriftStreak, sFull.metadata.foldDriftStreak);
+    assert.equal(hasCleanFoldReconcileWitness(sFast, msgs2.length, msgs2[msgs2.length - 1]!.id, msgs2[0]!.id), true);
+
+    // Turn 3: pure append of 2 messages -> O(tail) witness hits and matches full pass verbatim
+    const msgs3 = makeMsgs(54);
+    const r3Fast = reconcileFoldCoverage(sFast, msgs3, { mode: "repair", sessionId: sFast.id, inboundMessageCount: msgs3.length, pureAppendTail: 2, log: (_l, m) => logsFast.push(m) });
+    const r3Full = reconcileFoldCoverage(sFull, msgs3, { mode: "repair", sessionId: sFull.id, inboundMessageCount: msgs3.length, log: (_l, m) => logsFull.push(m) });
+    assert.deepEqual(r3Fast, r3Full);
+    assert.equal(sFast.metadata.foldDriftStreak, sFull.metadata.foldDriftStreak);
+    assert.deepEqual(sFast.metadata.foldAnchorOrder, sFull.metadata.foldAnchorOrder);
+    assert.deepEqual(sFast.metadata.foldPositions, sFull.metadata.foldPositions);
+    assert.equal(logsFast.length, logsFull.length);
+
+    // Turn 4: if a previously missing id reappears in the appended tail -> witness falls back to full pass
+    const msgs4: CoreMessage[] = [
+        ...msgs3,
+        { id: missingIds[0]!, role: "user", contentType: "text", text: "reappeared" },
+    ];
+    const r4Fast = reconcileFoldCoverage(sFast, msgs4, { mode: "repair", sessionId: sFast.id, inboundMessageCount: msgs4.length, pureAppendTail: 1, log: (_l, m) => logsFast.push(m) });
+    const r4Full = reconcileFoldCoverage(sFull, msgs4, { mode: "repair", sessionId: sFull.id, inboundMessageCount: msgs4.length, log: (_l, m) => logsFull.push(m) });
+    assert.deepEqual(r4Fast, r4Full);
+    assert.equal(r4Fast.unmatched, 11);
+});

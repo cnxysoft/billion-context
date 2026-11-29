@@ -3001,7 +3001,7 @@ const CLIPPED_REPORT_MIN_RATIO = 16;
 // shrinks → the next estimate drops). Turn 1 of a fresh explicit session
 // still feeds 0 (nothing measured yet; nothing pending either), so
 // first-turn behavior is byte-identical to pre-#728.
-export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inboundImageTokens = 0): { tokens: number; source: "usage" | "estimate" } {
+export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inboundImageTokens = 0, precomputedUpperChars?: number): { tokens: number; source: "usage" | "estimate" } {
     // #4383: branch 1's usage grade describes the cycle that PRODUCED it — it
     // says nothing about whether reports are still arriving. When the anchor
     // is cycle-stale (the last send's relay estimate outranks the last settle
@@ -3031,7 +3031,7 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
     // size dimension can: a usage sample cannot describe a resent history whose
     // own upper bound is ~an order of magnitude larger. Fall through to the
     // local estimate then — the nudge sizes the payload it actually sees.
-    const payloadUpperNow = estimateCoreMessagesUpper(msgs) + inboundImageTokens;
+    const payloadUpperNow = (precomputedUpperChars ?? estimateCoreMessagesUpper(msgs)) + inboundImageTokens;
     const anchorImpossible = session.stats.lastInputTokens > 0
         && (session.stats.lastUsagePayloadUpper ?? 0) > 0
         && payloadUpperNow >= session.stats.lastInputTokens * SIDE_LANE_ANCHOR_IMPOSSIBLE_RATIO

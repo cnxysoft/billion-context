@@ -595,7 +595,12 @@ interface PluginWireMetadata {
 
 /** Capture the raw request's snapshot evidence before prepare mutates its
  *  parsed view. Only these scalars need to survive forwarding. */
-export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, overrideTextComparable?: boolean): PluginWireMetadata {
+export function preparePluginWireMetadata(
+    rawWire: Buffer,
+    parsedWire: unknown,
+    overrideTextComparable?: boolean,
+    deferHash = false,
+): PluginWireMetadata {
     let textComparable = false;
     if (overrideTextComparable !== undefined) {
         textComparable = overrideTextComparable;
@@ -609,7 +614,21 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, 
             textComparable = false;
         }
     }
-    return { wireHash: createHash("sha256").update(rawWire).digest("hex"), textComparable };
+    if (!deferHash) {
+        return { wireHash: createHash("sha256").update(rawWire).digest("hex"), textComparable };
+    }
+    let pendingBuf: Buffer | undefined = rawWire;
+    let cachedHash: string | undefined;
+    return {
+        get wireHash(): string {
+            if (cachedHash === undefined) {
+                cachedHash = createHash("sha256").update(pendingBuf ?? Buffer.alloc(0)).digest("hex");
+                pendingBuf = undefined;
+            }
+            return cachedHash;
+        },
+        textComparable,
+    };
 }
 
 export function isComparableWireHistory(value: unknown): boolean {

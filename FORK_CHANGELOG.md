@@ -45,8 +45,11 @@
 
 ## 变更日志
 
+### 2026-11-30
+- **热轮 `rec` / `s0` / `prePrep` 深度加速** — 将 `fold-reconcile` 纯追加 `O(tail)` 见证扩展至稳态残余会话（历史存在永久缺失 ID 但 0 重锚/日志已收口时跳过每轮 49K 全扫，若尾部重新出现缺失 ID 或块结构变化自动回退全量）；`runStage0` 在 `declaredIds.length === msgs.length` 时跳过无用的 49K `wirePinGroups` Map 分配，新增纯追加前缀 pin 缓存（仅校验与浅拷贝 2–3 条尾消息）并在 `egressPlane=off` 时将已同步会话的 `l1_world` SQLite 游标更新延后至 RTT 重叠窗口；`effectiveTokenCount` 复用 `O(tail)` `prefixUpperChars`；`msgid-pin` 校验改用 ASCII 字符码快路径（保持 `msgid-rule-parity` 100% 一致）；`preparePluginWireMetadata` 对前缀缓存命中轮延迟计算整包 SHA-256 避开重复 60 MiB 同步哈希。
+
 ### 2026-11-29
-- **冷/热轮 TTFT 联合加速与慢轮阶段计时** — 修复合并上游 `#5874` 后同步 `SessionStore.flushOrSkip` 架空 `deferDurabilityIngest` RTT 重叠落盘的问题（四条车道在 `egressPlane=off` 且非 `snapshotRender` 时将落盘放回上游 RTT 窗口，实测冷轮省 ~6.3 s、热轮省 ~1.9 s）；将 Responses 冷轮前缀缓存 `SEED` 移入 RTT 重叠窗口；在 `dsh-native` 中以 JSON 尾插替代 60 MiB 全量 `JSON.stringify` 写入 `biliMsgIds`；`prepare-responses` 改为 `O(tail)` 增量图片估算并去重同轮 `imageReserveFor` / `countSystemAndToolsTokens` 扫描；新增纯数值慢轮 `[responses-timing]` 聚合阶段耗时日志（≥ 500 ms 触发）及对应端到端单测。
+- **`544dea122`** — 冷/热轮 TTFT 联合加速与慢轮阶段计时：修复合并上游 `#5874` 后同步 `SessionStore.flushOrSkip` 架空 `deferDurabilityIngest` RTT 重叠落盘的问题（四条车道在 `egressPlane=off` 且非 `snapshotRender` 时将落盘放回上游 RTT 窗口，实测冷轮省 ~6.3 s、热轮省 ~1.9 s）；将 Responses 冷轮前缀缓存 `SEED` 移入 RTT 重叠窗口；在 `dsh-native` 中以 JSON 尾插替代 60 MiB 全量 `JSON.stringify` 写入 `biliMsgIds`；`prepare-responses` 改为 `O(tail)` 增量图片估算并去重同轮 `imageReserveFor` / `countSystemAndToolsTokens` 扫描；新增纯数值慢轮 `[responses-timing]` 聚合阶段耗时日志（≥ 500 ms 触发）及对应端到端单测。
 - **`714f45665`** — Fork 结构整理与文档完善：将 `2026-11-23_dsh-p0-ttft` 更名为长期默认分支 `fork`，保持 `master` 纯净同步上游；更新 `README.md` / `README.zh-CN.md` 顶部 Fork 说明并新增 `FORK_CHANGELOG.md`；将 Fork CI 工作流切换至 `fork` 分支并补充 `workflow_dispatch` 与新增测试项。
 - **`854a4569b`** — 合并上游 `origin/master` 至 **`v0.1.217` + PR `#7891`**（`24ba3ad09`，含自 `371930c5c` 以来的 669 个提交 / 77 个 PR），完整保留全部 34 项 Fork 优化与修复；推进 `kernel/package.json` 至 `0.0.215`；修复合并引入的 `#6785` slimCcrEnvelope 适配、`#5792` 无宿主消息早退守卫与 `#7857` 同步+延迟 preset 覆盖包装，全量 `typecheck`、`build`、kernel 1,697 单测、pi-subagents 275 单测及回归套件通过。
 

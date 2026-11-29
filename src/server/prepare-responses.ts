@@ -22,7 +22,7 @@ import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, saniti
 import { hasCleanFoldReconcileWitness, METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
-import { runStage0 } from "../snapshot/stage0.js";
+import { runStage0, type Stage0PrefixPinCache } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs } from "../msgid-pin.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
@@ -57,7 +57,7 @@ import { applyImageRescaleItems } from "../image-rescale.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrementalResponsesPrefixEntry, evictResponsesPrefixEntry, seedResponsesPrefixCache, setResponsesPrefixImageTotals, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
+import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrementalResponsesPrefixEntry, evictResponsesPrefixEntry, seedResponsesPrefixCache, setResponsesPrefixImageTotals, setResponsesPrefixPinCache, setResponsesPrefixUpperChars, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressSeqs } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
@@ -270,6 +270,8 @@ export async function prepareResponses(
     // RTT overlap window when deferDurabilityIngest=true (next turn cannot arrive
     // until after upstream responds, so cold-turn TTFT pays 0ms for seeding).
     let pendingPrefixSeed: (() => void) | undefined;
+    let pendingStage0Cursor: (() => void) | undefined;
+    let pendingPinCache: Stage0PrefixPinCache | undefined;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
     try {
@@ -437,6 +439,7 @@ export async function prepareResponses(
         // SUBSUMED by runStage0 (same validateMsgIds+applyMsgIdPin under the
         // pluginLaneServerHistory gate); the pinned `msgs` flows through the
         // render below to the kernel/store. No double-pin.
+        const pureAppendTail = inc !== null ? inc.tailMsgs.length : undefined;
         const s0 = runStage0({
             sessionId,
             lane: "responses",
@@ -451,8 +454,16 @@ export async function prepareResponses(
             // the pluginAgent when a non-empty string, else "proxy") so the
             // two cannot drift apart.
             convBound: session.metadata["egressAuthority"] === true ? (typeof session.metadata["pluginAgent"] === "string" && session.metadata["pluginAgent"] !== "") : undefined,
+            pureAppendTail,
+            prefixPinCache: fastpathHit?.entry.sessionId === sessionId ? fastpathHit.entry.prefixPinCache : undefined,
+            onPrefixPinCache: (c) => {
+                pendingPinCache = c;
+                setResponsesPrefixPinCache(sessionId, c);
+            },
+            deferCursor: deferDurabilityIngest === true && !egressPlaneGateOn(),
             log,
         });
+        if (s0.deferredCursor !== undefined) pendingStage0Cursor = s0.deferredCursor;
         if (s0.pinned !== null) {
             msgs = s0.pinned;
             originalMessages = msgs;
@@ -538,7 +549,19 @@ export async function prepareResponses(
             inboundImageReserve = imageReserveFor(session, "responses", parsed, opts, imgOrigin);
         }
         tImgInEnd = performance.now();
-        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, inboundImageReserve);
+        let precomputedUpperChars: number | undefined;
+        if (inc !== null && fastpathHit !== undefined && renderMsgs === msgs) {
+            let prefixChars = fastpathHit.entry.prefixUpperChars;
+            if (prefixChars === undefined) {
+                prefixChars = estimateCoreMessagesUpper(fastpathHit.entry.prefixMsgs);
+                fastpathHit.entry.prefixUpperChars = prefixChars;
+            }
+            let tailChars = 0;
+            for (const m of inc.tailMsgs) tailChars += (m.text ?? "").length;
+            precomputedUpperChars = prefixChars + tailChars;
+            setResponsesPrefixUpperChars(sessionId, precomputedUpperChars);
+        }
+        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, inboundImageReserve, precomputedUpperChars);
         // Absorb markers ride in the kernel's processTurn output (gated by
         // config.absorb). The marker/text protocol has no native tool channel,
         // so strip absorb from the loop config there (both modes).
@@ -572,11 +595,11 @@ export async function prepareResponses(
         // #3686: host policy — a declared plugin host with a codex-shaped UA is not codex.
         const codexLane = !isCompactionTrigger && isCodexHost(req.headers);
         const dshLane = !isCompactionTrigger && laneDecisions.profile.compactsClientSide; // #3417 registry property (dsh native compaction, #2432)
-        const pureAppendTail = inc !== null ? inc.tailMsgs.length : undefined;
         const pureAppendPrefixClean = pureAppendTail !== undefined && hasCleanFoldReconcileWitness(
             session,
             msgs.length - pureAppendTail,
             msgs[msgs.length - pureAppendTail - 1]?.id,
+            msgs[0]?.id,
         );
         if ((codexLane || dshLane) && !pureAppendPrefixClean && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
@@ -1087,12 +1110,18 @@ export async function prepareResponses(
     const commitDurability = () => {
         const seedFn = pendingPrefixSeed;
         pendingPrefixSeed = undefined;
+        const cursorFn = pendingStage0Cursor;
+        pendingStage0Cursor = undefined;
+        const pinCacheToAttach = pendingPinCache;
+        pendingPinCache = undefined;
+        if (cursorFn) cursorFn();
         getStore().ingestRowsNow(session);
         // #5874 P2-final: the in-request snapshot flush above already persisted
         // this revision; re-arm the debounce only if the session mutated since
         // (stats probes land at the next flush) or the flush never landed.
         if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
         if (seedFn) seedFn();
+        if (pinCacheToAttach !== undefined) setResponsesPrefixPinCache(sessionId, pinCacheToAttach);
     };
     let deferredDurabilityCommit: (() => void) | undefined;
     if (deferDurabilityIngest === true) {

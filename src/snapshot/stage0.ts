@@ -42,6 +42,13 @@ import { egressPlaneGateOn } from "../knobs.js";
 import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
 import { checkR3Identity, FoundationRejectError, r3FaultTracker } from "./plane.js";
 
+export interface Stage0PrefixPinCache {
+    declaredIds: string[];
+    pinnedMsgs: BiliMessage[];
+    idSet: Set<string>;
+    cursorSynced: boolean;
+}
+
 export interface Stage0Input {
     sessionId: string;
     /** Lane name for log prefixes only ("openai" | "responses"). */
@@ -76,6 +83,16 @@ export interface Stage0Input {
      *  (D3: a hit turn still refreshes the cursor — this field is now
      *  informational for logs only.) */
     wpHit?: unknown;
+    /** Cryptographically verified pure-append tail count (from Responses prefix
+     *  cache HIT). When paired with `prefixPinCache`, allows O(tail) validation
+     *  and message pinning instead of cloning 49K+ objects every turn. */
+    pureAppendTail?: number;
+    prefixPinCache?: Stage0PrefixPinCache;
+    onPrefixPinCache?: (cache: Stage0PrefixPinCache) => void;
+    /** When true (egressPlane=off, deferDurabilityIngest=true) and this turn is a
+     *  pure-append continuation of an already-synced cursor, return the SQLite
+     *  cursor update as `deferredCursor` so forward() overlaps it with RTT. */
+    deferCursor?: boolean;
     log: (level: string, msg: string) => void;
 }
 
@@ -100,6 +117,9 @@ export interface Stage0Result {
      *  ledger pins the prefix, ride only x-bili-pf-tail-ids. null = neither
      *  form was attempted (no field, no valid tail-ids) — no signal. */
     pinMode: "full" | "incremental" | null;
+    /** Deferred SQLite l1_world cursor refresh (populated only when deferCursor=true
+     *  on an already-synced pure-append continuation). */
+    deferredCursor?: () => void;
 }
 
 export function runStage0(opts: Stage0Input): Stage0Result {
@@ -135,7 +155,10 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // unambiguous by construction: every host that CAN'T prove the split
     // only ever emits the per-core length, so a declared length that
     // matches the group count (not the core count) IS the wire form.
+    // Skip the O(N) Map allocation when declaredIds is absent or already matches
+    // per-core length (wireHit is structurally false in both cases).
     const wireG = (() => {
+        if (declaredIds === null || declaredIds.length === 0 || declaredIds.length === msgs.length) return null;
         const g = wirePinGroups(msgs);
         return g !== null && g.split ? g : null;
     })();
@@ -164,6 +187,8 @@ export function runStage0(opts: Stage0Input): Stage0Result {
         log("debug", `[${sessionId}] [2x2:${lane}] sid is R3-latched — legacy path this turn`);
     }
     let pinned: BiliMessage[] | null = null;
+    let fastPinHit = false;
+    let activePinCache: Stage0PrefixPinCache | undefined = opts.prefixPinCache;
     // #7064 §8: the pin-mode signal (see Stage0Result.pinMode). Set wherever
     // EITHER declared form arrives; the full form ALWAYS wins when present
     // (bootstrap / reanchor must be able to run regardless of mode).
@@ -182,6 +207,61 @@ export function runStage0(opts: Stage0Input): Stage0Result {
             // group guarantees group count < core count, so the two modes
             // never overlap); per-core form byte-identical to before.
             const wireHit = wireG !== null && declaredIds.length !== msgs.length;
+            // O(tail) prefix-cached pin fastpath on pure-append HIT turns:
+            // verify exact string equality over [0..prevLen-1], then validate
+            // and clone ONLY the newly appended tail messages.
+            if (
+                !wireHit &&
+                activePinCache !== undefined &&
+                opts.pureAppendTail !== undefined &&
+                opts.pureAppendTail >= 0
+            ) {
+                const prevLen = msgs.length - opts.pureAppendTail;
+                if (
+                    prevLen > 0 &&
+                    activePinCache.declaredIds.length === prevLen &&
+                    activePinCache.pinnedMsgs.length === prevLen
+                ) {
+                    let prefixEqual = true;
+                    const prevIds = activePinCache.declaredIds;
+                    for (let i = 0; i < prevLen; i++) {
+                        if (declaredIds[i] !== prevIds[i]) {
+                            prefixEqual = false;
+                            break;
+                        }
+                    }
+                    if (prefixEqual) {
+                        const tailIds = opts.pureAppendTail > 0 ? declaredIds.slice(prevLen) : [];
+                        const tailV = tailIds.length === 0
+                            ? ({ ok: true as const, ids: [] as string[] })
+                            : validateMsgIds(tailIds, tailIds.length);
+                        let noDup = tailV.ok;
+                        if (noDup) {
+                            for (let i = 0; i < tailIds.length; i++) {
+                                if (activePinCache.idSet.has(tailIds[i]!)) {
+                                    noDup = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (tailV.ok && noDup) {
+                            if (tailIds.length === 0) {
+                                pinned = activePinCache.pinnedMsgs.slice();
+                            } else {
+                                const tailPinned = applyMsgIdPin(msgs.slice(prevLen), tailV.ids);
+                                pinned = activePinCache.pinnedMsgs.concat(tailPinned);
+                                for (let i = 0; i < tailIds.length; i++) {
+                                    activePinCache.declaredIds.push(tailIds[i]!);
+                                    activePinCache.idSet.add(tailIds[i]!);
+                                }
+                                activePinCache.pinnedMsgs = pinned;
+                            }
+                            fastPinHit = true;
+                        }
+                    }
+                }
+            }
+            if (!fastPinHit) {
             const v = wireHit
                 ? validateWireMsgIds(declaredIds, wireG!)
                 : validateMsgIds(declaredIds, msgs.length);
@@ -189,6 +269,15 @@ export function runStage0(opts: Stage0Input): Stage0Result {
                 pinned = wireHit
                     ? applyWireMsgIdPin(msgs, wireG!, v.ids)
                     : applyMsgIdPin(msgs, v.ids);
+                if (!wireHit && opts.onPrefixPinCache !== undefined) {
+                    activePinCache = {
+                        declaredIds: v.ids.slice(),
+                        pinnedMsgs: pinned,
+                        idSet: new Set(v.ids),
+                        cursorSynced: false,
+                    };
+                    opts.onPrefixPinCache(activePinCache);
+                }
             } else if (armed) {
                 // #7064 D2: conversation-bound sids never take the R3 fault
                 // path — the host conversation identity IS the identity and
@@ -227,6 +316,7 @@ export function runStage0(opts: Stage0Input): Stage0Result {
                 }
             } else {
                 log("warn", `[${sessionId}] [msgid] ${lane}-wire pin rejected (${v.reason}) — falling back to content-derived ids (#4491/#5825)`);
+            }
             }
             } else {
                 // TAIL form on the declared channel (responses / anthropic
@@ -322,42 +412,60 @@ export function runStage0(opts: Stage0Input): Stage0Result {
         }
     }
     let anchorAdvanced = false;
+    let deferredCursor: (() => void) | undefined;
     // D3: the cursor (world anchor) refreshes whenever the host declared +
     // the pin APPLIED — hit or miss turns alike. A rejected pin leaves
     // content-derived ids on the array and must NOT touch the host-id
     // cursor. The verdict is PURE bookkeeping (D1): it can only re-issue,
     // never reject.
     if (pinned !== null) {
-        try {
-            const store = getStore();
-            const stage0 = store?.snapStage0(sessionId, pinned.map((m) => m.id), { seqs: incomingSeqs ?? undefined });
-            if (stage0) {
-                anchorAdvanced = stage0.decision.mode !== "echo";
-                log(anchorAdvanced ? "info" : "debug", `[${sessionId}] [2x2:${lane}] stage-0 ${stage0.decision.mode} (new=${stage0.decision.newIdPos.length}, gone=${stage0.decision.goneIds.length})${stage0.decision.witness ? ` — ${stage0.decision.witness}` : ""}`);
-            }
-        } catch (err) {
-            if (err instanceof FoundationRejectError) {
-                // An R3-class fault (l1 ledger conflict — a real mapping
-                // under a different ledger sid) rejects the request on
-                // EVERY wire: the conflict is a durable ledger state, not a
-                // per-request glitch (the M3.2b contract).
-                throw err;
-            } else {
-                const why = err instanceof Error ? err.message : String(err);
-                // A stage-0 storage fault (corrupt cursor row / schema edge —
-                // R4-shaped): clear the cursor best-effort and take the
-                // legacy path this turn (one-round convergence: the next
-                // turn re-issues the cursor from the client's array).
-                if (why.includes("[snapshot") || why.includes("SQLITE") || why.includes("no such")) {
-                    try {
-                        getStore()?.snapStage0Reset(sessionId);
-                    } catch { /* the reset is best-effort — the legacy path is the floor */ }
+        const pinnedForCursor = pinned;
+        const pinCacheForCursor = activePinCache;
+        const runCursor = (): void => {
+            try {
+                const store = getStore();
+                const stage0 = store?.snapStage0(sessionId, pinnedForCursor.map((m) => m.id), { seqs: incomingSeqs ?? undefined });
+                if (stage0) {
+                    anchorAdvanced = stage0.decision.mode !== "echo";
+                    if (pinCacheForCursor !== undefined) pinCacheForCursor.cursorSynced = true;
+                    log(anchorAdvanced ? "info" : "debug", `[${sessionId}] [2x2:${lane}] stage-0 ${stage0.decision.mode} (new=${stage0.decision.newIdPos.length}, gone=${stage0.decision.goneIds.length})${stage0.decision.witness ? ` — ${stage0.decision.witness}` : ""}`);
                 }
-                log("warn", `[${sessionId}] [2x2:${lane}] stage-0 failed (${why}) — legacy full path`);
+            } catch (err) {
+                if (err instanceof FoundationRejectError) {
+                    // An R3-class fault (l1 ledger conflict — a real mapping
+                    // under a different ledger sid) rejects the request on
+                    // EVERY wire: the conflict is a durable ledger state, not a
+                    // per-request glitch (the M3.2b contract).
+                    throw err;
+                } else {
+                    const why = err instanceof Error ? err.message : String(err);
+                    // A stage-0 storage fault (corrupt cursor row / schema edge —
+                    // R4-shaped): clear the cursor best-effort and take the
+                    // legacy path this turn (one-round convergence: the next
+                    // turn re-issues the cursor from the client's array).
+                    if (why.includes("[snapshot") || why.includes("SQLITE") || why.includes("no such")) {
+                        try {
+                            getStore()?.snapStage0Reset(sessionId);
+                        } catch { /* the reset is best-effort — the legacy path is the floor */ }
+                    }
+                    log("warn", `[${sessionId}] [2x2:${lane}] stage-0 failed (${why}) — legacy full path`);
+                }
             }
+        };
+        if (opts.deferCursor === true && fastPinHit && pinCacheForCursor?.cursorSynced === true) {
+            deferredCursor = () => {
+                try {
+                    runCursor();
+                } catch (err) {
+                    log("warn", `[${sessionId}] [2x2:${lane}] deferred stage-0 cursor failed (${err instanceof Error ? err.message : String(err)})`);
+                }
+            };
+            anchorAdvanced = (opts.pureAppendTail ?? 0) > 0;
+        } else {
+            runCursor();
         }
     }
-    return { pinned, cohortRan: armed, anchorAdvanced, pinMode };
+    return { pinned, cohortRan: armed, anchorAdvanced, pinMode, ...(deferredCursor !== undefined ? { deferredCursor } : {}) };
 }
 
 // #7064 §8 (2026-11-19 owner ruling, the ed71f127 deadlock fix): the
