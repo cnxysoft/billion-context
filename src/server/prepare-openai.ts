@@ -570,7 +570,9 @@ export async function prepareOpenai(
         // "pruned view, not raw log" as the skip-sweep / skip-append contract
         // (persist tail selection, ingest tail_json, handoff stash, export).
         if (wpHit !== undefined) session.lastMessagesFolded = true;
-        snapFlush = await SessionStore.flushOrSkip(session);
+        if (deferDurabilityIngest !== true || egressPlaneGateOn() || judgeBaseline !== undefined) {
+            snapFlush = await SessionStore.flushOrSkip(session);
+        }
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
         await yieldToEventLoop();

@@ -419,12 +419,18 @@ async function handleRequest(
     // reception + parse + processTurn + rebuild/serialize, i.e. everything bili
     // does before handing off. inboundBytes stays the raw wire size (pre-decode).
     const reqT0 = performance.now();
+    let tReadEnd = reqT0;
+    let tParseEnd = reqT0;
+    let tPrepStart = reqT0;
+    let tPrepEnd = reqT0;
+    let tPreflightEnd = reqT0;
     let inboundBytes = 0;
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
     const passthroughMark = headerValue(req, BILI_PASSTHROUGH_HEADER) === "1";
     try {
         bodyBuffer = await readBody(req);
+        tReadEnd = performance.now();
         inboundBytes = bodyBuffer.length;
         const url = req.url ?? "";
         urlPath = url.split("?", 2)[0];
@@ -825,6 +831,7 @@ async function handleRequest(
             }
         }
     }
+    tParseEnd = performance.now();
     // #7168/#7439: intercept DSH client extensions (default) — strip top-level
     // `dsh_*` so the 8 MiB `dsh_session_log` is never forwarded upstream. Gated by
     // the `passDshExtensions` rollout flag (default OFF = strip); release it once
@@ -3657,7 +3664,10 @@ async function handleRequest(
                 if (overflowWindow !== undefined && typeof reqConfig.modelContextLimit === "number" && reqConfig.modelContextLimit > 0 && overflowWindow < reqConfig.modelContextLimit) {
                     reqConfig = { ...reqConfig, modelContextLimit: overflowWindow };
                 }
+                tPrepStart = performance.now();
                 prepared = await runPrepare();
+                tPrepEnd = performance.now();
+                tPreflightEnd = tPrepEnd;
                 memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
                 // #4528: prepare ran the per-turn O(messages) scan passes over
                 // the resent history; yield so UI/API requests queue-drained
@@ -3798,6 +3808,7 @@ async function handleRequest(
                         instanceId,
                         v1Meta,
                     );
+                    tPreflightEnd = performance.now();
                     if (isPreflightFailFast(outcome)) {
                         // #301: the payload still overflows the window and
                         // preflight could not fix it — answer with a
@@ -4019,6 +4030,13 @@ async function handleRequest(
                 try {
                     await forward(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
                         logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound);
+                        if (protocol === "responses") {
+                            const totalMs = Math.round(performance.now() - reqT0);
+                            if (totalMs >= 500) {
+                                const prepDetail = pendingForward.prepared?.phaseTimingSummary ? ` (${pendingForward.prepared.phaseTimingSummary})` : "";
+                                log("info", `[${session.id}] [responses-timing] total=${totalMs}ms read=${Math.round(tReadEnd - reqT0)}ms parse=${Math.round(tParseEnd - tReadEnd)}ms prePrep=${Math.round(tPrepStart - tParseEnd)}ms prep=${Math.round(tPrepEnd - tPrepStart)}ms${prepDetail} preflight=${Math.round(tPreflightEnd - tPrepEnd)}ms`);
+                            }
+                        }
                         startDeferredIdentifiedChain();
                     }, releaseRequestInput);
                 } finally {

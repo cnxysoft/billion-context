@@ -2212,6 +2212,8 @@ export type Prepared = {
      *  the upstream LLM's prefill RTT, while unconditionally completing before
      *  any response header/byte reaches the client. */
     deferredDurabilityCommit?: () => void;
+    /** Purely numeric per-phase timing breakdown for slow-turn diagnostics (no message content). */
+    phaseTimingSummary?: string;
 };
 
 
@@ -2288,6 +2290,22 @@ export function imageReserveFor(
     if (nImages <= 0) return prior;
     // Pass the payload's own prior so the learned value is bounded against it (#4153):
     // without this a poisoned learned cost sails past every window gate unclamped.
+    return learnedImageReserve(session, upstreamHost(upstreamUrl), nImages, `${billing}:${cap}`, cap, prior) ?? prior;
+}
+
+/** Apply learned image reserve to pre-accumulated `(prior, nImages)` totals
+ *  (e.g. from the incremental Responses prefix cache) without re-walking the
+ *  entire parsed input array. */
+export function imageReserveFromTotals(
+    session: Session,
+    opts: ProxyOptions,
+    upstreamUrl: string | undefined,
+    prior: number,
+    nImages: number,
+): number {
+    if (prior <= 0 || nImages <= 0) return prior;
+    const billing = imageBillingFor(opts, upstreamUrl);
+    const cap = imageTokenCapFor(opts, upstreamUrl);
     return learnedImageReserve(session, upstreamHost(upstreamUrl), nImages, `${billing}:${cap}`, cap, prior) ?? prior;
 }
 

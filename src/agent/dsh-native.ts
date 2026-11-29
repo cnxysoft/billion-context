@@ -1402,6 +1402,33 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
     return coreAlignEnvelopeIds(wireAligned, wire);
 }
 
+/** Append a top-level string-array field onto an already-parsed JSON object
+ *  string without re-serializing the entire multi-MiB body. Falls back to
+ *  JSON.stringify when the key already exists or the raw shape is unusual. */
+function spliceEnvelopeStringField(
+    body: string,
+    parsed: Record<string, unknown>,
+    key: string,
+    value: readonly string[],
+): string {
+    if (!(key in parsed)) {
+        let end = body.length - 1;
+        while (end >= 0 && (body.charCodeAt(end) === 0x20 || body.charCodeAt(end) === 0x09 || body.charCodeAt(end) === 0x0A || body.charCodeAt(end) === 0x0D)) {
+            end--;
+        }
+        if (end > 0 && body.charCodeAt(end) === 0x7D) { // '}'
+            let prev = end - 1;
+            while (prev >= 0 && (body.charCodeAt(prev) === 0x20 || body.charCodeAt(prev) === 0x09 || body.charCodeAt(prev) === 0x0A || body.charCodeAt(prev) === 0x0D)) {
+                prev--;
+            }
+            if (prev >= 0 && body.charCodeAt(prev) !== 0x7B) { // non-empty object
+                return `${body.slice(0, end)},${JSON.stringify(key)}:${JSON.stringify(value)}${body.slice(end)}`;
+            }
+        }
+    }
+    return JSON.stringify({ ...parsed, [key]: value });
+}
+
 /** #6525: the full-resend envelope's body field name, DUPLICATED from
  *  src/msgid-pin.ts MSG_IDS_BODY_FIELD — host code is injected into a foreign
  *  runtime and must not import server modules (same structural mirroring as
@@ -3052,8 +3079,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // dead for that session). The wire array length IS the space.
         const wireLen = Array.isArray(parsed.messages) ? (parsed.messages as unknown[]).length : coreAligned.length;
         if (fmt === "openai" && pfChannel.pfSuppressFullMsgIds(attr.sid, wireLen)) return;
-        const stamped = { ...parsed, [ENVELOPE_MSG_IDS_FIELD]: coreAligned };
-        init.body = JSON.stringify(stamped);
+        init.body = spliceEnvelopeStringField(body, parsed, ENVELOPE_MSG_IDS_FIELD, coreAligned);
         if (envelopeStampedFor !== attr.sid) {
             envelopeStampedFor = attr.sid;
             persistClientEvent(`bili-native-dsh: msgid envelope stamped on full-resend for ${attr.sid} (${coreAligned.length} ids, ${fmt} wire) — pinned prefix live from turn one (#6525)`);

@@ -447,7 +447,9 @@ export async function prepareAnthropic(
         // — and it stays the RAW client resend (never the D-lane view: its
         // synthetic acp_summary anchor is not a transcript message).
         snapshotMessages(session, originalMessages);
-        snapFlush = await SessionStore.flushOrSkip(session);
+        if (deferDurabilityIngest !== true || egressPlaneGateOn() || judgeBaseline !== undefined) {
+            snapFlush = await SessionStore.flushOrSkip(session);
+        }
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
         await yieldToEventLoop();

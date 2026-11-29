@@ -703,3 +703,109 @@ test("warmMostRecentSessionNow background-warms hottest persisted session and re
     delete process.env.BILI_BOOT_WARM_HOT;
     _resetSessionsForTest();
 });
+
+test("responses prefix cache defers SEED + flushOrSkip into RTT overlap and matches image reserve incrementally", async () => {
+    clearResponsesPrefixCache();
+    _resetSessionsForTest();
+
+    let flushCalls = 0;
+    let ingestRowsCalls = 0;
+    const store = new SessionStore({ enabled: false });
+    const origFlush = store.flushSessionNow.bind(store);
+    const origIngest = store.ingestRowsNow.bind(store);
+    store.flushSessionNow = async (s) => {
+        flushCalls++;
+        return origFlush(s);
+    };
+    store.ingestRowsNow = (s) => {
+        ingestRowsCalls++;
+        return origIngest(s);
+    };
+    _setStoreForTest(store);
+    setRegistryForTest({});
+
+    const imgA = "data:image/png;base64," + "A".repeat(400);
+    const imgB = "data:image/png;base64," + "B".repeat(600);
+    const forwarded: unknown[] = [];
+
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(Buffer.from(c)));
+        req.on("end", () => {
+            forwarded.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ id: "resp_img", status: "completed", output: [], usage: { input_tokens: 200, output_tokens: 10 } }));
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upAddr = upstream.address() as AddressInfo;
+    const upstreamUrl = `http://127.0.0.1:${upAddr.port}`;
+
+    let proxy: http.Server | undefined;
+    try {
+        proxy = await startServer({
+            port: 0,
+            host: "127.0.0.1",
+            upstream: upstreamUrl,
+            routes: { [upstreamUrl]: {} },
+            modelContextLimit: 200_000,
+            kernelConfig: defaultConfig(200_000),
+            compress: { injectTool: false, injectNudge: false },
+            promptCache: { routing: "auto" },
+            sessionHeader: "x-acp-session",
+            log: false,
+            debug: false,
+            passthrough: false,
+            autoUpdate: false,
+            compat: { roles: {} },
+            streamErrorShape: "protocol",
+            passthroughSource: null,
+            autoRestartOnUpdate: false,
+            updateTag: "latest",
+            advisoryCheck: false,
+            releaseNotesCheck: false,
+            mitm: { enabled: false, domains: [] },
+        } as unknown as ProxyOptions);
+        await once(proxy, "listening");
+        const pxAddr = proxy.address() as AddressInfo;
+
+        const postTurn = async (input: ResponseInputItem[]) => {
+            const res = await fetch(`http://127.0.0.1:${pxAddr.port}/v1/responses`, {
+                method: "POST",
+                headers: {
+                    "content-type": "application/json",
+                    "x-acp-session": "rtt-defer-img-sess",
+                    "x-bili-plugin": "dsh",
+                },
+                body: JSON.stringify({ model: "deepseek-chat", instructions: "Sys", input, stream: false }),
+            });
+            assert.equal(res.status, 200);
+            await res.text();
+        };
+
+        const turn1: ResponseInputItem[] = [
+            { type: "message", role: "user", content: [{ type: "input_text", text: "img1" }, { type: "input_image", image_url: imgA }] } as unknown as ResponseInputItem,
+            { type: "message", role: "assistant", content: "seen 1" },
+        ];
+        await postTurn(turn1);
+        assert.equal(flushCalls, 0, "egressPlane=off + deferDurabilityIngest=true must skip synchronous pre-forward flushOrSkip");
+        assert.equal(ingestRowsCalls, 1, "deferred RTT commit must run ingestRowsNow before turn completes");
+        assert.equal(getResponsesPrefixCacheStats().seeds, 1, "deferred RTT commit must complete prefix SEED");
+
+        const turn2: ResponseInputItem[] = [
+            ...turn1,
+            { type: "message", role: "user", content: [{ type: "input_text", text: "img2" }, { type: "input_image", image_url: imgB }] } as unknown as ResponseInputItem,
+        ];
+        await postTurn(turn2);
+        assert.equal(flushCalls, 0, "warm HIT turn must also skip synchronous pre-forward flushOrSkip");
+        assert.equal(ingestRowsCalls, 2);
+        assert.equal(getResponsesPrefixCacheStats().hits, 1, "Turn 2 must hit prefix cache seeded during Turn 1 RTT");
+        assert.equal(forwarded.length, 2);
+    } finally {
+        proxy?.close();
+        upstream.close();
+        clearResponsesPrefixCache();
+        _resetSessionsForTest();
+    }
+});

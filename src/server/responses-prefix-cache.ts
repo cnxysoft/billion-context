@@ -29,6 +29,7 @@ export interface ResponsesPrefixEntry {
     prefixRawWireCount: number;
     prefixRawTextComparable: boolean;
     prefixMayCarryImages: boolean;
+    prefixImageTotals?: { key: string; prior: number; nImages: number };
     prefixPostStripInput: ResponseInputItem[];
     prefixTypedItems: number;
     prefixDroppedEmpty: number;
@@ -103,6 +104,17 @@ export function evictResponsesPrefixEntry(sessionId: string): void {
 
 export function getResponsesPrefixCacheStats(): Readonly<typeof stats> & { entries: number } {
     return { ...stats, entries: cacheEntries.length };
+}
+
+/** Attach lazily computed (or incrementally advanced) inbound image totals
+ *  onto the active prefix entry for `sessionId`, so warm HIT turns avoid
+ *  re-walking 40K+ prefix items on every turn. */
+export function setResponsesPrefixImageTotals(
+    sessionId: string,
+    totals: { key: string; prior: number; nImages: number },
+): void {
+    const entry = cacheEntries.find((e) => e.sessionId === sessionId);
+    if (entry) entry.prefixImageTotals = totals;
 }
 
 function shouldDropAllReasoningEnv(): boolean {

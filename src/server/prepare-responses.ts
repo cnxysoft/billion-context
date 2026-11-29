@@ -2,13 +2,14 @@ import http from "node:http";
 import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
 import { bodyMightCarryImages, collectIncomingImageCandidates, type IncomingImageCandidate } from "../image-restore.js";
+import { countImagesInParsedBody, imageTokensInParsedBody } from "../image-tokens.js";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { resolveAbsorbSettings } from "../compress-settings.js";
 import { effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions } from "../config.js";
 import { currentCalibrationFactor, strippedResponseIdWarning } from "../util.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
+import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageReserveFromTotals, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot } from "./responses-ordering.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -56,7 +57,7 @@ import { applyImageRescaleItems } from "../image-rescale.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrementalResponsesPrefixEntry, evictResponsesPrefixEntry, seedResponsesPrefixCache, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
+import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrementalResponsesPrefixEntry, evictResponsesPrefixEntry, seedResponsesPrefixCache, setResponsesPrefixImageTotals, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressSeqs } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
@@ -98,6 +99,7 @@ export async function prepareResponses(
     deferDurabilityIngest?: boolean,
     prefixCache?: { hit?: ResponsesPrefixFastpathHit; seed?: ResponsesPrefixSeedContext },
 ): Promise<Prepared> {
+    const tPrep0 = performance.now();
     const sessionId = session.id;
     const fastpathHit = prefixCache?.hit;
     const inboundMessageCount = fastpathHit !== undefined
@@ -179,6 +181,15 @@ export async function prepareResponses(
         markerCounts = stripRawStage(parsed, "responses");
     }
 
+    let tStripEnd = performance.now();
+    let tProjEnd = tStripEnd;
+    let tStage0End = tStripEnd;
+    let tImgInEnd = tStripEnd;
+    let tReconcileEnd = tStripEnd;
+    let tTurnEnd = tStripEnd;
+    let tFlushEnd = tStripEnd;
+    let tRebuildEnd = tStripEnd;
+    let seedMode: "hit" | "deferred" | "sync" | "none" = fastpathHit !== undefined ? "hit" : "none";
     let processedMessages: CoreMessage[] = [];
     // #6181 2×2: the msgid + ledger-seq dual-channel the plugin host rides
     // on the body (src/msgid-pin.ts) — read and STRIPPED before any
@@ -255,6 +266,10 @@ export async function prepareResponses(
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    // Cold-turn responses prefix cache SEED callback: deferred into the upstream
+    // RTT overlap window when deferDurabilityIngest=true (next turn cannot arrive
+    // until after upstream responds, so cold-turn TTFT pays 0ms for seeding).
+    let pendingPrefixSeed: (() => void) | undefined;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
     try {
@@ -337,21 +352,44 @@ export async function prepareResponses(
             projection = responsesToCore(parsed, { prevHints, nextHints });
             if (nextHints.length > 0) setActiveResponsesHints(sessionId, nextHints);
             if (prefixCache?.seed !== undefined && Array.isArray(parsed.input) && !echoReplaced && compactionDropped === 0 && markerCounts.carriers === 0 && !isCompactionTrigger && compactForm === undefined) {
-                const seeded = seedResponsesPrefixCache({
+                // Snapshot fields that later steps (e.g. reconcileSystemAnchor)
+                // may mutate so deferred RTT seeding observes the exact pre-anchor
+                // projection, and drop the closure reference immediately after
+                // running so bodyBuffer is released promptly.
+                let seedArgs: Parameters<typeof seedResponsesPrefixCache>[0] | undefined = {
                     sessionId,
                     seed: prefixCache.seed,
-                    parsed,
+                    parsed: { instructions: parsed.instructions, input: parsed.input },
                     postStripInput: parsed.input,
-                    projection,
+                    projection: {
+                        ...projection,
+                        systemParts: projection.systemParts.slice(),
+                        preamble: projection.preamble.slice(),
+                        customToolCallIds: new Set(projection.customToolCallIds),
+                    },
                     typedItems,
                     droppedEmpty,
-                    markerCounts,
-                });
-                if (seeded.seeded) {
-                    log("info", `[${sessionId}] [responses-prefix-cache] SEED items=${prefixCache.seed.rawWireCount} bytes=${seeded.bytes} took=${seeded.tookMs}ms`);
+                    markerCounts: { ...markerCounts },
+                };
+                const runSeed = (): void => {
+                    const args = seedArgs;
+                    if (!args) return;
+                    seedArgs = undefined;
+                    const seeded = seedResponsesPrefixCache(args);
+                    if (seeded.seeded) {
+                        log("info", `[${sessionId}] [responses-prefix-cache] SEED items=${args.seed.rawWireCount} bytes=${seeded.bytes} took=${seeded.tookMs}ms${deferDurabilityIngest === true ? " (deferred)" : ""}`);
+                    }
+                };
+                if (deferDurabilityIngest === true) {
+                    seedMode = "deferred";
+                    pendingPrefixSeed = runSeed;
+                } else {
+                    seedMode = "sync";
+                    runSeed();
                 }
             }
         }
+        tProjEnd = performance.now();
         if (onIncomingImages) incomingImages = collectIncomingImageCandidates(projection.msgs);
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
             const covered = coveredRealHistoryIds(session.state.blocks);
@@ -466,10 +504,41 @@ export async function prepareResponses(
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
+        tStage0End = performance.now();
         if (opts.debug) {
             log("info", `[${sessionId}] input items: ${Array.isArray(parsed.input) ? parsed.input.map((i: ResponseInputItem) => i.type).join(",") : "(string)"}`);
         }
-        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, "responses", parsed, opts, billingUpstream ?? upstreamOrigin));
+        const imgOrigin = billingUpstream ?? upstreamOrigin;
+        let inboundImageReserve: number;
+        if (inc !== null && fastpathHit !== undefined && tailPostStrip !== undefined) {
+            const billing = imageBillingFor(opts, imgOrigin);
+            const cap = imageTokenCapFor(opts, imgOrigin);
+            const imgKey = `${billing}:${cap ?? ""}`;
+            if (!fastpathHit.entry.prefixMayCarryImages && !bodyMightCarryImages(fastpathHit.tailJsonText, "responses")) {
+                inboundImageReserve = 0;
+                setResponsesPrefixImageTotals(sessionId, { key: imgKey, prior: 0, nImages: 0 });
+            } else {
+                let prefixTotals = fastpathHit.entry.prefixImageTotals;
+                if (!prefixTotals || prefixTotals.key !== imgKey) {
+                    const prefixBody = { input: fastpathHit.entry.prefixPostStripInput };
+                    const pPrior = imageTokensInParsedBody("responses", prefixBody, billing, cap);
+                    const pCount = pPrior > 0 ? countImagesInParsedBody("responses", prefixBody) : 0;
+                    prefixTotals = { key: imgKey, prior: pPrior, nImages: pCount };
+                    fastpathHit.entry.prefixImageTotals = prefixTotals;
+                }
+                const tailBody = { input: tailPostStrip };
+                const tPrior = imageTokensInParsedBody("responses", tailBody, billing, cap);
+                const tCount = tPrior > 0 ? countImagesInParsedBody("responses", tailBody) : 0;
+                const totalPrior = prefixTotals.prior + tPrior;
+                const totalCount = prefixTotals.nImages + tCount;
+                setResponsesPrefixImageTotals(sessionId, { key: imgKey, prior: totalPrior, nImages: totalCount });
+                inboundImageReserve = imageReserveFromTotals(session, opts, imgOrigin, totalPrior, totalCount);
+            }
+        } else {
+            inboundImageReserve = imageReserveFor(session, "responses", parsed, opts, imgOrigin);
+        }
+        tImgInEnd = performance.now();
+        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, inboundImageReserve);
         // Absorb markers ride in the kernel's processTurn output (gated by
         // config.absorb). The marker/text protocol has no native tool channel,
         // so strip absorb from the loop config there (both modes).
@@ -554,6 +623,7 @@ export async function prepareResponses(
         // re-serialization stay covered (src/fold-reconcile.ts).
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" || pureAppendPrefixClean ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId), pureAppendTail });
+        tReconcileEnd = performance.now();
         if (!isCompactionTrigger) {
             noteSystemPromptFingerprint(session, responsesClientSystem, { sessionId, log });
             // #2867: the mode-independent twin — lets the ledger classify a
@@ -580,6 +650,7 @@ export async function prepareResponses(
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
+        tTurnEnd = performance.now();
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
@@ -591,7 +662,10 @@ export async function prepareResponses(
         // — and it stays the RAW client resend (never the D-lane view: its
         // synthetic acp_summary anchor is not a transcript message).
         snapshotMessages(session, originalMessages);
-        snapFlush = await SessionStore.flushOrSkip(session);
+        if (deferDurabilityIngest !== true || egressPlaneGateOn() || judgeBaseline !== undefined) {
+            snapFlush = await SessionStore.flushOrSkip(session);
+        }
+        tFlushEnd = performance.now();
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
         await yieldToEventLoop();
@@ -911,9 +985,13 @@ export async function prepareResponses(
     // sentinel sees the array (a normalized body must not fire its own canary).
     if (Array.isArray(rebuiltInput)) rebuiltInput = normalizeStrictEchoResponsesInput(rebuiltInput, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
     const rebuilt: ResponsesRequestBody = { ...parsed, input: rebuiltInput, tools: toolsOut };
+    tRebuildEnd = performance.now();
     warnResponsesReasoningPairs(Array.isArray(rebuiltInput) ? rebuiltInput : [], log, sessionId);
+    const outboundImageReserve = !isCompactionTrigger
+        ? imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin)
+        : 0;
     if (!isCompactionTrigger) {
-        clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_output_tokens", { systemText: (responsesProjection?.systemParts ?? []).join("\n"), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+        clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_output_tokens", { systemText: (responsesProjection?.systemParts ?? []).join("\n"), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: outboundImageReserve, kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     }
     // Route with the upstream THIS request goes to — session.meta.upstreamOrigin
     // is first-wins and would keep injecting pck toward a relay we switched
@@ -969,8 +1047,11 @@ export async function prepareResponses(
     // outside the fold space; #4166 made mid-history sys/dev items real cores,
     // so the message estimators below classify them like every other message.
     const loadedToolTokens = countLoadedToolTokens(rebuilt);
+    const sysToolsTokens = (transformOk || !isCompactionTrigger)
+        ? countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut)
+        : 0;
     if (transformOk) {
-        session.metadata.systemPromptTokens = countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut) + loadedToolTokens;
+        session.metadata.systemPromptTokens = sysToolsTokens + loadedToolTokens;
         const catalogTokens = defaultCountTokens(JSON.stringify(toolsOut ?? []));
         const visibleTokens = defaultCountTokens(JSON.stringify(modelVisibleTools(toolsOut)));
         if (catalogTokens >= 50_000 || catalogTokens !== visibleTokens || loadedToolTokens > 0) {
@@ -983,19 +1064,18 @@ export async function prepareResponses(
     // incremental decision hangs off them, so don't leave a stale reading.
     if (!isCompactionTrigger) {
         // One tree walk shared by both calibers (see the anthropic lane).
-        const imageReserve = imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin);
         session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut)
+            + sysToolsTokens
             + loadedToolTokens
-            + imageReserve;
+            + outboundImageReserve;
         // #1933 F1: billed-caliber twin (chars/4) for the k̂ learning pair —
         // see the anthropic-lane counterpart above. #4166: mid-history sys/dev
         // items are cores now, so both estimators see the same wire set the
         // preflight base measures.
         session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut)
+            + sysToolsTokens
             + loadedToolTokens
-            + imageReserve;
+            + outboundImageReserve;
         const responsesPairOrigin = billingUpstream ?? upstreamOrigin;
         if (responsesPairOrigin) session.stats.lastLocalTextEstimateOrigin = responsesPairOrigin;
     }
@@ -1005,11 +1085,14 @@ export async function prepareResponses(
     // ingest with the upstream network RTT (and still completes it before any
     // response header/byte reaches the client).
     const commitDurability = () => {
+        const seedFn = pendingPrefixSeed;
+        pendingPrefixSeed = undefined;
         getStore().ingestRowsNow(session);
         // #5874 P2-final: the in-request snapshot flush above already persisted
         // this revision; re-arm the debounce only if the session mutated since
         // (stats probes land at the next flush) or the flush never landed.
         if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+        if (seedFn) seedFn();
     };
     let deferredDurabilityCommit: (() => void) | undefined;
     if (deferDurabilityIngest === true) {
@@ -1032,6 +1115,8 @@ export async function prepareResponses(
         sentBodyStr,
     );
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
+    const tPostEnd = performance.now();
+    const phaseTimingSummary = `strip=${Math.round(tStripEnd - tPrep0)} proj=${Math.round(tProjEnd - tStripEnd)} s0=${Math.round(tStage0End - tProjEnd)} imgIn=${Math.round(tImgInEnd - tStage0End)} rec=${Math.round(tReconcileEnd - tImgInEnd)} turn=${Math.round(tTurnEnd - tReconcileEnd)} flush=${Math.round(tFlushEnd - tTurnEnd)} reb=${Math.round(tRebuildEnd - tFlushEnd)} post=${Math.round(tPostEnd - tRebuildEnd)} seed=${seedMode}`;
     return {
         body: sentBodyStr,
         parsedBody: rebuilt,
@@ -1059,6 +1144,7 @@ export async function prepareResponses(
         codexForge,
         dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId),
         ...(deferredDurabilityCommit !== undefined ? { deferredDurabilityCommit } : {}),
+        phaseTimingSummary,
     };
 }
 
