@@ -27,6 +27,10 @@ export interface ResponsesPrefixEntry {
     sessionId: string;
     prefixByteLen: number;
     prefixHash: string;
+    /** Cryptographic delta chain token: equals `prefixHash` on cold seed, and
+     *  advances via `SHA-256(prevDeltaChainHash + ":" + tailSlice)` on every
+     *  hit (both full-resend and Responses incremental delta turns). */
+    deltaChainHash: string;
     headSample: Buffer;
     tailSample: Buffer;
     prefixRawWireCount: number;
@@ -65,10 +69,13 @@ export interface ResponsesPrefixFastpathHit {
     tailJsonText: string;
     nextPrefixByteLen: number;
     nextPrefixHash: string;
+    nextDeltaChainHash: string;
     nextHeadSample: Buffer;
     nextTailSample: Buffer;
     sha256Ms: number;
     parseMs: number;
+    /** True when matched via native Responses incremental delta transport. */
+    fromDelta?: boolean;
 }
 
 export interface ResponsesPrefixSeedContext {
@@ -101,6 +108,26 @@ export function clearResponsesPrefixCache(): void {
     stats.misses = 0;
     stats.seeds = 0;
     stats.incrementalFallbacks = 0;
+}
+
+/** Typed error thrown when a locked `prepareResponses` discovers that an
+ *  unlocked incremental delta cache entry was superseded/evicted concurrently
+ *  while waiting for `withSessionLock`. `handle.ts` converts it into a
+ *  transparent `409 + x-bili-resp-inc-resync: 1` response. */
+export class ResponsesIncResyncError extends Error {
+    readonly reason: string;
+    constructor(reason: string) {
+        super(`responses incremental resync required: ${reason}`);
+        this.name = "ResponsesIncResyncError";
+        this.reason = reason;
+    }
+}
+
+/** True iff `entry` is still the live (un-superseded, un-evicted) entry in
+ *  `cacheEntries`. Called inside `withSessionLock` before reading/mutating
+ *  `entry.prefixBaseIdCounts` / `entry.prefixToolNames` / `entry.prefixPinCache`. */
+export function isLiveResponsesPrefixEntry(entry: ResponsesPrefixEntry): boolean {
+    return cacheEntries.includes(entry);
 }
 
 export function evictResponsesPrefixEntry(sessionId: string): void {
@@ -327,6 +354,7 @@ export function tryMatchResponsesPrefix(buf: Buffer, hintSessionId?: string): Re
     }
 
     for (const entry of candidates) {
+        if (!entry.prefixHash) continue; // delta-advanced entry has no raw full-prefix hash; re-seed cleanly on full resend
         const prefixEnd = firstElemPos + entry.prefixByteLen;
         if (prefixEnd >= buf.length) continue;
 
@@ -413,6 +441,16 @@ export function tryMatchResponsesPrefix(buf: Buffer, hintSessionId?: string): Re
         const parseMs = Number((performance.now() - tParse0).toFixed(1));
 
         const nextSamples = makeSamples(buf, firstElemPos, trimmedEnd);
+        const tailRawBytes = delim === 0x5D
+            ? Buffer.alloc(0)
+            : buf.subarray(skipWs(buf, delimPos + 1), trimmedEnd);
+        const nextDeltaChainHash = tailRawBytes.length === 0
+            ? entry.deltaChainHash
+            : createHash("sha256")
+                .update(entry.deltaChainHash, "ascii")
+                .update(":", "ascii")
+                .update(tailRawBytes)
+                .digest("hex");
         stats.hits++;
         return {
             entry,
@@ -422,6 +460,7 @@ export function tryMatchResponsesPrefix(buf: Buffer, hintSessionId?: string): Re
             tailJsonText,
             nextPrefixByteLen,
             nextPrefixHash,
+            nextDeltaChainHash,
             nextHeadSample: nextSamples.headSample,
             nextTailSample: nextSamples.tailSample,
             sha256Ms,
@@ -431,6 +470,102 @@ export function tryMatchResponsesPrefix(buf: Buffer, hintSessionId?: string): Re
 
     stats.misses++;
     return null;
+}
+
+/** Match an inbound native Responses incremental delta body against the cached
+ *  prefix entry for `sessionId` by `(baseCount, baseHash)`. Returns null on any
+ *  mismatch so the server responds with `409 + x-bili-resp-inc-resync: 1` and
+ *  the client transparently retries the full body once. */
+export function tryMatchResponsesIncrementalDelta(
+    deltaBodyBuffer: Buffer,
+    sessionId: string | undefined,
+    baseCount: number,
+    baseHash: string,
+): ResponsesPrefixFastpathHit | null {
+    if (!isResponsesPrefixCacheEnabled()) return null;
+    if (!sessionId || !Number.isInteger(baseCount) || baseCount <= 0 || !baseHash) return null;
+    const entry = cacheEntries.find((e) => e.sessionId === sessionId);
+    if (!entry) {
+        stats.misses++;
+        return null;
+    }
+    if (entry.dropAllReasoning !== shouldDropAllReasoningEnv() || entry.idSaltProbe !== currentIdSaltProbe()) {
+        stats.misses++;
+        return null;
+    }
+    if (entry.prefixRawWireCount !== baseCount || entry.deltaChainHash !== baseHash) {
+        stats.misses++;
+        return null;
+    }
+    const tParse0 = performance.now();
+    let parsedDelta: unknown;
+    try {
+        parsedDelta = JSON.parse(deltaBodyBuffer.toString("utf8"));
+    } catch {
+        stats.misses++;
+        return null;
+    }
+    if (!parsedDelta || typeof parsedDelta !== "object" || Array.isArray(parsedDelta)) {
+        stats.misses++;
+        return null;
+    }
+    const obj = parsedDelta as Record<string, unknown>;
+    if (!Array.isArray(obj.input)) {
+        stats.misses++;
+        return null;
+    }
+    if (obj.previous_response_id !== undefined && obj.previous_response_id !== null && obj.previous_response_id !== "") {
+        stats.misses++;
+        return null;
+    }
+    const tailItems = obj.input;
+    const { input: _ignoredInput, ...envelopeRest } = obj;
+    const envelope: Record<string, unknown> = { ...envelopeRest, input: [] };
+    let tailSlice: Buffer;
+    let tailJsonText: string;
+    if (tailItems.length === 0) {
+        tailSlice = Buffer.alloc(0);
+        tailJsonText = "[]";
+    } else {
+        const span = scanInputArraySpan(deltaBodyBuffer);
+        if (!span) {
+            stats.misses++;
+            return null;
+        }
+        tailSlice = deltaBodyBuffer.subarray(span.firstElemPos, span.trimmedEnd);
+        tailJsonText = `[${tailSlice.toString("utf8")}]`;
+    }
+    const envelopeJsonText = JSON.stringify(envelope);
+    const nextDeltaChainHash = tailItems.length === 0
+        ? entry.deltaChainHash
+        : createHash("sha256")
+            .update(entry.deltaChainHash, "ascii")
+            .update(":", "ascii")
+            .update(tailSlice)
+            .digest("hex");
+    const nextPrefixByteLen = tailItems.length === 0
+        ? entry.prefixByteLen
+        : entry.prefixByteLen + 1 + tailSlice.length;
+    const parseMs = Number((performance.now() - tParse0).toFixed(1));
+    stats.hits++;
+    return {
+        entry,
+        envelope,
+        tailItems,
+        envelopeJsonText,
+        tailJsonText,
+        nextPrefixByteLen,
+        // Delta turns do not carry the full 64 MiB prefix bytes; clearing raw
+        // prefixHash forces any subsequent full-resend turn to cleanly re-seed
+        // instead of matching stale raw samples, while deltaChainHash advances.
+        nextPrefixHash: "",
+        nextDeltaChainHash,
+        nextHeadSample: entry.headSample,
+        nextTailSample: entry.tailSample,
+        sha256Ms: 0,
+        parseMs,
+        fromDelta: true,
+    };
 }
 
 function canonicalPartText(content: unknown): string {
@@ -779,6 +914,7 @@ export function commitIncrementalResponsesPrefixEntry(params: {
         sessionId,
         prefixByteLen: hit.nextPrefixByteLen,
         prefixHash: hit.nextPrefixHash,
+        deltaChainHash: hit.nextDeltaChainHash,
         headSample: hit.nextHeadSample,
         tailSample: hit.nextTailSample,
         prefixRawWireCount: prev.prefixRawWireCount + hit.tailItems.length,
@@ -866,6 +1002,7 @@ export function seedResponsesPrefixCache(params: {
         sessionId,
         prefixByteLen: span.trimmedEnd - span.firstElemPos,
         prefixHash,
+        deltaChainHash: prefixHash,
         headSample: samples.headSample,
         tailSample: samples.tailSample,
         prefixRawWireCount: seed.rawWireCount,

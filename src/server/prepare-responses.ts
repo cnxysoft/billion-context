@@ -49,7 +49,7 @@ import { reconcileSystemAnchor } from "../system-anchor.js";
 import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
-import { isComparableWireHistory, pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
+import { isComparableWireHistory, pluginAgentHeader, pluginConversationHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage, type RawStripCounts } from "../marker/engine.js";
 import { egressPlaneGateOn, imageRescaleMaxDim, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore, getStore } from "../persist.js";
@@ -57,7 +57,8 @@ import { applyImageRescaleItems } from "../image-rescale.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrementalResponsesPrefixEntry, evictResponsesPrefixEntry, seedResponsesPrefixCache, type ResponsesPrefixEntry, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
+import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrementalResponsesPrefixEntry, evictResponsesPrefixEntry, isLiveResponsesPrefixEntry, ResponsesIncResyncError, seedResponsesPrefixCache, type ResponsesPrefixEntry, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
+import { RESPONSES_INC_ACK_BYTES_HEADER, RESPONSES_INC_ACK_COUNT_HEADER, RESPONSES_INC_ACK_HASH_HEADER, RESPONSES_INC_CAP_HEADER, isResponsesIncrementalEnabled } from "../agent/responses-incremental.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressSeqs } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
@@ -101,7 +102,13 @@ export async function prepareResponses(
 ): Promise<Prepared> {
     const tPrep0 = performance.now();
     const sessionId = session.id;
-    const fastpathHit = prefixCache?.hit;
+    let fastpathHit = prefixCache?.hit;
+    if (fastpathHit !== undefined && !isLiveResponsesPrefixEntry(fastpathHit.entry)) {
+        if (fastpathHit.fromDelta) {
+            throw new ResponsesIncResyncError("concurrent-entry-superseded");
+        }
+        fastpathHit = undefined;
+    }
     const inboundMessageCount = fastpathHit !== undefined
         ? fastpathHit.entry.prefixRawWireCount + fastpathHit.tailItems.length
         : (Array.isArray(parsed.input) ? parsed.input.length : 1);
@@ -277,7 +284,7 @@ export async function prepareResponses(
     let pendingImageCandidates: IncomingImageCandidate[] | undefined;
     let committedPrefixEntry: ResponsesPrefixEntry | null = null;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
-    let msgidModeHeaders: Record<string, string> | undefined;
+    const responseExtraHeaders: Record<string, string> = {};
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -317,6 +324,17 @@ export async function prepareResponses(
         // fold coverage, and byte-stable verbatim re-emission) for EVERY
         // client, not just plugin/codex; the head prefix still hoists into
         // systemParts for strict single-system upstreams (#377).
+        const convHintForRespInc = pluginConversationHeader(req.headers);
+        const respIncCapOn = isResponsesIncrementalEnabled()
+            && req.headers[RESPONSES_INC_CAP_HEADER] === "1"
+            && convHintForRespInc !== undefined
+            && convHintForRespInc === sessionId;
+        const stampRespIncAck = (entry: ResponsesPrefixEntry): void => {
+            if (!respIncCapOn) return;
+            responseExtraHeaders[RESPONSES_INC_ACK_COUNT_HEADER] = String(entry.prefixRawWireCount);
+            responseExtraHeaders[RESPONSES_INC_ACK_HASH_HEADER] = entry.deltaChainHash;
+            responseExtraHeaders[RESPONSES_INC_ACK_BYTES_HEADER] = String(entry.prefixByteLen);
+        };
         let canonicalSysDev: Array<{ role: string; text: string }>;
         let projection: ResponsesProjection;
         const inc = fastpathHit !== undefined && tailPostStrip !== undefined
@@ -331,7 +349,7 @@ export async function prepareResponses(
                 ...fastpathHit.entry.prefixCanonicalSysDev,
                 ...inc.tailCanonicalSysDev,
             ];
-            log("info", `[${sessionId}] [responses-prefix-cache] HIT prefix=${fastpathHit.entry.prefixRawWireCount} tail=${fastpathHit.tailItems.length} sha256=${fastpathHit.sha256Ms}ms parse=${fastpathHit.parseMs}ms proj=${inc.projMs}ms`);
+            log("info", `[${sessionId}] [responses-prefix-cache] HIT${fastpathHit.fromDelta ? " (delta)" : ""} prefix=${fastpathHit.entry.prefixRawWireCount} tail=${fastpathHit.tailItems.length} sha256=${fastpathHit.sha256Ms}ms parse=${fastpathHit.parseMs}ms proj=${inc.projMs}ms`);
             if (Array.isArray(parsed.input) && !echoReplaced && compactionDropped === 0 && tailMarkerCarriers === 0 && !isCompactionTrigger && compactForm === undefined) {
                 committedPrefixEntry = commitIncrementalResponsesPrefixEntry({
                     sessionId,
@@ -349,6 +367,13 @@ export async function prepareResponses(
                     nextChainClean: fastpathHit.entry.prefixChainClean === true && prefixCache?.chainClean === true,
                     tailRawInputTokens: tailPostStrip !== undefined ? estimateResponsesInputArrayTokens(tailPostStrip) : undefined,
                 });
+                if (committedPrefixEntry !== null) {
+                    stampRespIncAck(committedPrefixEntry);
+                } else if (fastpathHit.fromDelta) {
+                    evictResponsesPrefixEntry(sessionId);
+                }
+            } else if (fastpathHit.fromDelta) {
+                evictResponsesPrefixEntry(sessionId);
             }
         } else {
             // Evict any stale entry for this session on a cold miss (or
@@ -390,7 +415,7 @@ export async function prepareResponses(
                     const seeded = seedResponsesPrefixCache(args);
                     if (seeded.seeded && seeded.entry !== undefined) {
                         if (pendingPinCache !== undefined) {
-                            pendingPinCache.prefixHash = seeded.entry.prefixHash;
+                            pendingPinCache.prefixHash = seeded.entry.deltaChainHash;
                             seeded.entry.prefixPinCache = pendingPinCache;
                             pendingPinCache = undefined;
                         }
@@ -406,6 +431,7 @@ export async function prepareResponses(
                             seeded.entry.prefixImageCandidates = pendingImageCandidates;
                             pendingImageCandidates = undefined;
                         }
+                        stampRespIncAck(seeded.entry);
                         log("info", `[${sessionId}] [responses-prefix-cache] SEED items=${args.seed.rawWireCount} bytes=${seeded.bytes} took=${seeded.tookMs}ms${deferDurabilityIngest === true ? " (deferred)" : ""}`);
                     }
                 };
@@ -505,8 +531,8 @@ export async function prepareResponses(
             // two cannot drift apart.
             convBound: session.metadata["egressAuthority"] === true ? (typeof session.metadata["pluginAgent"] === "string" && session.metadata["pluginAgent"] !== "") : undefined,
             pureAppendTail,
-            expectedPrefixHash: fastpathHit?.entry.prefixHash,
-            nextPrefixHash: committedPrefixEntry?.prefixHash ?? (pendingPrefixSeed !== undefined ? "__pending_seed__" : undefined),
+            expectedPrefixHash: fastpathHit?.entry.deltaChainHash,
+            nextPrefixHash: committedPrefixEntry?.deltaChainHash ?? (pendingPrefixSeed !== undefined ? "__pending_seed__" : undefined),
             prefixPinCache: hitPinCache,
             canTakePinCacheOwnership: committedPrefixEntry !== null && fastpathHit?.entry.sessionId === sessionId,
             deferCursor: deferDurabilityIngest === true && !egressPlaneGateOn(),
@@ -539,7 +565,7 @@ export async function prepareResponses(
         // when the flag is off — the rollback self-heal (an already
         // upgraded client must be told to send the full form again).
         if (s0.pinMode === "full" || (featureEnabled("pluginMsgIdIncremental") && s0.pinMode !== null)) {
-            msgidModeHeaders = { [MSGID_MODE_HEADER]: s0.pinMode };
+            responseExtraHeaders[MSGID_MODE_HEADER] = s0.pinMode;
         }
         // #3756 snapshot render: outbound prefix from the unified transcript
         // (fold-time ids, immune to identity re-mints); live tail keeps the
@@ -1241,7 +1267,7 @@ export async function prepareResponses(
         judgeBaseline,
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
-        responseExtraHeaders: msgidModeHeaders,
+        responseExtraHeaders: Object.keys(responseExtraHeaders).length > 0 || pendingPrefixSeed !== undefined ? responseExtraHeaders : undefined,
         systemNotes: sysNotes,
         protocol: "responses",
         stream,

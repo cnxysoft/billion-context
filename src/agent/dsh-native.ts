@@ -63,7 +63,7 @@ import { decodeRequestBody } from "../content-encoding.js";
 import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
-import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
+import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, isModelApiUrl, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, outgoingHeadersOf, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
@@ -72,6 +72,7 @@ import { createForkAdopter, probeChildHasTraffic, sideShapedBody } from "./fork-
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, incrementalCacheRetouchEnabled, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
+import { hasAnyPendingResponsesSlice, isEligibleResponsesIncUrl, isResponsesIncrementalEnabled, normalizeUpstreamUrlKey, RESPONSES_BEFORE_STRINGIFY_SYMBOL, RESPONSES_INC_MODE_HEADER, RESPONSES_INC_TURN_HEADER, ResponsesIncrementalClient, type ResponsesBeforeStringifyContext } from "./responses-incremental.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
@@ -964,7 +965,14 @@ function landingOwnsRegister(staleOrigin: string | undefined): boolean {
  *  replacement). The interceptor sets state.lastUnavailableReason right
  *  before firing us; when it is absent we keep the original wording rather
  *  than invent a reason. */
+const responsesInc = new ResponsesIncrementalClient();
+
 function fireGiveUp(): void {
+    // Clear acked Responses incremental sessions so subsequent turns do not
+    // emit deltas while degraded to direct; keep pendingTurns intact so the
+    // immediate directSendOrRefuse right after onGiveUp can still restore the
+    // full original body (#3304).
+    responsesInc.clearAcked();
     const reason = state.lastUnavailableReason;
     persistClientEvent(reason === undefined
         ? "proxy respawn gave up — model traffic goes direct (uncompressed)"
@@ -2289,6 +2297,69 @@ export async function apply(ctx: PluginContext): Promise<void> {
         ctx.effect(liveStateSlotEffect(state), "bili: native-intercept live-state slot");
     }
 
+    // Native Responses incremental transport (Phase B beforeStringify hook):
+    // clear stale acked state on fresh activation (preserving any in-flight
+    // pre-sliced delta so native-intercept can still restore it) and register
+    // the optional fail-open hook consumed by patched pi-ai openai-responses.js
+    // before JSON.stringify(params). Identity-checked cleanup on dispose so a
+    // newer activation is never clobbered.
+    responsesInc.clearAcked();
+    const sameLoopbackOrigin = (urlA: string, originB: string): boolean => {
+        try {
+            const a = new URL(urlA);
+            const b = new URL(originB);
+            if (a.protocol !== b.protocol || a.port !== b.port) return false;
+            const norm = (h: string): string =>
+                h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1" ? "127.0.0.1" : h.toLowerCase();
+            return norm(a.hostname) === norm(b.hostname);
+        } catch {
+            return false;
+        }
+    };
+    const beforeStringifyHandler = (hookCtx: ResponsesBeforeStringifyContext): Record<string, unknown> | undefined => {
+        if (!register.toolsReady || !isResponsesIncrementalEnabled()) return undefined;
+        // Auxiliary/sidecar calls (title, auto-review, compaction) never touch
+        // the main session's incremental window.
+        if (dispatchScope.getStore()?.purpose !== undefined) return undefined;
+        const liveOrigin = register.base ?? state.origin;
+        if (liveOrigin === undefined) return undefined;
+        const attr = attributionOf(ctx);
+        if (attr.state !== "ok") return undefined;
+        if (typeof hookCtx?.sessionId === "string" && hookCtx.sessionId.length > 0 && hookCtx.sessionId !== attr.sid) {
+            return undefined;
+        }
+        // Require a concrete, interceptable baseUrl so Phase B never slices a
+        // request targeting an unknown, non-model, or self-origin URL.
+        if (typeof hookCtx?.baseUrl !== "string" || hookCtx.baseUrl.length === 0) return undefined;
+        const candidateUrl = hookCtx.baseUrl.replace(/\/+$/, "") + "/responses";
+        if (!isEligibleResponsesIncUrl(candidateUrl)) return undefined;
+        const isRouted = routedBiliModelUrl(candidateUrl) !== undefined;
+        if (!isRouted && !isModelApiUrl(candidateUrl)) return undefined;
+        // Direct self-origin requests without /bili/ bypass beforeSend — never slice them.
+        if (!isRouted && sameLoopbackOrigin(candidateUrl, liveOrigin)) return undefined;
+        return responsesInc.planBeforeStringify({
+            sid: attr.sid,
+            urlKey: normalizeUpstreamUrlKey(candidateUrl),
+            params: hookCtx.params,
+            canRun: true,
+        });
+    };
+    {
+        const g = globalThis as Record<PropertyKey, unknown>;
+        g[RESPONSES_BEFORE_STRINGIFY_SYMBOL] = beforeStringifyHandler;
+        if (typeof ctx.effect === "function") {
+            ctx.effect(() => () => {
+                if (g[RESPONSES_BEFORE_STRINGIFY_SYMBOL] === beforeStringifyHandler) {
+                    delete g[RESPONSES_BEFORE_STRINGIFY_SYMBOL];
+                    // Clear acked sessions on dispose, but preserve any in-flight
+                    // pendingDelta so an already-sliced fetch racing deactivation
+                    // is still restored to full body in native-intercept.ts.
+                    responsesInc.clearAcked();
+                }
+            }, "bili: responses beforeStringify hook");
+        }
+    }
+
     // #1590: the dsh web-profile settings panel shows a "bili设置" entry
     // (dsh-native-client.js) that opens this proxy's Web UI. The origin is
     // only published while known — attach mode binds register.base
@@ -2962,7 +3033,38 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // #3248: the same awaited pre-send slot converts the outgoing anthropic
     // body to its incremental form when the lane advertises the feature —
     // init.body mutation propagates through withHeaders/send untouched.
+    function maybeResponsesIncrementalBeforeSend(ctx: PluginContext, url: string, init: RequestInit | undefined): void {
+        if (!register.toolsReady || init === undefined || !isResponsesIncrementalEnabled()) return;
+        if (!isEligibleResponsesIncUrl(url)) return;
+        if (dispatchScope.getStore()?.purpose !== undefined) return;
+        const attr = attributionOf(ctx);
+        if (attr.state !== "ok") return;
+        responsesInc.applyBeforeSend({ sid: attr.sid, url, init });
+    }
+
     state.beforeSend = async (url, init) => {
+        // Synchronous Phase B handoff runs FIRST — before any async hook that
+        // could throw or lose ALS attribution — so a pre-sliced Phase B delta
+        // ALWAYS gets its x-bili-resp-inc-* headers atomically OR is restored
+        // to the full original body in place if conditions changed.
+        if (hasAnyPendingResponsesSlice()) {
+            const attr0 = attributionOf(ctx);
+            const canStampPhaseB = register.toolsReady
+                && isResponsesIncrementalEnabled()
+                && isEligibleResponsesIncUrl(url)
+                && dispatchScope.getStore()?.purpose === undefined
+                && attr0.state === "ok";
+            const outcome = responsesInc.handoffPhaseBBeforeSend({
+                sid: attr0.state === "ok" ? attr0.sid : undefined,
+                url,
+                init,
+                canStampDelta: canStampPhaseB,
+            });
+            if (outcome === "stamped") {
+                emitHostParseDiagnostic(init);
+                return;
+            }
+        }
         // #4082 review: learn + stamp run FIRST — the boundary fingerprint
         // must come from the ORIGINAL full history; fork-adopt and the
         // incremental swap both rewrite init.body afterwards (the delta form
@@ -2970,13 +3072,54 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // rest on that shape).
         await maybeRecallBeforeSend(ctx, url, init);
         await maybeForkAdoptBeforeSend(ctx, init);
+        maybeResponsesIncrementalBeforeSend(ctx, url, init);
         await maybeIncrementalNative(url, init);
         await maybeStampEnvelopeMsgIds(ctx, url, init);
         emitHostParseDiagnostic(init);
     };
     // #3304: the dsh swap stamps the turn id atomically with the body, so the
     // strict shared guard applies — mutated + unrestorable ⇒ refuse locally.
-    state.prepareDirectSend = createPrepareDirectSend();
+    // Wrap the Anthropic incremental guard with Responses incremental restore
+    // (both post-beforeSend delta turns AND pre-beforeSend Phase B slices).
+    const basePrepareDirectSend = createPrepareDirectSend();
+    state.prepareDirectSend = async (url, input, init, forResync) => {
+        const hdrs = outgoingHeadersOf(input, init);
+        const respIncMode = hdrs?.[RESPONSES_INC_MODE_HEADER];
+        const respIncTurn = hdrs?.[RESPONSES_INC_TURN_HEADER];
+        if (respIncMode !== undefined) {
+            if (respIncTurn) {
+                const restored = responsesInc.consumeOriginalBody(respIncTurn, forResync === true);
+                if (restored !== undefined) {
+                    return {
+                        outcome: "restored",
+                        body: restored.body,
+                        ...(restored.resyncTurnId ? { resyncTurnId: restored.resyncTurnId } : {}),
+                    };
+                }
+            }
+            return { outcome: "unrestorable" };
+        }
+        if (respIncTurn) {
+            responsesInc.releaseTurn(respIncTurn);
+        }
+        if (hasAnyPendingResponsesSlice()) {
+            let bodyText: string | undefined;
+            if (typeof init?.body === "string") {
+                bodyText = init.body;
+            } else if (input instanceof Request && init?.body === undefined) {
+                try { bodyText = await input.clone().text(); } catch { bodyText = undefined; }
+            }
+            if (bodyText && bodyText.length > 0) {
+                const stagedOrig = responsesInc.consumePendingDeltaByBody(url, bodyText);
+                if (stagedOrig !== undefined) return { outcome: "restored", body: stagedOrig };
+            }
+        }
+        return basePrepareDirectSend(url, input, init);
+    };
+    state.onSendError = (_url, headers) => {
+        const respIncTurn = headers?.[RESPONSES_INC_TURN_HEADER];
+        if (respIncTurn) responsesInc.releaseTurn(respIncTurn);
+    };
 
     // #3248 incremental turns (#3370 hardened): reference wiring for the
     // native fetch lanes; opencode/omp-native follow the same recipe:
@@ -3065,6 +3208,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         incPendingAcks.set(turnId, { sid, url, messages: parsed.messages as IncrementalWireMessage[], system: "system" in parsed ? parsed.system : undefined, base, at: Date.now() });
     }
     state.onResponse = (_url, response, headers) => {
+        responsesInc.noteResponse(response.status, response.headers, headers);
         const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];
         if (turnId === undefined) return; // not an incremental dispatch — nothing to attribute (#3329)
         const pending = incPendingAcks.get(turnId);
@@ -3129,7 +3273,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // envelope must not re-stamp it. The marker header is set atomically
         // with the swap, so its presence IS the "lane diverted" flag (the
         // walker's delta-shape bail was the only guard before; keep both).
-        if (new Headers(init.headers).has(INCREMENTAL_TURN_MARKER_HEADER)) return;
+        const initHdrs = new Headers(init.headers);
+        if (initHdrs.has(INCREMENTAL_TURN_MARKER_HEADER) || initHdrs.has(RESPONSES_INC_MODE_HEADER)) return;
         const hostMessages = dispatchScope.getStore()?.messages;
         if (!Array.isArray(hostMessages) || hostMessages.length === 0) return;
         const body = init.body;
@@ -3379,6 +3524,8 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     // survive a reset.
     state.respawn = undefined;
     state.onGiveUp = undefined;
+    state.onSendError = undefined;
+    responsesInc.clear();
     // #4125: a stale unavailability reason from an earlier scenario must not
     // leak into this scenario's give-up line.
     state.lastUnavailableReason = undefined;

@@ -89,7 +89,8 @@ import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
-import { evictResponsesPrefixEntry, isResponsesPrefixCacheEnabled, tryMatchResponsesPrefix, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
+import { evictResponsesPrefixEntry, isResponsesPrefixCacheEnabled, ResponsesIncResyncError, tryMatchResponsesIncrementalDelta, tryMatchResponsesPrefix, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
+import { RESPONSES_INC_BASE_COUNT_HEADER, RESPONSES_INC_BASE_HASH_HEADER, RESPONSES_INC_MODE_HEADER, RESPONSES_INC_RESYNC_HEADER, isResponsesIncrementalEnabled } from "../agent/responses-incremental.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
@@ -658,7 +659,30 @@ async function handleRequest(
     // impossible client-side) relays byte-untouched, mirroring a direct send
     // without the overlay: no session, no injection, no guard. Same raw
     // forward as the #920 bypass.
+    // Native Responses incremental delta guard: a request carrying
+    // x-bili-resp-inc-base-count contains ONLY the delta tail in `input[]`
+    // and MUST NEVER be forwarded verbatim to an upstream provider. Any
+    // ineligible/passthrough/miss path replies 409 + x-bili-resp-inc-resync: 1
+    // so the client transparently restores the full body and retries once.
+    const responsesIncBaseCountRaw = headerValue(req, RESPONSES_INC_BASE_COUNT_HEADER);
+    const responsesIncBaseHash = headerValue(req, RESPONSES_INC_BASE_HASH_HEADER);
+    const responsesIncMode = headerValue(req, RESPONSES_INC_MODE_HEADER);
+    const responsesIncDelta = responsesIncBaseCountRaw !== undefined || responsesIncMode !== undefined || responsesIncBaseHash !== undefined;
+    const sendResponsesIncResync = (reason: string): void => {
+        log("info", `[responses-inc-delta] 409 resync (${reason}) mode=${responsesIncMode ?? "?"} base=${responsesIncBaseCountRaw ?? "?"}`);
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+            res.writeHead(409, {
+                "content-type": "application/json",
+                [RESPONSES_INC_RESYNC_HEADER]: "1",
+            });
+            res.end(JSON.stringify({ error: "responses-inc-resync", reason }));
+        }
+    };
     if (passthroughMark) {
+        if (responsesIncDelta) {
+            sendResponsesIncResync("passthrough-mark");
+            return;
+        }
         // #2709: ...except the compaction guard. dsh's background compaction is
         // agentless by nature (no active initiator attribution), so the takeover
         // gate refuses it INTO this lane — and a verbatim relay below the #1835
@@ -720,6 +744,10 @@ async function handleRequest(
     // request always means "came from a bili instance".
     const hopMarker = headerValue(req, BILI_HOP_HEADER);
     if (hopMarker !== undefined) {
+        if (responsesIncDelta) {
+            sendResponsesIncResync("hop-marker");
+            return;
+        }
         const selfLoop = hopMarker === instanceId;
         log("warn", selfLoop
             ? `[chain] inbound request carries THIS instance's ${BILI_HOP_HEADER} marker (${hopMarker}) — self-loop detected. Passing through without processing; check your upstream config (it may point back to this instance).`
@@ -758,6 +786,10 @@ async function handleRequest(
     }
     const bypass = bypassOverride === "on" || (bypassOverride === "auto" && headerBypass);
     if (bypass) {
+        if (responsesIncDelta) {
+            sendResponsesIncResync("bypass");
+            return;
+        }
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
         await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
@@ -778,7 +810,30 @@ async function handleRequest(
     let deferredMsgCount = 0;
     let responsesFastpathHit: ResponsesPrefixFastpathHit | undefined;
     let responsesFastpathRawTextComparable: boolean | undefined;
-    if (protocol === "responses" && !responsesCompact && !countTokens && bodyBuffer.length > 0 && isResponsesPrefixCacheEnabled()) {
+    if (responsesIncDelta) {
+        if (protocol !== "responses" || wireFamily !== null || responsesCompact || countTokens || bodyBuffer.length === 0 || !isResponsesIncrementalEnabled() || !isResponsesPrefixCacheEnabled()) {
+            sendResponsesIncResync("ineligible");
+            return;
+        }
+        const convHint = pluginConversationHeader(req.headers);
+        const baseCount = Number(responsesIncBaseCountRaw);
+        const deltaHit = tryMatchResponsesIncrementalDelta(bodyBuffer, convHint, baseCount, responsesIncBaseHash ?? "");
+        if (deltaHit === null) {
+            sendResponsesIncResync("cache-miss");
+            return;
+        }
+        responsesFastpathHit = deltaHit;
+        responsesFastpathRawTextComparable = deltaHit.entry.prefixRawTextComparable && isComparableWireHistory(deltaHit.tailItems);
+        parsed = {
+            ...deltaHit.envelope,
+            input: deltaHit.entry.prefixPostStripInput.concat(deltaHit.tailItems as import("acp-kernel/wire").ResponseInputItem[]),
+        };
+        if (isCodexHost(req.headers) && hasCompactionTrigger((parsed as ResponsesRequestBody).input)) {
+            sendResponsesIncResync("codex-compact-trigger");
+            return;
+        }
+        log("info", `[${convHint ?? "?"}] [responses-inc-delta] HIT mode=${responsesIncMode ?? "?"} base=${baseCount} tail=${deltaHit.tailItems.length} in=${bodyBuffer.length}B parse=${deltaHit.parseMs}ms`);
+    } else if (protocol === "responses" && !responsesCompact && !countTokens && bodyBuffer.length > 0 && isResponsesPrefixCacheEnabled()) {
         const hit = tryMatchResponsesPrefix(bodyBuffer, pluginConversationHeader(req.headers));
         if (hit !== null) {
             responsesFastpathHit = hit;
@@ -1000,6 +1055,10 @@ async function handleRequest(
                 if (responsesSeedCtx !== undefined) responsesSeedCtx.chainClean = true;
             }
             if (chainCtx.verdict !== "none") {
+                if (responsesIncDelta) {
+                    sendResponsesIncResync(`chain-${chainCtx.verdict}`);
+                    return;
+                }
                 const sel = chainCtx.selected;
                 const selTxt = sel ? ` (v=${sel.v} processor=${sel.processor} issued-at=${sel.issuedAt} request-id=${sel.requestId})` : "";
                 const malTxt = chainCtx.malformed > 0 ? ` malformed=${chainCtx.malformed}` : "";
@@ -1951,6 +2010,10 @@ async function handleRequest(
                 // it verbatim (same raw relay as the #1117 passthrough) so
                 // the search backend keeps working instead of hard-400ing.
                 if (protocol === "responses" && isResponsesServerToolSingleShot(parsed)) {
+                    if (responsesIncDelta) {
+                        sendResponsesIncResync("single-shot");
+                        return;
+                    }
                     log("info", `single-shot server-tool Responses call — no conversation identity possible; forwarding verbatim (#6548): ${maskUrlForLog(req.url ?? "")}`);
                     await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
                     return;
@@ -2002,6 +2065,10 @@ async function handleRequest(
         // embed the id manually. One statement, runs in this request's own
         // async context, so concurrent requests never cross-contaminate.
         enterSessionContext(sessionId);
+        if (responsesIncDelta && responsesFastpathHit !== undefined && responsesFastpathHit.entry.sessionId !== sessionId) {
+            sendResponsesIncResync("session-mismatch");
+            return;
+        }
         if (protocol === "anthropic" && anthropicBetaMessageThreads(req.headers)) {
             const baseId = sessionId.split("|sub:")[0];
             if (!messageThreadsWarned.has(baseId)) {
@@ -3074,6 +3141,10 @@ async function handleRequest(
                 logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
                 return;
             }
+            if (responsesIncDelta) {
+                sendResponsesIncResync("side-request");
+                return;
+            }
             const sideReason = sideLane.reason;
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
             // #1897: a demoted request was mutated (tools stripped) — re-serialize
@@ -3973,6 +4044,11 @@ async function handleRequest(
                 // bili shipping the re-signer. Passthrough settings are inert
                 // for those schemes.
                 if (guardScheme === APIG_RESIGN_SCHEME && guardResign.passthrough) {
+                    if (responsesIncDelta) {
+                        forwarded = true;
+                        sendResponsesIncResync("signed-passthrough");
+                        return;
+                    }
                     clearSignedRefusal(guardScheme);
                     log("warn", `[signed-passthrough] built-in-scheme request without a working re-sign arm forwarded byte-untouched, no compression (#1884 escape hatch via resign["sdk-hmac-sha256"].passthrough / BILI_RESIGN_PASSTHROUGH — the user has acknowledged this link runs uncompressed)`);
                     forwarded = true;
@@ -4006,6 +4082,10 @@ async function handleRequest(
             try {
                 pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
             } catch (err) {
+                if (err instanceof ResponsesIncResyncError) {
+                    sendResponsesIncResync(err.reason);
+                    return;
+                }
                 if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
                     log("warn", `[${session.id}] watermark delta re-anchor 400 (${err.reason}) — client resends in full form`);
                     res.writeHead(400, { "content-type": "application/json", [MSGID_MODE_HEADER]: "full" });
@@ -4106,6 +4186,10 @@ async function handleRequest(
         }
     }
     if (!prepared && !forwarded) {
+        if (responsesIncDelta) {
+            sendResponsesIncResync("unprepared-fallback");
+            return;
+        }
         if (protocol === null && !opts.passthrough && !routePassthrough && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {
             // A declared model endpoint (src/model-endpoints.ts) is by definition
             // a recognized URL — GET/HEAD probes or empty-body POSTs against it
