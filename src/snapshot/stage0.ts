@@ -191,13 +191,17 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // hit turns too (尾锚常活: the hit view is the same canonical id
     // space, so the tail anchor stays live across hit runs).
     const armed0 = rollout && pluginMode && declared;
-    const persistedLatch = (() => {
+    // Skip the SQLite R3-latch lookup when stage-0 cannot arm this turn
+    // (`armed0 === false`): `snapR3Latched` otherwise falls into `isEgressOnSession`
+    // and parses the full `sessions.metadata_json` blob (50–150 ms on long sessions)
+    // only to AND the result with `false`.
+    const persistedLatch = armed0 ? (() => {
         try {
             return getStore()?.snapR3Latched(sessionId) ?? false;
         } catch {
             return false; // a store fault must not change the arming verdict
         }
-    })();
+    })() : false;
     let armed = armed0 && !r3FaultTracker.isLatched(sessionId) && !persistedLatch;
     if (armed0 && !armed) {
         log("debug", `[${sessionId}] [2x2:${lane}] sid is R3-latched — legacy path this turn`);

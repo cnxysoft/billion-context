@@ -1,9 +1,13 @@
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import http from "node:http";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { defaultConfig } from "acp-kernel";
+import { UnifiedStore } from "../src/storage/store.ts";
 import type { ResponseInputItem, ResponsesProjection, ResponsesRequestBody } from "acp-kernel/wire";
 import {
     buildIncrementalResponsesProjection,
@@ -19,7 +23,7 @@ import { responsesToCoreWithToolImages } from "../src/responses-tool-output.ts";
 import { stripRawStage } from "../src/marker/engine.ts";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
-import { _setStoreForTest, SessionStore } from "../src/persist.ts";
+import { _setStoreForTest, getStore, SessionStore } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { _resetSessionsForTest, createSession, peekSession, registerPendingDurability, warmMostRecentSessionNow, withSessionLock } from "../src/session.ts";
 import { hasCleanFoldReconcileWitness, reconcileFoldCoverage } from "../src/fold-reconcile.ts";
@@ -1112,4 +1116,281 @@ test("H5 (KDD #10): stripResponsesText leaves reasoning items and thinking parts
     assert.equal(reasoningItem.content[0]!.text, rawReasoningText, "reasoning content text must stay byte-verbatim");
     assert.equal(messageItem.content[0]!.text, rawReasoningText, "embedded reasoning_text part must stay byte-verbatim");
     assert.equal(messageItem.content[1]!.text, "Hello visible prose", "visible output_text should still be stripped");
+});
+
+test("Round 4: runStage0 skips snapR3Latched when armed0 is false, and UnifiedStore isEgressOnSession matches JSON semantics", () => {
+    let latchCalls = 0;
+    const prevStore = getStore();
+    _setStoreForTest({
+        setSessionCommitListener: () => {},
+        snapR3Latched: () => {
+            latchCalls++;
+            return false;
+        },
+    } as unknown as SessionStore);
+    try {
+        const res = runStage0({
+            sessionId: "s0-unarmed-test",
+            lane: "responses",
+            msgs: [{ id: "h_1", role: "user", contentType: "text", text: "hi" } as BiliMessage],
+            incomingMsgIds: null,
+            incomingSeqs: null,
+            pluginMode: true,
+            log: () => {},
+        });
+        assert.equal(res.pinned, null);
+        assert.equal(res.cohortRan, false);
+        assert.equal(latchCalls, 0, "snapR3Latched must not be called when armed0 is false");
+    } finally {
+        _setStoreForTest(prevStore);
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), "bili-r4-egress-"));
+    const store = UnifiedStore.open(join(dir, "index.db"));
+    try {
+        const db = (store as unknown as { db: { prepare: (s: string) => { run: (...a: unknown[]) => unknown } } }).db;
+        const rawOf = (sid: string) => (store as unknown as { snapSessRawOf: (s: string) => string }).snapSessRawOf(sid);
+        const isEgress = (sid: string) => (store as unknown as { isEgressOnSession: (s: string) => boolean }).isEgressOnSession(sid);
+
+        const ins = db.prepare("INSERT INTO sessions (session_id, created_at, updated_at, metadata_json) VALUES (?, 1, 1, ?)");
+        const insConv = db.prepare("INSERT INTO conversations (namespace, conversation_id, session_id, claimed_at) VALUES ('ns', ?, ?, 1)");
+        ins.run("s_true", JSON.stringify({ egressAuthority: true }));
+        ins.run("s_false", JSON.stringify({ egressAuthority: false }));
+        ins.run("s_num", JSON.stringify({ egressAuthority: 1 }));
+        ins.run("s_str", JSON.stringify({ egressAuthority: "true" }));
+        ins.run("s_empty", "");
+        ins.run("s_corrupt", "{bad json");
+        ins.run("s_corrupt_flow", "{bad json");
+        db.prepare(
+            "INSERT INTO egress_flow (session_id, op_seq, log_seq, row_type, rid, msgid, payload, bytes, created_at) VALUES (?, 1, 1, 'I', 1, 'm1', '{}', 2, 1)",
+        ).run("s_corrupt_flow");
+
+        insConv.run("conv_true", "s_true");
+        insConv.run("conv_false", "s_false");
+        insConv.run("s_self", "s_self");
+
+        assert.equal(isEgress("s_true"), true);
+        assert.equal(isEgress("s_false"), false);
+        assert.equal(isEgress("s_num"), false, "numeric 1 must not match boolean true");
+        assert.equal(isEgress("s_str"), false, "string 'true' must not match boolean true");
+        assert.equal(isEgress("s_empty"), false);
+        assert.equal(isEgress("s_corrupt"), false);
+        assert.equal(isEgress("s_corrupt_flow"), true, "corrupt metadata_json still falls through to egress_flow");
+        assert.equal(isEgress("s_missing"), false);
+
+        assert.equal(rawOf("s_missing"), "s_missing");
+        assert.equal(rawOf("s_self"), "s_self");
+        assert.equal(rawOf("s_true"), "s_true", "egress-on session ignores non-self conversations row");
+        assert.equal(rawOf("s_false"), "conv_false", "legacy session resolves non-self conversations row");
+    } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("Round 4: plugin-mode residual witness arms with z > 0, keeps cov.z faithful, and skips storedMessagesLazy on hit", () => {
+    const healthyMsgs: CoreMessage[] = Array.from({ length: 40 }, (_, i) => ({
+        id: `h_plug_h_${String(i).padStart(8, "0")}`,
+        role: i % 2 === 0 ? "user" : "assistant",
+        contentType: "text",
+        text: `healthy plugin message ${i} alpha beta`,
+    }));
+    const goneMsgs: CoreMessage[] = Array.from({ length: 12 }, (_, i) => ({
+        id: `h_plug_g_${String(i).padStart(8, "0")}`,
+        role: i % 2 === 0 ? "user" : "assistant",
+        contentType: "text",
+        text: `plugin historical substrate ${i} unique_tok_${i}`,
+    }));
+    const makePluginSess = () => {
+        const s = createSession("r4-plugin-z", { protocol: "responses", upstreamOrigin: "http://127.0.0.1" });
+        s.metadata.pluginAgent = "dsh";
+        s.state.blocks.push(
+            {
+                blockId: "b_ok",
+                active: true,
+                startRef: "m00001",
+                endRef: "m00040",
+                summary: "ok",
+                directMessageIds: healthyMsgs.map((m) => m.id),
+                directBlockIds: [],
+                descendantBlockIds: [],
+                effectiveMessageIds: healthyMsgs.map((m) => m.id),
+                originalTokens: 600,
+                summaryTokens: 30,
+                tier: 1,
+                createdAt: 1,
+            } as unknown as (typeof s.state.blocks)[number],
+            {
+                blockId: "b_gone",
+                active: true,
+                startRef: "m00041",
+                endRef: "m00052",
+                summary: "gone",
+                directMessageIds: goneMsgs.map((m) => m.id),
+                directBlockIds: [],
+                descendantBlockIds: [],
+                effectiveMessageIds: goneMsgs.map((m) => m.id),
+                originalTokens: 400,
+                summaryTokens: 30,
+                tier: 1,
+                createdAt: 2,
+            } as unknown as (typeof s.state.blocks)[number],
+        );
+        return s;
+    };
+
+    const sFast = makePluginSess();
+    const sFull = makePluginSess();
+    const init = [...healthyMsgs.slice(0, 20), ...goneMsgs, ...healthyMsgs.slice(20)];
+    reconcileFoldCoverage(sFast, init, { mode: "repair", sessionId: sFast.id, inboundMessageCount: init.length, log: () => {} });
+    reconcileFoldCoverage(sFull, init, { mode: "repair", sessionId: sFull.id, inboundMessageCount: init.length, log: () => {} });
+
+    const driftedBase = [
+        ...healthyMsgs.slice(0, 20),
+        ...Array.from({ length: 12 }, (_, i) => ({
+            id: `h_plug_r_${String(i).padStart(8, "0")}`,
+            role: (i % 2 === 0 ? "assistant" : "user") as "user" | "assistant",
+            contentType: "text" as const,
+            text: `unrelated replacement turn ${i} xq_${i}`.repeat(8),
+        })),
+        ...healthyMsgs.slice(20),
+    ];
+
+    let lazyCalls = 0;
+    const fastLogs: string[] = [];
+    const fullLogs: string[] = [];
+    for (let t = 0; t < 4; t++) {
+        const tail: CoreMessage[] = Array.from({ length: t * 2 }, (_, i) => ({
+            id: `h_plug_t_${String(i).padStart(8, "0")}`,
+            role: i % 2 === 0 ? "user" : "assistant",
+            contentType: "text",
+            text: `normal append turn ${i}`,
+        }));
+        const msgs = [...driftedBase, ...tail];
+        const prevLazy = lazyCalls;
+        const rFast = reconcileFoldCoverage(sFast, msgs, {
+            mode: "repair",
+            sessionId: sFast.id,
+            inboundMessageCount: msgs.length,
+            pureAppendTail: t === 0 ? undefined : 2,
+            storedMessagesLazy: () => {
+                lazyCalls++;
+                return [];
+            },
+            log: (lvl, msg) => fastLogs.push(`${lvl}:${msg}`),
+        });
+        const rFull = reconcileFoldCoverage(sFull, msgs, {
+            mode: "repair",
+            sessionId: sFull.id,
+            inboundMessageCount: msgs.length,
+            log: (lvl, msg) => fullLogs.push(`${lvl}:${msg}`),
+        });
+        assert.deepEqual(rFast, rFull, `turn ${t} result parity`);
+        assert.deepEqual(sFast.metadata.foldCoverageByBlock, sFull.metadata.foldCoverageByBlock, `turn ${t} cov.z parity`);
+        assert.equal(sFast.metadata.foldDriftStreak, sFull.metadata.foldDriftStreak, `turn ${t} streak parity`);
+        assert.deepEqual(fastLogs, fullLogs, `turn ${t} log parity`);
+        if (t >= 2) {
+            assert.equal(lazyCalls, prevLazy, `turn ${t} must hit residual witness and skip storedMessagesLazy`);
+        }
+    }
+    assert.equal(
+        hasCleanFoldReconcileWitness(sFast, driftedBase.length + 6, `h_plug_t_${String(5).padStart(8, "0")}`, driftedBase[0]!.id, false),
+        true,
+    );
+});
+
+test("Round 4: sub-threshold (<10) residual witness replays exact Branch 6 warn and falls back on nearDup / covered dup / suppressWitness", () => {
+    const msgs0: CoreMessage[] = Array.from({ length: 40 }, (_, i) => ({
+        id: `h_sub_${String(i).padStart(8, "0")}`,
+        role: i % 2 === 0 ? "user" : "assistant",
+        contentType: "text",
+        text: `conversation turn number ${i} distinct_word_${i}`,
+    }));
+    const makeSess = () => {
+        const s = createSession("r4-sub10", { protocol: "responses", upstreamOrigin: "http://127.0.0.1" });
+        s.metadata.pluginAgent = "dsh";
+        s.state.blocks.push({
+            blockId: "b_main",
+            active: true,
+            startRef: "m00001",
+            endRef: "m00030",
+            summary: "main",
+            directMessageIds: msgs0.slice(0, 30).map((m) => m.id),
+            directBlockIds: [],
+            descendantBlockIds: [],
+            effectiveMessageIds: msgs0.slice(0, 30).map((m) => m.id),
+            originalTokens: 600,
+            summaryTokens: 30,
+            tier: 1,
+            createdAt: 1,
+        } as unknown as (typeof s.state.blocks)[number]);
+        return s;
+    };
+    const sFast = makeSess();
+    const sFull = makeSess();
+    reconcileFoldCoverage(sFast, msgs0, { mode: "repair", sessionId: sFast.id, inboundMessageCount: msgs0.length, log: () => {} });
+    reconcileFoldCoverage(sFull, msgs0, { mode: "repair", sessionId: sFull.id, inboundMessageCount: msgs0.length, log: () => {} });
+
+    // Replace 1 interior covered message (sub-threshold: 1 < 10)
+    const drifted = msgs0.slice();
+    drifted[10] = {
+        id: "h_sub_replaced",
+        role: "assistant",
+        contentType: "text",
+        text: "completely different replacement body zeta omega sigma ".repeat(10),
+    };
+
+    const fastLogs: string[] = [];
+    const fullLogs: string[] = [];
+    let lazyCalls = 0;
+    const step = (msgs: CoreMessage[], pureAppendTail?: number, suppressWitness?: boolean) => {
+        const rFast = reconcileFoldCoverage(sFast, msgs, {
+            mode: "repair",
+            sessionId: sFast.id,
+            inboundMessageCount: msgs.length,
+            pureAppendTail,
+            suppressWitness,
+            storedMessagesLazy: () => {
+                lazyCalls++;
+                return [];
+            },
+            log: (lvl, msg) => fastLogs.push(`${lvl}:${msg}`),
+        });
+        const rFull = reconcileFoldCoverage(sFull, msgs, {
+            mode: "repair",
+            sessionId: sFull.id,
+            inboundMessageCount: msgs.length,
+            log: (lvl, msg) => fullLogs.push(`${lvl}:${msg}`),
+        });
+        assert.deepEqual(rFast, rFull);
+        assert.deepEqual(fastLogs, fullLogs);
+        assert.equal(sFast.metadata.foldDriftStreak, sFull.metadata.foldDriftStreak);
+    };
+
+    // Pass 1 (streak 1) + Pass 2 (streak 2, arms residual witness with repeatWarnBase)
+    step(drifted);
+    const m2: CoreMessage[] = [...drifted, { id: "h_tail_a", role: "user", contentType: "text", text: "short follow up question one" }];
+    step(m2, 1);
+
+    // Pass 3: MUST hit residual witness (lazyCalls stays unchanged) and emit exact Branch 6 warn + tail churn tokens!
+    const lazyBeforeHit = lazyCalls;
+    const m3: CoreMessage[] = [...m2, { id: "h_tail_b", role: "assistant", contentType: "text", text: "detailed answer text with several words here" }];
+    step(m3, 1);
+    assert.equal(lazyCalls, lazyBeforeHit, "Pass 3 must hit residual witness and skip storedMessagesLazy");
+    assert.ok(fastLogs[fastLogs.length - 1]!.includes("1 covered id(s) missing with no anchor match"));
+    assert.ok(fastLogs[fastLogs.length - 1]!.includes("tok unfolded in churn region"));
+
+    // Pass 4: append a message with the SAME word bag as the missing msgs0[10] -> MUST fall back (nearDupResidual / shapeExplained)!
+    const m4: CoreMessage[] = [...m3, { id: "h_tail_neardup", role: "user", contentType: "text", text: msgs0[10]!.text }];
+    step(m4, 1);
+    assert.ok(lazyCalls > lazyBeforeHit, "nearDup tail must fall back and invoke storedMessagesLazy");
+
+    // Re-arm on Pass 5 + Pass 6, then verify suppressWitness clears witness
+    const m5: CoreMessage[] = [...m4, { id: "h_tail_c", role: "assistant", contentType: "text", text: "plain follow up 5" }];
+    step(m5, 1);
+    const m6: CoreMessage[] = [...m5, { id: "h_tail_d", role: "user", contentType: "text", text: "plain follow up 6" }];
+    step(m6, 1);
+    const m7: CoreMessage[] = [...m6, { id: "h_tail_e", role: "assistant", contentType: "text", text: "compact trigger" }];
+    step(m7, undefined, true);
+    assert.equal(hasCleanFoldReconcileWitness(sFast, m7.length, "h_tail_e", m7[0]!.id, false), false, "suppressWitness must not arm");
 });

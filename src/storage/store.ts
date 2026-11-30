@@ -2662,11 +2662,21 @@ export class UnifiedStore {
         // conversations row is a self-claim (conversation_id = session_id —
         // the v1 identity map), so the answer is the sid itself and the
         // lookup is dropped entirely for those sessions.
-        if (this.isEgressOnSession(sid)) return sid;
-        return (
-            (this.db.prepare("SELECT conversation_id FROM conversations WHERE session_id = ?").get(sid) as { conversation_id: string } | undefined)
-                ?.conversation_id ?? sid
-        );
+        // Fast path: when `conversations` has no row for `sid` or maps `sid`
+        // to itself, both branches return `sid`, avoiding an `isEgressOnSession`
+        // probe over a potentially multi-MB `sessions.metadata_json` blob.
+        try {
+            const conv = (this.db.prepare("SELECT conversation_id FROM conversations WHERE session_id = ?").get(sid) as { conversation_id: string | null } | undefined)?.conversation_id;
+            if (conv == null || conv === sid) return sid;
+            if (this.isEgressOnSession(sid)) return sid;
+            return conv;
+        } catch {
+            if (this.isEgressOnSession(sid)) return sid;
+            return (
+                (this.db.prepare("SELECT conversation_id FROM conversations WHERE session_id = ?").get(sid) as { conversation_id: string } | undefined)
+                    ?.conversation_id ?? sid
+            );
+        }
     }
 
     /** Identity consolidation (discussions/7591): whether this sid's
@@ -2679,16 +2689,22 @@ export class UnifiedStore {
      *  identity decision). */
     private isEgressOnSession(sid: string): boolean {
         try {
-            const row = this.db
-                .prepare("SELECT metadata_json FROM sessions WHERE session_id = ?")
-                .get(sid) as { metadata_json: string | null } | undefined;
-            if (row) {
-                try {
-                    const md = JSON.parse(row.metadata_json || "{}") as Record<string, unknown>;
-                    if (md["egressAuthority"] === true) return true;
-                } catch { /* corrupt metadata_json — fall through to the flow probe */ }
-            }
-            return !!this.db.prepare("SELECT 1 FROM egress_flow WHERE session_id = ? LIMIT 1").get(sid);
+            // Check the indexed egress_flow table first (<0.1ms) before touching
+            // sessions.metadata_json, and use SQLite's json_type() instead of
+            // transferring + JSON.parse()-ing a potentially multi-MB JSON blob
+            // into V8 just to test one boolean key.
+            try {
+                if (this.db.prepare("SELECT 1 FROM egress_flow WHERE session_id = ? LIMIT 1").get(sid)) return true;
+            } catch { /* egress_flow absent on older schema — still check metadata_json */ }
+            try {
+                const row = this.db
+                    .prepare(
+                        "SELECT CASE WHEN metadata_json IS NULL OR metadata_json = '' THEN NULL ELSE json_type(metadata_json, '$.egressAuthority') END AS t FROM sessions WHERE session_id = ?",
+                    )
+                    .get(sid) as { t: string | null } | undefined;
+                if (row?.t === "true") return true;
+            } catch { /* corrupt metadata_json — fall through */ }
+            return false;
         } catch {
             return false; // egress tables not probed in yet / fault — legacy path
         }

@@ -1903,6 +1903,10 @@ export interface ReconcileOptions {
      *  flip pass itself claims. Latest-seq-per-id, neighbors included;
      *  undefined = no source available (legacy-only mode). */
     storedMessages?: CoreMessage[];
+    /** Lazy equivalent of `storedMessages` — only evaluated if the O(tail)
+     *  pure-append witness misses and a full pass runs, so fallback passes
+     *  never lose stored anchor backfill while witness hits pay zero DB cost. */
+    storedMessagesLazy?: () => CoreMessage[] | undefined;
     /** #5142: raw unified-store row source for the expected-rebase backfill —
      *  the ORIGINAL bytes of missing covered ids (carrier classification,
      *  inline-image evidence) for ids folded out before this feature existed.
@@ -1917,25 +1921,52 @@ export interface ReconcileOptions {
      *  clean-state witness fastpath when the previous turn was clean and block
      *  coverage is structurally unchanged. */
     pureAppendTail?: number;
+    /** When true (e.g., `/compact` trigger turns where caller skips local
+     *  compaction scanning), do not hit or arm the pure-append witness. */
+    suppressWitness?: boolean;
 }
 
 interface CleanReconcileWitness {
     mode: FoldReconcileMode;
+    pluginAgent: unknown;
+    sessionId: string | undefined;
     blocksSig: string;
     anchors: Record<string, FoldAnchor>;
     order: string[];
     positions: { ids: string[]; canon: string[] };
     cov: Record<string, FoldBlockCoverage>;
+    /** Block IDs with active `z > 0` counters on non-reaping turns (plugin mode
+     *  or proxy `mode === "warn"`): incremented on witness hits so persisted
+     *  `foldCoverageByBlock` stays byte-identical to a full pass. */
+    zombieBlockIds: readonly string[];
     prevLen: number;
     firstId: string;
     lastId: string;
+    aboveMaxOrder: boolean;
+    expectedRef: Record<string, string> | undefined;
     expectedSize: number;
+    /** All covered IDs (active + recovery candidates) on the witnessed pass.
+     *  Any tail message carrying a covered ID falls back to the full pass
+     *  (guards `#6916` tool displacement, churn token exclusion, and cov). */
+    coveredIds: ReadonlySet<string>;
     /** Covered IDs that were unmatched on the witnessed pass (empty for a clean pass,
      *  non-empty for a settled steady-state residual pass with 0 claims and settled logs). */
     missingIds: ReadonlySet<string>;
-    /** Tool-call IDs of unmatched anchors (empty for a clean pass). If any appended tail
-     *  message carries a matching id or toolCallId, fall back to the full pass. */
+    /** Tool-call IDs of unmatched anchors (empty for a clean pass). */
     missingToolCallIds: ReadonlySet<string>;
+    /** Word-bag digests of non-reasoning unmatched anchors (for O(tail) nearDup check). */
+    missingWordBags: ReadonlySet<number>;
+    /** No-toolCallId normalized identities of unmatched tool anchors (for O(tail) #2396 suspect check). */
+    missingNoToolNorms: ReadonlySet<string>;
+    hadStoredRowLookup: boolean;
+    hadStoredMessagesSource: boolean;
+    /** False when the witness only qualified as log-silent because `opts.log` was omitted
+     *  on the arming pass — prevents suppressing logs if a subsequent turn passes `opts.log`. */
+    allowLoggedHit: boolean;
+    /** Per-pass steady-state drift warn prefix (without trailing churn-token suffix) when
+     *  the witnessed pass took the Branch 6 generic warn with 0 id-rewrite suspects and
+     *  `msgs.length <= MAX_ORDER`. */
+    repeatWarnBase?: string;
     totalDrift: boolean;
     cachedResult: FoldReconcileResult;
 }
@@ -2009,6 +2040,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // messages cannot drop any covered id — update order/positions/channel-1
     // in O(tail) instead of rebuilding 38K Sets/Maps.
     if (
+        !opts.suppressWitness &&
         opts.pureAppendTail !== undefined &&
         opts.pureAppendTail >= 0 &&
         session.metadata !== undefined &&
@@ -2017,9 +2049,11 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     ) {
         const w = cleanReconcileWitness.get(session);
         const prevLen = msgs.length - opts.pureAppendTail;
+        const streakNow = (session.metadata[METADATA_DRIFT_STREAK] as number | undefined) ?? 0;
         if (
             w !== undefined &&
             w.mode === mode &&
+            w.pluginAgent === session.metadata.pluginAgent &&
             w.prevLen === prevLen &&
             prevLen >= SIDE_REQUEST_MAX_MSGS &&
             msgs[0]?.id === w.firstId &&
@@ -2028,37 +2062,67 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             w.order === session.metadata[METADATA_ORDER] &&
             w.positions === session.metadata[METADATA_POSITIONS] &&
             w.cov === session.metadata[METADATA_FOLD_COVERAGE] &&
-            (w.missingIds.size > 0 || ((session.metadata[METADATA_DRIFT_STREAK] as number | undefined) ?? 0) === 0) &&
+            session.metadata[METADATA_EXPECTED_REBASE] === w.expectedRef &&
+            (w.missingIds.size > 0 || streakNow === 0) &&
+            (!w.totalDrift || streakNow >= 1) &&
+            (w.missingIds.size === 0 || (
+                (msgs.length > MAX_ORDER) === w.aboveMaxOrder &&
+                (opts.markerStripped ?? 0) === 0 &&
+                (opts.storedRowLookup === undefined || w.hadStoredRowLookup) &&
+                (opts.storedMessagesLazy === undefined || w.hadStoredMessagesSource) &&
+                (w.allowLoggedHit || opts.log === undefined) &&
+                (w.repeatWarnBase === undefined || (w.sessionId === opts.sessionId && msgs.length <= MAX_ORDER))
+            )) &&
             !epochConfirmPending(session) &&
             blocksStructuralSig(blocks) === w.blocksSig
         ) {
             const expected = (session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined) ?? {};
             const expectedSizeBefore = Object.keys(expected).length;
-            let tailHitsMissing = false;
-            if (w.missingIds.size > 0) {
-                for (let i = prevLen; i < msgs.length; i++) {
-                    const m = msgs[i]!;
+            let tailFallback = false;
+            for (let i = prevLen; i < msgs.length; i++) {
+                const m = msgs[i]!;
+                if (m.id !== undefined && w.coveredIds.has(m.id)) {
+                    tailFallback = true;
+                    break;
+                }
+                if (w.missingIds.size > 0) {
                     if (
-                        (m.id !== undefined && w.missingIds.has(m.id)) ||
+                        (m.id !== undefined && expected[m.id] !== undefined) ||
                         (m.toolCallId !== undefined && w.missingToolCallIds.has(m.toolCallId))
                     ) {
-                        tailHitsMissing = true;
+                        tailFallback = true;
+                        break;
+                    }
+                    if (w.missingWordBags.size > 0 && w.missingWordBags.has(wordBagDigest(canonicalTextOf(m.text ?? "")))) {
+                        tailFallback = true;
+                        break;
+                    }
+                    if (
+                        w.missingNoToolNorms.size > 0 &&
+                        m.toolCallId !== undefined &&
+                        m.toolCallId !== "" &&
+                        w.missingNoToolNorms.has(normalizedIdentityNoToolCallId(m))
+                    ) {
+                        tailFallback = true;
                         break;
                     }
                 }
             }
-            if (!tailHitsMissing && expectedSizeBefore === w.expectedSize) {
+            if (!tailFallback && expectedSizeBefore === w.expectedSize) {
                 const classifyCarrier = typeof session.metadata.pluginAgent === "string"
                     ? oneShotCarrierPaths[session.metadata.pluginAgent] : undefined;
                 const tailIds: string[] = [];
                 const tailCanons: string[] = [];
                 let expectedAdded = false;
+                let tailChurnTokens = 0;
+                const computeTailTokens = w.repeatWarnBase !== undefined && opts.log !== undefined && msgs.length <= MAX_ORDER;
                 for (let i = prevLen; i < msgs.length; i++) {
                     const m = msgs[i]!;
                     const id = m.id;
                     if (id !== undefined) {
                         tailIds.push(id);
                         tailCanons.push(cachedPositionalFingerprint(m));
+                        if (computeTailTokens) tailChurnTokens += defaultCountTokens(m.text ?? "");
                         if (classifyCarrier !== undefined && w.anchors[id] === undefined && expected[id] === undefined) {
                             const path = classifyCarrier(m);
                             if (path !== undefined) {
@@ -2070,6 +2134,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                 }
                 if (expectedAdded) {
                     session.metadata[METADATA_EXPECTED_REBASE] = expected;
+                    w.expectedRef = expected;
                 }
                 const nextExpectedSize = expectedAdded ? Object.keys(expected).length : expectedSizeBefore;
                 if (tailIds.length > 0) {
@@ -2081,8 +2146,21 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                     w.order = nextOrder;
                     w.positions = nextPositions;
                 }
+                if (w.zombieBlockIds.length > 0) {
+                    const nextCov: Record<string, FoldBlockCoverage> = { ...w.cov };
+                    for (let i = 0; i < w.zombieBlockIds.length; i++) {
+                        const bid = w.zombieBlockIds[i]!;
+                        const cur = nextCov[bid];
+                        if (cur !== undefined) nextCov[bid] = { ...cur, z: (cur.z ?? 0) + 1 };
+                    }
+                    session.metadata[METADATA_FOLD_COVERAGE] = nextCov;
+                    w.cov = nextCov;
+                }
                 if (w.totalDrift) {
-                    session.metadata[METADATA_DRIFT_STREAK] = ((session.metadata[METADATA_DRIFT_STREAK] as number | undefined) ?? 0) + 1;
+                    session.metadata[METADATA_DRIFT_STREAK] = streakNow + 1;
+                }
+                if (w.repeatWarnBase !== undefined && opts.log !== undefined) {
+                    opts.log("warn", `${w.repeatWarnBase}${tailChurnTokens > 0 ? ` (~${tailChurnTokens} tok unfolded in churn region)` : ""}`);
                 }
                 w.prevLen = msgs.length;
                 w.lastId = msgs[msgs.length - 1]?.id ?? w.lastId;
@@ -2144,10 +2222,11 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // anchors from the stored decomposition BEFORE the plan runs so the flip
     // pass itself can claim. Wire bytes always win: an id present on this pass
     // keeps its live-bytes path untouched.
-    if (opts.storedMessages !== undefined && opts.storedMessages.length > 0) {
+    const resolvedStoredMessages = opts.storedMessages ?? opts.storedMessagesLazy?.();
+    if (resolvedStoredMessages !== undefined && resolvedStoredMessages.length > 0) {
         const sById = new Map<string, CoreMessage>();
-        for (const m of opts.storedMessages) if (m.id !== undefined) sById.set(m.id, m);
-        const sCtx = turnContexts(opts.storedMessages);
+        for (const m of resolvedStoredMessages) if (m.id !== undefined) sById.set(m.id, m);
+        const sCtx = turnContexts(resolvedStoredMessages);
         let changed = false;
         const upgraded: Record<string, FoldAnchor> = {};
         for (const [id, a] of Object.entries(anchors)) {
@@ -2245,7 +2324,9 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         }
         if (needed.length > 0) {
             const rows = opts.storedRowLookup(needed);
-            if (rows !== null) {
+            if (rows === null) {
+                rebaseLookupPending = true;
+            } else {
                 // Latest seq per id wins (edits append rows).
                 const best = new Map<string, { seq: number; content: string }>();
                 for (const row of rows) {
@@ -2922,6 +3003,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         const lastMsgId = msgs[msgs.length - 1]?.id;
         const cleanResult: FoldReconcileResult = { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: reapedCount, unmatched: 0, expectedRetired: expectedSize };
         if (
+            !opts.suppressWitness &&
             reapedCount === 0 &&
             prevStreak === 0 &&
             !epochConfirmPending(session) &&
@@ -2932,23 +3014,35 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         ) {
             cleanReconcileWitness.set(session, {
                 mode,
+                pluginAgent: session.metadata.pluginAgent,
+                sessionId: opts.sessionId,
                 blocksSig: blocksStructuralSig(blocks),
                 anchors: nextAnchors,
                 order: nextOrder,
                 positions: storedPos,
                 cov: nextCov,
+                zombieBlockIds: [],
                 prevLen: msgs.length,
                 firstId: firstMsgId,
                 lastId: lastMsgId,
+                aboveMaxOrder: msgs.length > MAX_ORDER,
+                expectedRef: session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined,
                 expectedSize,
+                coveredIds: covered,
                 missingIds: new Set<string>(),
                 missingToolCallIds: new Set<string>(),
+                missingWordBags: new Set<number>(),
+                missingNoToolNorms: new Set<string>(),
+                hadStoredRowLookup: opts.storedRowLookup !== undefined,
+                hadStoredMessagesSource: opts.storedMessages !== undefined || opts.storedMessagesLazy !== undefined,
+                allowLoggedHit: true,
                 totalDrift: false,
                 cachedResult: cleanResult,
             });
         }
         return cleanResult;
     }
+    let repeatWarnBase: string | undefined;
     if (opts.log !== undefined) {
         if (plan.claims.size > 0 && mode === "repair") {
             opts.log(realUnmatched.length > 0 ? "warn" : "info",
@@ -2993,8 +3087,11 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             // identical warn print hundreds of times"). Recovery resets the
             // latch, so a later episode reports fresh; the persisted latch also
             // keeps a restarted process silent mid-episode (#2293 terminal state).
-            opts.log("warn",
-                `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire)${plan.idRewriteSuspects > 0 ? `; ${plan.idRewriteSuspects} of them have an inbound twin with identical normalized content under a different toolCallId — consistent with the host rewriting authoritative tool-call ids across provider projections (host contract: keep tool-call ids byte-stable per conversation, #2396)` : ""} (#1921)${driftTok}`);
+            const baseMsg = `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire)${plan.idRewriteSuspects > 0 ? `; ${plan.idRewriteSuspects} of them have an inbound twin with identical normalized content under a different toolCallId — consistent with the host rewriting authoritative tool-call ids across provider projections (host contract: keep tool-call ids byte-stable per conversation, #2396)` : ""} (#1921)`;
+            opts.log("warn", `${baseMsg}${driftTok}`);
+            if (plan.idRewriteSuspects === 0 && msgs.length <= MAX_ORDER) {
+                repeatWarnBase = baseMsg;
+            }
         }
     }
     const result: FoldReconcileResult = {
@@ -3015,50 +3112,105 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         expectedRetired: expectedSize,
     };
     // Steady-state residual witness: when a long session carries permanently
-    // missing historical covered ids (0 claims, 0 reaps, no pending zombie-reap
-    // countdowns, no unexamined storedRowLookup batches, and episode logs /
-    // escalation already settled), a cryptographically verified pure-append turn
-    // cannot re-anchor those historical ids unless a tail item reintroduces one.
-    const hasPendingZombieReap = Object.values(nextCov).some((c) => (c.z ?? 0) > 0);
+    // missing historical covered ids (0 claims, 0 reaps, no pending proxy-mode
+    // zombie-reap countdowns, no turn-local shapeExplained near-dups, no
+    // unexamined storedRowLookup batches, and episode logs / escalation
+    // already settled), a cryptographically verified pure-append turn cannot
+    // re-anchor those historical ids unless a tail item reintroduces one.
+    // Zombie reaping (line 2747) only executes in proxy repair mode
+    // (`mode === "repair" && session.metadata.pluginAgent === undefined`);
+    // non-reaping modes (plugin mode or proxy `mode === "warn"`) still keep
+    // `foldCoverageByBlock[bid].z` faithful by incrementing `zombieBlockIds`
+    // on witness hits.
+    const zombieBlockIds: string[] = [];
+    for (const [bid, rec] of Object.entries(nextCov)) {
+        if ((rec.z ?? 0) > 0) zombieBlockIds.push(bid);
+    }
+    const hasPendingZombieReap =
+        mode === "repair" &&
+        session.metadata.pluginAgent === undefined &&
+        zombieBlockIds.length > 0;
+    // Above MAX_ORDER, only arm once `oldOrder` has already head-dropped
+    // `msgs[0]` AND the arming turn was NOT an exact resend (`suffix === 0`),
+    // so the full pass already scanned every candidate and collapsed
+    // `wireContinuity`/`tailTruncated` before arming.
+    const aboveMaxOrderSettled =
+        msgs.length <= MAX_ORDER ||
+        (oldOrder.length >= MAX_ORDER &&
+            oldOrder[0] !== msgs[0]?.id &&
+            oldOrder[oldOrder.length - 1] !== msgs[msgs.length - 1]?.id);
+    // Require `totalDrift` (implies 0 claims, !reasoningOnlyDrop,
+    // !markerChurnExplained, !shapeExplained, !truncationExplained,
+    // !tailTruncationExplained, and frozen METADATA_EPISODE_ORDER) so
+    // `wireContinuity` / `structurallyAbsent` cannot flip on subsequent
+    // pure-append turns.
     if (
-        plan.claims.size === 0 &&
+        !opts.suppressWitness &&
+        totalDrift &&
+        oldOrder.length > 0 &&
+        plan.nearDupResidual.length === 0 &&
+        aboveMaxOrderSettled &&
         reapedCount === 0 &&
         !hasPendingZombieReap &&
         !rebaseLookupPending &&
-        Object.keys(offloadPending).length === 0 &&
+        Object.keys(prunedPending).length === 0 &&
         !epochConfirmPending(session) &&
-        !reasoningOnlyDrop &&
         msgs.length >= SIDE_REQUEST_MAX_MSGS
     ) {
         const hardMaj = getHardDirectMajority().hardDirectMajority;
-        const logSilentOnRepeat =
-            opts.log === undefined
-            || (markerChurnExplained && session.metadata[METADATA_MARKER_CHURN_NOTED] === true)
-            || (hardMaj && nonReasoningUnmatched >= FOLD_DRIFT_ESCALATE_MIN_UNMATCHED && !shapeExplained && !truncationExplained && !tailTruncationExplained && session.metadata[METADATA_MAJORITY_LOSS_NOTED] === true)
+        const logSilentWithLogger =
+            (hardMaj && nonReasoningUnmatched >= FOLD_DRIFT_ESCALATE_MIN_UNMATCHED && session.metadata[METADATA_MAJORITY_LOSS_NOTED] === true)
             || session.metadata[METADATA_DRIFT_ESCALATED] === true;
-        const streakSettled = !totalDrift || (prevStreak >= 1 && (session.metadata[METADATA_DRIFT_ESCALATED] === true || hardMaj));
+        const allowLoggedHit = logSilentWithLogger || repeatWarnBase !== undefined;
+        const logSettled = opts.log === undefined || allowLoggedHit;
+        const streakSettled = prevStreak >= 1 && (
+            session.metadata[METADATA_DRIFT_ESCALATED] === true ||
+            hardMaj ||
+            nonReasoningUnmatched < FOLD_DRIFT_ESCALATE_MIN_UNMATCHED
+        );
         const storedPos = session.metadata[METADATA_POSITIONS] as { ids: string[]; canon: string[] } | undefined;
         const firstMsgId = msgs[0]?.id;
         const lastMsgId = msgs[msgs.length - 1]?.id;
-        if (logSilentOnRepeat && streakSettled && storedPos !== undefined && firstMsgId !== undefined && lastMsgId !== undefined) {
+        if (logSettled && streakSettled && storedPos !== undefined && firstMsgId !== undefined && lastMsgId !== undefined) {
             const missingToolCallIds = new Set<string>();
+            const missingWordBags = new Set<number>();
+            const missingNoToolNorms = new Set<string>();
             for (const id of realUnmatched) {
-                const tc = nextAnchors[id]?.t;
-                if (tc !== undefined) missingToolCallIds.add(tc);
+                const a = nextAnchors[id];
+                if (a === undefined) continue;
+                if (a.t !== undefined) missingToolCallIds.add(a.t);
+                if (a.c !== undefined && a.c !== "reasoning" && a.wh !== undefined && a.sh !== undefined) {
+                    missingWordBags.add(a.wh);
+                }
+                if (a.m !== undefined && a.t !== undefined) {
+                    missingNoToolNorms.add(a.m);
+                }
             }
             cleanReconcileWitness.set(session, {
                 mode,
+                pluginAgent: session.metadata.pluginAgent,
+                sessionId: opts.sessionId,
                 blocksSig: blocksStructuralSig(blocks),
                 anchors: nextAnchors,
                 order: nextOrder,
                 positions: storedPos,
                 cov: nextCov,
+                zombieBlockIds,
                 prevLen: msgs.length,
                 firstId: firstMsgId,
                 lastId: lastMsgId,
+                aboveMaxOrder: msgs.length > MAX_ORDER,
+                expectedRef: session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined,
                 expectedSize,
+                coveredIds: covered,
                 missingIds: new Set(realUnmatched),
                 missingToolCallIds,
+                missingWordBags,
+                missingNoToolNorms,
+                hadStoredRowLookup: opts.storedRowLookup !== undefined,
+                hadStoredMessagesSource: opts.storedMessages !== undefined || opts.storedMessagesLazy !== undefined,
+                allowLoggedHit,
+                repeatWarnBase,
                 totalDrift,
                 cachedResult: result,
             });
