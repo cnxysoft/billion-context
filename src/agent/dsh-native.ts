@@ -1358,6 +1358,87 @@ function dshFpContent(content: unknown): unknown {
     });
 }
 
+/** #6525 fast pre-check BEFORE parsedBodyOnce(init): returns false ONLY when
+ *  `resolveEnvelopeMsgIds(parsed, hostMessages)` is mathematically guaranteed
+ *  to return `undefined` regardless of `parsed` (mirrors `makeEntryTake` +
+ *  `entryFingerprint` in pi-msgids.ts). Eliminates multi-MiB JSON.parse + V8
+ *  AST GC churn when the host omits message ids (e.g. dsh-session
+ *  `deriveMessages()`) or carries an unsupported role/shape on non-empty
+ *  non-system messages. Pure and stateless — zero cache, zero stale verdicts. */
+function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boolean {
+    for (let i = 0; i < hostMessages.length; i++) {
+        const m = hostMessages[i];
+        if (m === null || typeof m !== "object") return false;
+        const mm = m as Record<string, unknown>;
+        const role = mm.role;
+        if (role === "system" || role === "developer") continue;
+        const hasId = typeof mm.id === "string" && mm.id.length > 0;
+        if (role === "tool" || role === "toolResult") {
+            if (!hasId) return false;
+            if (typeof mm.toolCallId !== "string" || mm.toolCallId.length === 0) return false;
+            continue;
+        }
+        if (role === "user" || role === "custom") {
+            const c = mm.content;
+            if (c === null || c === undefined) continue; // empty → skipped by makeEntryTake
+            if (typeof c === "string") {
+                if (c.trim().length > 0 && !hasId) return false;
+                continue;
+            }
+            if (!Array.isArray(c)) return false; // userLikeParts returns undefined
+            if (!hasId) {
+                for (let j = 0; j < c.length; j++) {
+                    const b = c[j];
+                    if (b === null || typeof b !== "object") return false;
+                    const o = b as Record<string, unknown>;
+                    if (o.type === "text") {
+                        // Mirrors textPart(): non-string or whitespace text is dropped (parts=[]), not a bail.
+                        if (typeof o.text === "string" && o.text.trim().length > 0) return false;
+                    } else if (o.type === "image") {
+                        return false; // invalid data → undefined; valid image → non-empty parts → requires id
+                    } else {
+                        return false; // alien block → userLikeParts returns undefined
+                    }
+                }
+            }
+            continue;
+        }
+        if (role === "assistant") {
+            const c = mm.content;
+            if (c === null || c === undefined) continue; // empty → skipped by makeEntryTake
+            if (!Array.isArray(c)) return false; // assistantParts requires array
+            if (!hasId) {
+                for (let j = 0; j < c.length; j++) {
+                    const b = c[j];
+                    if (b === null || typeof b !== "object") return false;
+                    const o = b as Record<string, unknown>;
+                    if (o.type === "text") {
+                        // Mirrors textPart(): non-string or whitespace text is dropped (parts=[]), not a bail.
+                        if (typeof o.text === "string" && o.text.trim().length > 0) return false;
+                    } else if (o.type === "tool-call" || o.type === "toolCall") {
+                        return false; // invalid id → undefined; valid toolCall → non-empty → requires id
+                    } else if (o.type === "thinking") {
+                        if (o.redacted === true) return false; // valid redact requires id, invalid sig → undefined
+                        if (typeof o.thinking !== "string") return false;
+                        const hasSig = typeof o.thinkingSignature === "string" && o.thinkingSignature.trim().length > 0;
+                        if (o.thinking.trim().length > 0 || hasSig) return false;
+                    } else if (o.type === "reasoning") {
+                        if (typeof o.text !== "string") return false;
+                        if (o.text.trim().length > 0) return false;
+                    } else {
+                        return false; // unknown assistant block → assistantParts returns undefined
+                    }
+                }
+            }
+            continue;
+        }
+        return false; // unsupported role → entryFingerprint returns undefined
+    }
+    return true;
+}
+
+export const _hostMessagesCanHaveEnvelopeIdsForTest = hostMessagesCanHaveEnvelopeIds;
+
 /** #6525: resolve the envelope (carrier ①) id array for a full-resend model
  *  body — PER-WIRE-ELEMENT aligned (post-lead) or undefined (degrade to
  *  content-derived ids, never guess). Pure — unit-testable without a plugin
@@ -3053,6 +3134,11 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (!Array.isArray(hostMessages) || hostMessages.length === 0) return;
         const body = init.body;
         if (typeof body !== "string" || body.length === 0) return; // stream/Request bodies ride content-derived
+        // Zero-parse exact pre-check: if hostMessages cannot possibly pass
+        // makeEntryTake (e.g. dsh-session deriveMessages() emits no `.id` on
+        // host messages), bail BEFORE parsedBodyOnce(init) so we never parse a
+        // multi-MiB JSON body into a ~180 MiB V8 AST just to discard it.
+        if (!hostMessagesCanHaveEnvelopeIds(hostMessages)) return;
         const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
         if (parsed === undefined) return;
         const coreAligned = resolveEnvelopeMsgIds(parsed, hostMessages);
