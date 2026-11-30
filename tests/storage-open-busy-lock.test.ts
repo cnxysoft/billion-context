@@ -44,7 +44,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { UnifiedStore } from "../src/storage/store.ts";
+import { dbFileIsAlreadyWal, UnifiedStore } from "../src/storage/store.ts";
 
 // Hermeticity pins, same shape as the other storage suites: no developer
 // config may leak a storage tier into these tests.
@@ -137,4 +137,31 @@ test("#2195: open is a no-op on the journal switch for a production (already-WAL
         store?.close();
         try { holder.kill("SIGKILL"); } catch { /* already committed + exited */ }
     }
+});
+
+test("#2195: dbFileIsAlreadyWal reads only the 100-byte SQLite header and detects WAL (0x02/0x02) vs rollback (0x01/0x01)", () => {
+    const walPath = path.join(hermetic, "hdr-wal.db");
+    const rollPath = path.join(hermetic, "hdr-roll.db");
+    const bogusPath = path.join(hermetic, "hdr-bogus.db");
+
+    const store = UnifiedStore.open(walPath);
+    store.close();
+    assert.equal(dbFileIsAlreadyWal(walPath), true, "real WAL index.db must have header bytes 18=0x02, 19=0x02");
+
+    // Synthetic rollback journal SQLite header (bytes 18=0x01, 19=0x01)
+    const rollBuf = Buffer.alloc(100);
+    Buffer.from("SQLite format 3\0", "ascii").copy(rollBuf, 0);
+    rollBuf[18] = 0x01;
+    rollBuf[19] = 0x01;
+    fs.writeFileSync(rollPath, rollBuf);
+    assert.equal(dbFileIsAlreadyWal(rollPath), false, "rollback journal header must return false");
+
+    // Non-SQLite file with bytes 18..19 = 0x02 must fail magic check
+    const bogusBuf = Buffer.alloc(100);
+    bogusBuf[18] = 0x02;
+    bogusBuf[19] = 0x02;
+    fs.writeFileSync(bogusPath, bogusBuf);
+    assert.equal(dbFileIsAlreadyWal(bogusPath), false, "non-SQLite magic must return false");
+
+    assert.equal(dbFileIsAlreadyWal(path.join(hermetic, "missing.db")), false);
 });

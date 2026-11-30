@@ -46,7 +46,8 @@
 ## 变更日志
 
 ### 2026-11-30
-- **Round 4 `s0` / `rec` 长会话稳态归零优化 + 3 轮独立对抗安全审计清零**（消除 PC 与手机端剩余的两个实测 BC 热点，3 轮审计全部 12 项边界分叉清零并获 `PASS` 签核）：
+- **修复上游 `dbFileIsAlreadyWal` 整库 `readFileSync` 启动卡死与 WAL 魔数判断错误（`src/storage/store.ts`）**：上游 `#2195` 在 `UnifiedStore.open` 中用 `readFileSync(dbPath)` 同步全量读取整个 `index.db`（移动端可达 644 MB+）且错误检查 `head[18] === 0x00 && head[19] === 0x02`（实际 SQLite WAL 头为 `0x02, 0x02`），导致移动端空闲内存不足时每次拉起代理瞬间暴涨 600 MB+ RSS、Swap 抖动并触发 60 秒启动超时（宿主报“未绑定 bili 代理”）。现改为 `openSync` + `readSync(fd, buf, 0, 100, 0)` + `finally { closeSync(fd) }` 仅读取 100 字节 SQLite 头并校验 `SQLite format 3\0` + `0x02/0x02`。
+- **`641ea200f`** — **Round 4 `s0` / `rec` 长会话稳态归零优化 + 3 轮独立对抗安全审计清零**（消除 PC 与手机端剩余的两个实测 BC 热点，3 轮审计全部 12 项边界分叉清零并获 `PASS` 签核）：
   - **`stage0` / `store` (`s0`: 53–147 ms → `< 1 ms`)**：`runStage0` 在 `armed0 === false` 时跳过无效的 `snapR3Latched(sessionId)` SQLite 查询；同时优化 `UnifiedStore.snapSessRawOf`（先查索引 `conversations`，缺行或自映射直接返回 `sid`）与 `isEgressOnSession`（先探 `egress_flow` 索引，再以 SQLite `json_type(metadata_json, '$.egressAuthority')` 替代全量 `9.5–12 MB` `metadata_json` 传输与 `JSON.parse`），无任何易过期的内存缓存。
   - **`fold-reconcile` / `prepare-responses` (`rec`: 手机 597–706 ms / PC 59–88 ms → `< 15 ms`)**：将 `hasPendingZombieReap` 守卫收窄至实际会执行 `reapDestroyedSubstrate` 的代理修复模式（`mode === "repair" && session.metadata.pluginAgent === undefined`），并在非回收模式命中时同步递推 `zombieBlockIds` 的 `cov[bid].z` 保持持久化元数据逐字一致；为低于升级阈值（`< 10` 条缺失）且 `msgs.length <= MAX_ORDER` 的稳态每轮 warn 路径补充 `repeatWarnBase` + `O(tail)` 尾窗 token 计算；完整补齐 `aboveMaxOrderSettled`、强制 `totalDrift`、`coveredIds` / `missingWordBags` / `missingNoToolNorms` 尾部守卫、`storedMessagesLazy` 惰性回退、`suppressWitness`（`/compact` 轮）及 `expectedRef` / `hadStoredRowLookup` 校验。
 - **`1653efaa1`** — **独立安全审计全项加固 + Round 3 `s0`/`prePrep`/`reb` 增量优化** — 逐行对抗审计 `master..HEAD` 并清零全部 11 项发现：

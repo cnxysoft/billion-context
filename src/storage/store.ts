@@ -17,7 +17,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, readSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
@@ -615,18 +615,31 @@ export class StorageSecondWriterError extends Error {
     }
 }
 
+const SQLITE_HEADER_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
+
 /**
  * #2195 release-gate fix (e2e-fake-codex failure, 2026-11-13_release-v0.1.214):
- * true when the SQLite file header already declares WAL (header bytes 18-19
- * == 0x02). A plain file read — no database lock, so it is always safe,
- * unlike asking the engine via `PRAGMA journal_mode`.
+ * true when the SQLite file header already declares WAL (bytes 18-19 are
+ * 0x02, 0x02: file format write/read version = WAL). Reads ONLY the 100-byte
+ * SQLite header via openSync+readSync (never readFileSync over a multi-hundred-MB
+ * index.db, which OOM/swap-stalled mobile startup before binding the proxy port).
  */
-function dbFileIsAlreadyWal(dbPath: string): boolean {
+export function dbFileIsAlreadyWal(dbPath: string): boolean {
+    let fd: number | undefined;
     try {
-        const head = readFileSync(dbPath);
-        return head.length >= 100 && head[18] === 0x00 && head[19] === 0x02;
+        fd = openSync(dbPath, "r");
+        const head = Buffer.allocUnsafe(100);
+        const bytesRead = readSync(fd, head, 0, 100, 0);
+        return bytesRead >= 100
+            && head.subarray(0, 16).equals(SQLITE_HEADER_MAGIC)
+            && head[18] === 0x02
+            && head[19] === 0x02;
     } catch {
         return false; // file absent/unreadable → not WAL → let the pragma decide
+    } finally {
+        if (fd !== undefined) {
+            try { closeSync(fd); } catch { /* ignore */ }
+        }
     }
 }
 
