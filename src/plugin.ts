@@ -2685,6 +2685,7 @@ export async function handlePluginTool(
     delete args.conversation_id;
     const callId = typeof parsed.toolCallId === "string" ? parsed.toolCallId : `${PLUGIN_FOLD_CALLID_PREFIX}${Date.now().toString(36)}`;
     acquireInFlight(session);
+    let epochBeforeTool = 0;
     let result: ProxyToolResult | undefined;
     let retrievalExport: RetrievalExport | undefined;
     try {
@@ -2719,6 +2720,7 @@ export async function handlePluginTool(
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
             const pendingBefore = new Set(session.pendingRetrievals.map((p) => p.ref));
+            epochBeforeTool = session.revisionEpoch ?? 0;
             const toolResult = await executeProxyToolAsync(tool, args, {
                 core: deps.core,
                 // #833: run proxy tools under the session's last resolved Config
@@ -2767,7 +2769,12 @@ export async function handlePluginTool(
     // overriding a pi/omp/opencode plugin or a launcher-registered agent.
     const bindsPlugin = typeof session.metadata.pluginAgent !== "string" && tool !== retrieveToolName(session);
     if (bindsPlugin) session.metadata.pluginAgent = "mcp";
-    if (bindsPlugin || tool !== "decompress" || !hasDecompressImageRef(args)) markDirty(session);
+    const alreadyMarkedByRefusedCompress =
+        !bindsPlugin &&
+        tool === "compress" &&
+        result.outcome === "refused" &&
+        (session.revisionEpoch ?? 0) > epochBeforeTool;
+    if (!alreadyMarkedByRefusedCompress && (bindsPlugin || tool !== "decompress" || !hasDecompressImageRef(args))) markDirty(session);
     deps.log("info", `[${session.id}] [plugin] tool ${tool} executed via plugin (routed by ${routedBy}, #1685) (${result.text.length} chars, outcome=${result.outcome ?? "n/a"}${result.reason ? `, reason=${result.reason}` : ""})`);
     // Same deep link on the /acp-cache display surfaces: clients wrap this text in
     // [acp-cache]/[/acp-cache] markers and strip it from model context by marker

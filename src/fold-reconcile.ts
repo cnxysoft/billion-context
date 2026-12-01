@@ -291,7 +291,9 @@ export const METADATA_REBASE_FETCH_TRIED = "foldRebaseFetchTried";
  *  slot this pass) — retried on later passes until paired or the id returns
  *  verbatim. */
 export const METADATA_OFFLOAD_PENDING = "foldOffloadPending";
-const MAX_REBASE_LOOKUP_PER_PASS = 256;
+const MAX_REBASE_LOOKUP_PER_PASS = 4096;
+const REBASE_LOOKUP_CHUNK_SIZE = 512;
+const MAX_REBASE_LOOKUP_BYTES = 32 * 1024 * 1024;
 const MAX_REBASE_MEMO = 8192;
 
 /** #5142: bound the memo maps to insertion-recency order (oldest evicted). */
@@ -2323,17 +2325,22 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             needed.push(id);
         }
         if (needed.length > 0) {
-            const rows = opts.storedRowLookup(needed);
-            if (rows === null) {
-                rebaseLookupPending = true;
-            } else {
+            let fetchedBytes = 0;
+            for (let start = 0; start < needed.length; start += REBASE_LOOKUP_CHUNK_SIZE) {
+                const chunk = needed.slice(start, start + REBASE_LOOKUP_CHUNK_SIZE);
+                const rows = opts.storedRowLookup(chunk);
+                if (rows === null) {
+                    rebaseLookupPending = true;
+                    break;
+                }
                 // Latest seq per id wins (edits append rows).
                 const best = new Map<string, { seq: number; content: string }>();
                 for (const row of rows) {
+                    fetchedBytes += row.content.length;
                     const cur = best.get(row.msgId);
                     if (cur === undefined || row.seq > cur.seq) best.set(row.msgId, { seq: row.seq, content: row.content });
                 }
-                for (const id of needed) {
+                for (const id of chunk) {
                     const hit = best.get(id);
                     if (hit === undefined) {
                         checkedNegative.add(`${agentScope}\u0000${id}`);
@@ -2357,10 +2364,14 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                         offloadPending[id] = 1;
                     } else {
                         // In-memory negative cache only (never persisted into session.metadata,
-                        // preserving #5142 storage-invisibility while avoiding repeated 256-row
+                        // preserving #5142 storage-invisibility while avoiding repeated
                         // SQLite reads on every subsequent turn).
                         checkedNegative.add(`${agentScope}\u0000${id}`);
                     }
+                }
+                if (fetchedBytes >= MAX_REBASE_LOOKUP_BYTES && start + REBASE_LOOKUP_CHUNK_SIZE < needed.length) {
+                    rebaseLookupPending = true;
+                    break;
                 }
             }
         }

@@ -23,7 +23,7 @@ import { log as loggerLog } from "../logger.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
-import { hydrateSlimCcrStore } from "./slim.js";
+import { hydrateMetadataJson, hydrateSlimCcrStore, type MetadataSplitPayload } from "./slim.js";
 import {
     egressAppendTurn,
     egressStateAt,
@@ -457,6 +457,10 @@ export interface IngestSessionInput {
      *  keeps only the bounded fields; rows are upserted on change and a row
      *  for a field that becomes undefined is dropped (bounded ≤ 9). */
     stateFields?: Record<string, string>;
+    /** Row-backed large metadata fields + append-only cacheLedger.lines split
+     *  off sessions.metadata_json for SQLite steady-state performance. Absent
+     *  when the caller provided a raw metadataJson override directly. */
+    metadataSplit?: MetadataSplitPayload;
 }
 
 /** Extension-namespace guards (#3069): keys/namespaces are non-empty
@@ -665,6 +669,10 @@ export class UnifiedStore {
      *  at open (the group is created atomically, so one probe covers all
      *  twelve); fault → true (assume present = pre-gate behavior). */
     private legacyTablesPresent = true;
+    /** Whether both metadata_fields and cache_ledger_lines exist in THIS DB.
+     *  Probed independently of legacyTablesPresent so read-only opens of
+     *  unmigrated DBs or partial schemas never throw `no such table`. */
+    private metadataSplitTablesPresent = false;
     private readonly dbPath: string;
     /** #4609: a check that RAN IN THIS LIFETIME (sync scan or background
      * verdict) said the file set is sound — a clean close then refreshes the
@@ -693,6 +701,14 @@ export class UnifiedStore {
     private releaseDelete: ReturnType<SqliteDatabase["prepare"]> | null = null;
     private readonly messageReadStatements = new Map<string, ReturnType<SqliteDatabase["prepare"]>>();
     private readonly committedRefPrefixes = new Map<string, { rawIds: string[]; refs: string[]; refNums: (number | null)[] }>();
+    private lastDataVersion: number | null = null;
+    private static readonly MAX_FIELD_CACHE_SESSIONS = 64;
+    /** Compact per-session committed fingerprints (len + sha256 hex, ~70 B/field)
+     *  so steady-state saves skip redundant SQLite reads/writes without retaining
+     *  multi-MB JSON strings in the V8 heap across idle/evicted sessions. */
+    private readonly committedStateFields = new Map<string, Map<string, { len: number; hash: string }>>();
+    private readonly committedMetadataFields = new Map<string, Map<string, { len: number; hash: string }>>();
+    private readonly committedLedgerLines = new Map<string, { len: number; firstHash: string; midHash: string; lastHash: string }>();
     private readonly committedBlockSnapshots = new Map<string, {
         entries: Array<{
             blockId: string;
@@ -732,6 +748,16 @@ export class UnifiedStore {
                 (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").get() as { 1?: number } | undefined) !== undefined;
         } catch {
             this.legacyTablesPresent = true;
+        }
+        try {
+            const splitCount = (
+                this.db
+                    .prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('metadata_fields', 'cache_ledger_lines')")
+                    .get() as { n: number } | undefined
+            )?.n ?? 0;
+            this.metadataSplitTablesPresent = splitCount === 2;
+        } catch {
+            this.metadataSplitTablesPresent = false;
         }
     }
 
@@ -1069,6 +1095,7 @@ export class UnifiedStore {
             loggerLog("warn", `[storage] WAL checkpoint on close failed: ${String(err)}`);
         }
         this.messageReadStatements.clear();
+        this.clearFieldCaches();
         this.db.close();
         // #4609: a clean close of a VERIFIED store refreshes the PASS memo onto
         // post-checkpoint stats so the next boot skips the rescan. FAIL verdicts
@@ -1263,30 +1290,247 @@ export class UnifiedStore {
         return null;
     }
 
+    private static setBoundedCache<V>(map: Map<string, V>, key: string, value: V): void {
+        if (map.has(key)) map.delete(key);
+        map.set(key, value);
+        while (map.size > UnifiedStore.MAX_FIELD_CACHE_SESSIONS) {
+            const oldest = map.keys().next().value;
+            if (oldest === undefined) break;
+            map.delete(oldest);
+        }
+    }
+
+    private static fieldFingerprint(valueJson: string, precomputedHash?: string): { len: number; hash: string } {
+        return { len: valueJson.length, hash: precomputedHash ?? sha256Hex(valueJson) };
+    }
+
+    private static sameFingerprint(
+        a: { len: number; hash: string } | undefined,
+        b: { len: number; hash: string },
+    ): boolean {
+        return a !== undefined && a.len === b.len && a.hash === b.hash;
+    }
+
+    private clearFieldCaches(sessionId?: string): void {
+        if (sessionId === undefined) {
+            this.committedStateFields.clear();
+            this.committedMetadataFields.clear();
+            this.committedLedgerLines.clear();
+            return;
+        }
+        this.committedStateFields.delete(sessionId);
+        this.committedMetadataFields.delete(sessionId);
+        this.committedLedgerLines.delete(sessionId);
+    }
+
+    /** SQLite increments PRAGMA data_version whenever another connection
+     *  commits a write to this database. MUST be called INSIDE BEGIN IMMEDIATE
+     *  so no concurrent process can commit between the check and our writes. */
+    private syncDataVersionCaches(): void {
+        try {
+            const row = this.db.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined;
+            const ver = typeof row?.data_version === "number" ? row.data_version : null;
+            if (ver === null || (this.lastDataVersion !== null && ver !== this.lastDataVersion)) {
+                this.clearFieldCaches();
+            }
+            this.lastDataVersion = ver;
+        } catch {
+            this.clearFieldCaches();
+            this.lastDataVersion = null;
+        }
+    }
+
     /** #6785 step 8: row-backed CompressionState fields — one row per field,
      *  upserted only on change (a steady-state flush writes zero rows) and
      *  a row for a row-backed field that becomes undefined is DROPPED (the
      *  column-merge drop-undefined semantics, bounded ≤ 9). Legacy sessions
      *  with no incoming rows keep their column copy (the read path falls
      *  back to it); rows always win over the column on read. */
-    private applyStateFields(sessionId: string, fields: Record<string, string>): void {
-        const existing = this.db
-            .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
-            .all(sessionId) as { field: string; value_json: string }[];
-        const upsert = this.db.prepare(
-            "INSERT INTO state_fields (session_id, field, value_json) VALUES (?, ?, ?) " +
-            "ON CONFLICT(session_id, field) DO UPDATE SET value_json = excluded.value_json",
-        );
-        for (const r of existing) {
-            if (fields[r.field] === undefined) {
-                this.db.prepare("DELETE FROM state_fields WHERE session_id = ? AND field = ?").run(sessionId, r.field);
+    private applyStateFields(sessionId: string, fields: Record<string, string>): Map<string, { len: number; hash: string }> {
+        let existingMap = this.committedStateFields.get(sessionId);
+        if (existingMap === undefined) {
+            const existing = this.db
+                .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
+                .all(sessionId) as { field: string; value_json: string }[];
+            existingMap = new Map<string, { len: number; hash: string }>();
+            for (const r of existing) existingMap.set(r.field, UnifiedStore.fieldFingerprint(r.value_json));
+        }
+        const nextMap = new Map<string, { len: number; hash: string }>();
+        let delStmt: ReturnType<SqliteDatabase["prepare"]> | undefined;
+        let upsertStmt: ReturnType<SqliteDatabase["prepare"]> | undefined;
+        for (const field of existingMap.keys()) {
+            if (fields[field] === undefined) {
+                delStmt ??= this.db.prepare("DELETE FROM state_fields WHERE session_id = ? AND field = ?");
+                delStmt.run(sessionId, field);
             }
         }
         for (const [field, valueJson] of Object.entries(fields)) {
-            const row = existing.find((r) => r.field === field);
-            if (row && row.value_json === valueJson) continue;
-            upsert.run(sessionId, field, valueJson);
+            const fp = UnifiedStore.fieldFingerprint(valueJson);
+            nextMap.set(field, fp);
+            if (UnifiedStore.sameFingerprint(existingMap.get(field), fp)) continue;
+            upsertStmt ??= this.db.prepare(
+                "INSERT INTO state_fields (session_id, field, value_json) VALUES (?, ?, ?) " +
+                "ON CONFLICT(session_id, field) DO UPDATE SET value_json = excluded.value_json",
+            );
+            upsertStmt.run(sessionId, field, valueJson);
         }
+        return nextMap;
+    }
+
+    /** Row-backed large session metadata fields (foldAnchors, foldPositions,
+     *  foldAnchorOrder, foldEpisodeOrder, recoveredMessageRefAliases,
+     *  foldExpectedRebase). Unchanged fields do 0 SQLite reads and 0 WAL writes
+     *  in steady state, retaining only ~70-byte digests per field in RAM. */
+    private applyMetadataFields(
+        sessionId: string,
+        fields: Record<string, string>,
+        fieldHashes?: Readonly<Record<string, string>>,
+    ): Map<string, { len: number; hash: string }> {
+        let existingMap = this.committedMetadataFields.get(sessionId);
+        if (existingMap === undefined) {
+            const existing = this.db
+                .prepare("SELECT field, value_json FROM metadata_fields WHERE session_id = ?")
+                .all(sessionId) as { field: string; value_json: string }[];
+            existingMap = new Map<string, { len: number; hash: string }>();
+            for (const r of existing) existingMap.set(r.field, UnifiedStore.fieldFingerprint(r.value_json));
+        }
+        const nextMap = new Map<string, { len: number; hash: string }>();
+        let delStmt: ReturnType<SqliteDatabase["prepare"]> | undefined;
+        let upsertStmt: ReturnType<SqliteDatabase["prepare"]> | undefined;
+        for (const field of existingMap.keys()) {
+            if (fields[field] === undefined) {
+                delStmt ??= this.db.prepare("DELETE FROM metadata_fields WHERE session_id = ? AND field = ?");
+                delStmt.run(sessionId, field);
+            }
+        }
+        for (const [field, valueJson] of Object.entries(fields)) {
+            const fp = UnifiedStore.fieldFingerprint(valueJson, fieldHashes?.[field]);
+            nextMap.set(field, fp);
+            if (UnifiedStore.sameFingerprint(existingMap.get(field), fp)) continue;
+            upsertStmt ??= this.db.prepare(
+                "INSERT INTO metadata_fields (session_id, field, value_json) VALUES (?, ?, ?) " +
+                "ON CONFLICT(session_id, field) DO UPDATE SET value_json = excluded.value_json",
+            );
+            upsertStmt.run(sessionId, field, valueJson);
+        }
+        return nextMap;
+    }
+
+    /** Append-only cacheLedger.lines sync: relies on cache-ledger.ts's
+     *  append-only-except-last-line invariant (only lines[len - 1] is ever
+     *  mutated in place by detectSeam/body evidence). Steady-state turns write
+     *  0 rows (pre-forward) or 1–2 rows (~500 B, post-SSE usage settle) instead
+     *  of rewriting multi-MB ledger JSON inside sessions.metadata_json. */
+    private applyCacheLedgerLines(
+        sessionId: string,
+        split: MetadataSplitPayload,
+    ): { len: number; firstHash: string; midHash: string; lastHash: string } | null {
+        const lines = split.cacheLedgerLines;
+        const len = split.cacheLedgerSplit && lines ? Math.min(split.cacheLedgerLinesLen, lines.length) : 0;
+        if (len === 0 || !lines) {
+            const cached = this.committedLedgerLines.get(sessionId);
+            if (cached === undefined || cached.len > 0) {
+                this.db.prepare("DELETE FROM cache_ledger_lines WHERE session_id = ?").run(sessionId);
+            }
+            return { len: 0, firstHash: "", midHash: "", lastHash: "" };
+        }
+        const lineJsonAt = (ord: number): string => {
+            if (ord === len - 1 && len === split.cacheLedgerLinesLen && split.cacheLedgerLastLineJson !== null) {
+                return split.cacheLedgerLastLineJson;
+            }
+            return JSON.stringify(lines[ord]) ?? "null";
+        };
+        const firstJson = lineJsonAt(0);
+        const firstHash = sha256Hex(firstJson);
+        const midOrd = len >> 1;
+        const midJson = midOrd === 0 ? firstJson : lineJsonAt(midOrd);
+        const midHash = midOrd === 0 ? firstHash : sha256Hex(midJson);
+        const lastJson = len === 1 ? firstJson : (len - 1 === midOrd ? midJson : lineJsonAt(len - 1));
+        const lastHash = len === 1 ? firstHash : (len - 1 === midOrd ? midHash : sha256Hex(lastJson));
+        const cached = this.committedLedgerLines.get(sessionId);
+        if (cached !== undefined && cached.len > 0 && len >= cached.len && firstHash === cached.firstHash) {
+            const prevMidOrd = cached.len >> 1;
+            const prevMidHashNow = prevMidOrd === 0 ? firstHash : sha256Hex(lineJsonAt(prevMidOrd));
+            if (prevMidHashNow === cached.midHash) {
+                const prevLastOrd = cached.len - 1;
+                const prevLastJsonNow = prevLastOrd === 0 ? firstJson : lineJsonAt(prevLastOrd);
+                const prevLastHashNow = prevLastOrd === 0 ? firstHash : sha256Hex(prevLastJsonNow);
+                if (len === cached.len && prevLastHashNow === cached.lastHash) {
+                    // Exact steady-state no-op (e.g. pre-forward ingestRowsNow).
+                    return { len, firstHash, midHash, lastHash };
+                }
+                const toWrite: Array<[number, string]> = [];
+                if (prevLastHashNow !== cached.lastHash) {
+                    toWrite.push([prevLastOrd, prevLastJsonNow]);
+                }
+                for (let ord = cached.len; ord < len; ord++) {
+                    toWrite.push([ord, lineJsonAt(ord)]);
+                }
+                this.upsertCacheLedgerLineBatch(sessionId, toWrite);
+                return { len, firstHash, midHash, lastHash };
+            }
+        }
+        // Cold/shrunk/rewritten path: diff against stored rows so first save
+        // after restart writes only rows that actually changed (normally 0–1).
+        const stored = this.db
+            .prepare("SELECT ord, line_json FROM cache_ledger_lines WHERE session_id = ? ORDER BY ord")
+            .all(sessionId) as { ord: number; line_json: string }[];
+        const storedByOrd = new Map<number, string>();
+        let maxStoredOrd = -1;
+        for (const r of stored) {
+            storedByOrd.set(r.ord, r.line_json);
+            if (r.ord > maxStoredOrd) maxStoredOrd = r.ord;
+        }
+        if (maxStoredOrd >= len) {
+            this.db.prepare("DELETE FROM cache_ledger_lines WHERE session_id = ? AND ord >= ?").run(sessionId, len);
+        }
+        const toWrite: Array<[number, string]> = [];
+        for (let ord = 0; ord < len; ord++) {
+            const j = lineJsonAt(ord);
+            if (storedByOrd.get(ord) !== j) toWrite.push([ord, j]);
+        }
+        if (toWrite.length > 0) this.upsertCacheLedgerLineBatch(sessionId, toWrite);
+        return { len, firstHash, midHash, lastHash };
+    }
+
+    private upsertCacheLedgerLineBatch(sessionId: string, rows: ReadonlyArray<[number, string]>): void {
+        const CHUNK = 100; // 3 params per row => 300 params (well below SQLite 999 limit)
+        for (let i = 0; i < rows.length; i += CHUNK) {
+            const batch = rows.slice(i, i + CHUNK);
+            const params: unknown[] = [];
+            for (const [ord, json] of batch) params.push(sessionId, ord, json);
+            this.db
+                .prepare(
+                    "INSERT INTO cache_ledger_lines (session_id, ord, line_json) VALUES " +
+                    batch.map(() => "(?, ?, ?)").join(", ") +
+                    " ON CONFLICT(session_id, ord) DO UPDATE SET line_json = excluded.line_json",
+                )
+                .run(...params);
+        }
+    }
+
+    private clearMetadataSplitRows(sessionId: string): void {
+        if (!this.metadataSplitTablesPresent) return;
+        this.db.prepare("DELETE FROM metadata_fields WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM cache_ledger_lines WHERE session_id = ?").run(sessionId);
+    }
+
+    private hydrateStoredMetadataJson(sessionId: string, rawMetadataJson: string): string {
+        if (!this.metadataSplitTablesPresent) return rawMetadataJson;
+        // Filter with json_valid() (#7156 defense) so a single corrupt/empty
+        // row can never brick JSON.parse of the whole session metadata.
+        const fieldRows = this.db
+            .prepare("SELECT field, value_json FROM metadata_fields WHERE session_id = ? AND json_valid(value_json)")
+            .all(sessionId) as { field: string; value_json: string }[];
+        const lineRows = this.db
+            .prepare("SELECT line_json FROM cache_ledger_lines WHERE session_id = ? AND json_valid(line_json) ORDER BY ord")
+            .all(sessionId) as { line_json: string }[];
+        if (fieldRows.length === 0 && lineRows.length === 0) return rawMetadataJson;
+        const fields: Record<string, string> = {};
+        for (const r of fieldRows) fields[r.field] = r.value_json;
+        const lines: string[] = new Array<string>(lineRows.length);
+        for (let i = 0; i < lineRows.length; i++) lines[i] = lineRows[i]!.line_json;
+        return hydrateMetadataJson(rawMetadataJson, fields, lines);
     }
 
     /** #6785 step 8: the unbounded CompressionState field rows (null when
@@ -1545,7 +1789,16 @@ export class UnifiedStore {
         let refCacheUpdate: { mode: "append"; added: RefRow[] } | { mode: "replace"; rows: RefRow[] } | null = null;
         type BlockSnapshotValue = NonNullable<ReturnType<UnifiedStore["committedBlockSnapshots"]["get"]>>;
         let blockCacheUpdate: BlockSnapshotValue | "keep" | "clear" = "clear";
+        let stateFieldsCacheUpdate: Map<string, { len: number; hash: string }> | null = null;
+        let metadataFieldsCacheUpdate: Map<string, { len: number; hash: string }> | "clear" = "clear";
+        let ledgerLinesCacheUpdate: { len: number; firstHash: string; midHash: string; lastHash: string } | null | "clear" = "clear";
+        const metadataSplit =
+            this.metadataSplitTablesPresent && input.metadataSplit && !input.metadataSplit.invalidated
+                ? input.metadataSplit
+                : undefined;
+        const metadataJsonToStore = metadataSplit ? metadataSplit.slimMetadataJson : s.metadataJson;
         const ok = this.db.transaction((): boolean => {
+            this.syncDataVersionCaches();
             let messages: MessageRow[];
             let watermark: number | null;
             let fullExistingRows: { seq: number; msg_id: string; identity: string; retired_at: number | null }[] | undefined;
@@ -1842,7 +2095,7 @@ export class UnifiedStore {
                     nextRunId: s.nextRunId,
                     metaJson: s.metaJson,
                     statsJson: s.statsJson,
-                    metadataJson: s.metadataJson,
+                    metadataJson: metadataJsonToStore,
                     kstateJson: s.kstateJson,
                     tailJson: s.tailJson,
                     ccrJson: s.ccrJson,
@@ -1856,7 +2109,15 @@ export class UnifiedStore {
 
             // #6785 step 8: row-backed kstate fields ride the same tx (the
             // column keeps only the bounded fields — see splitKstate).
-            this.applyStateFields(s.sessionId, input.stateFields ?? {});
+            stateFieldsCacheUpdate = this.applyStateFields(s.sessionId, input.stateFields ?? {});
+            if (metadataSplit) {
+                metadataFieldsCacheUpdate = this.applyMetadataFields(s.sessionId, metadataSplit.fields, metadataSplit.fieldHashes);
+                ledgerLinesCacheUpdate = this.applyCacheLedgerLines(s.sessionId, metadataSplit);
+            } else {
+                this.clearMetadataSplitRows(s.sessionId);
+                metadataFieldsCacheUpdate = "clear";
+                ledgerLinesCacheUpdate = "clear";
+            }
 
             // Identity index (#2960 R2.1): claim (namespace, conversation_id)
             // → session_id. ON CONFLICT DO NOTHING — first claimant wins; while
@@ -2127,7 +2388,7 @@ export class UnifiedStore {
             // stampEgressSeqs, the same numbering). Parsed ONCE per save.
             let egressOn = false;
             try {
-                egressOn = (JSON.parse(s.metadataJson) as Record<string, unknown>)["egressAuthority"] === true;
+                egressOn = (JSON.parse(metadataJsonToStore) as Record<string, unknown>)["egressAuthority"] === true;
             } catch { /* metadataJson parse failure → not egress-on */ }
             let egressNum: Map<string, number> | null = null;
             const flowBoundsForCovered = (payloadJson: string): [number, number] => {
@@ -2499,6 +2760,11 @@ export class UnifiedStore {
             this.updateCommittedRefPrefix(s.sessionId, refCacheUpdate);
             if (blockCacheUpdate === "clear") this.committedBlockSnapshots.delete(s.sessionId);
             else if (blockCacheUpdate !== "keep") this.committedBlockSnapshots.set(s.sessionId, blockCacheUpdate);
+            if (stateFieldsCacheUpdate !== null) UnifiedStore.setBoundedCache(this.committedStateFields, s.sessionId, stateFieldsCacheUpdate);
+            if (metadataFieldsCacheUpdate === "clear") this.committedMetadataFields.delete(s.sessionId);
+            else UnifiedStore.setBoundedCache(this.committedMetadataFields, s.sessionId, metadataFieldsCacheUpdate);
+            if (ledgerLinesCacheUpdate === "clear" || ledgerLinesCacheUpdate === null) this.committedLedgerLines.delete(s.sessionId);
+            else UnifiedStore.setBoundedCache(this.committedLedgerLines, s.sessionId, ledgerLinesCacheUpdate);
             this.maybeCheckpointWal();
         }
         return ok;
@@ -3117,6 +3383,8 @@ export class UnifiedStore {
                 input.title, input.hostTitle, input.namespace, input.origin,
                 input.createdAt, input.updatedAt, input.metaJson, input.metadataJson,
             );
+            this.clearMetadataSplitRows(input.sessionId);
+            this.clearFieldCaches(input.sessionId);
             try {
                 this.db.prepare(`
                     DELETE FROM l1_world
@@ -3637,6 +3905,7 @@ export class UnifiedStore {
     clearIngestWatermark(sessionId: string): void {
         this.committedRefPrefixes.delete(sessionId);
         this.committedBlockSnapshots.delete(sessionId);
+        this.clearFieldCaches(sessionId);
         this.db.prepare("UPDATE sessions SET last_ingested_seq = NULL WHERE session_id = ?").run(sessionId);
     }
 
@@ -3664,6 +3933,7 @@ export class UnifiedStore {
         this.ingestTouchedThisProcess.add(sessionId);
         this.committedRefPrefixes.delete(sessionId);
         this.committedBlockSnapshots.delete(sessionId);
+        this.clearFieldCaches(sessionId);
         this.db.prepare("UPDATE sessions SET last_ingested_seq = NULL WHERE session_id = ?").run(sessionId);
     }
 
@@ -3742,10 +4012,22 @@ export class UnifiedStore {
                 }
             }
         }
+        const sorted = [...rows.values()].sort((a, b) => a.seq - b.seq);
+        const hashes = [...new Set(sorted.map((r) => r.contentHash))];
+        const contentByHash = new Map<string, string>();
+        for (let i = 0; i < hashes.length; i += CHUNK) {
+            const chunk = hashes.slice(i, i + CHUNK);
+            const ph = chunk.map(() => "?").join(",");
+            for (const c of this.db
+                .prepare(`SELECT hash, bytes FROM content WHERE hash IN (${ph})`)
+                .all(...chunk) as { hash: string; bytes: Buffer | Uint8Array }[]) {
+                contentByHash.set(c.hash, Buffer.from(c.bytes).toString("utf8"));
+            }
+        }
         const out: { seq: number; msgId: string; content: string }[] = [];
-        for (const r of [...rows.values()].sort((a, b) => a.seq - b.seq)) {
-            const content = this.getContent(r.contentHash);
-            if (content !== null) out.push({ seq: r.seq, msgId: r.msgId, content });
+        for (const r of sorted) {
+            const content = contentByHash.get(r.contentHash);
+            if (content !== undefined) out.push({ seq: r.seq, msgId: r.msgId, content });
         }
         return out;
     }
@@ -3903,6 +4185,7 @@ export class UnifiedStore {
                 this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+                this.clearMetadataSplitRows(sessionId);
                 this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
@@ -3913,6 +4196,7 @@ export class UnifiedStore {
             }
             this.committedRefPrefixes.delete(sessionId);
             this.committedBlockSnapshots.delete(sessionId);
+            this.clearFieldCaches(sessionId);
             this.deleteEgressOps(sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
@@ -3967,7 +4251,15 @@ export class UnifiedStore {
                 .get(sessionId) as { b: number }).b ?? 0) +
             ((this.db
                 .prepare("SELECT COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0) AS b FROM session_ext WHERE session_id = ?")
-                .get(sessionId) as { b: number }).b ?? 0);
+                .get(sessionId) as { b: number }).b ?? 0) +
+            (this.metadataSplitTablesPresent
+                ? ((this.db
+                    .prepare("SELECT COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0) AS b FROM metadata_fields WHERE session_id = ?")
+                    .get(sessionId) as { b: number }).b ?? 0) +
+                  ((this.db
+                    .prepare("SELECT COALESCE(SUM(LENGTH(CAST(line_json AS BLOB))), 0) AS b FROM cache_ledger_lines WHERE session_id = ?")
+                    .get(sessionId) as { b: number }).b ?? 0)
+                : 0);
         const cas = this.db
             .prepare(
                 `WITH owned_refs(hash, released) AS (
@@ -4186,11 +4478,13 @@ export class UnifiedStore {
             this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+            this.clearMetadataSplitRows(sessionId);
             this.deleteEgressOps(sessionId);
             this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
             this.committedRefPrefixes.delete(sessionId);
             this.committedBlockSnapshots.delete(sessionId);
+            this.clearFieldCaches(sessionId);
             this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
             this.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId);
@@ -4325,6 +4619,8 @@ export class UnifiedStore {
             for (const o of dump.orphanBlocks ?? []) insOrphan.run(sessionId, o.block_id, o.one_json ?? null, o.full_json);
             const insStateField = this.db.prepare("INSERT INTO state_fields (session_id, field, value_json) VALUES (?, ?, ?) ON CONFLICT(session_id, field) DO NOTHING");
             for (const f of dump.stateFields ?? []) insStateField.run(sessionId, f.field, f.value_json);
+            this.clearMetadataSplitRows(sessionId);
+            this.clearFieldCaches(sessionId);
             this.db
                 .prepare(`UPDATE sessions SET parent_session_id = ?, fork_point_seq = ?, protocol = ?, label = ?, title = ?, host_title = ?, namespace = ?, origin = ?,
                     created_at = ?, updated_at = ?, next_block_id = ?, next_run_id = ?, meta_json = ?, stats_json = ?, metadata_json = ?, kstate_json = ?, tail_json = ?, ccr_json = ?, last_ingested_seq = ?, orphans_json = ?, status = 'active' WHERE session_id = ?`)
@@ -5161,7 +5457,8 @@ export class UnifiedStore {
     getMetadataJson(sessionId: string): string | null {
         const row = this.db.prepare("SELECT metadata_json FROM sessions WHERE session_id = ?")
             .get(sessionId) as { metadata_json: string } | undefined;
-        return row?.metadata_json ?? null;
+        if (!row) return null;
+        return this.hydrateStoredMetadataJson(sessionId, row.metadata_json);
     }
 
     getOrphansJson(sessionId: string): string | null {
@@ -5215,7 +5512,7 @@ export class UnifiedStore {
             nextRunId: row.next_run_id as number,
             metaJson: row.meta_json as string,
             statsJson: row.stats_json as string,
-            metadataJson: row.metadata_json as string,
+            metadataJson: this.hydrateStoredMetadataJson(sessionId, row.metadata_json as string),
             kstateJson: row.kstate_json as string,
             tailJson: row.tail_json as string,
             ccrJson: (row.ccr_json as string | null) ?? null,
@@ -5278,6 +5575,7 @@ export class UnifiedStore {
     cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput): boolean {
         if (initial && initial.session.sessionId !== childId) throw new Error("cloneSessionRows: initial session does not match child");
         if (parentId === childId) throw new Error("cloneSessionRows: conflicting fork lineage (child equals parent)");
+        try {
         return this.db.transaction(() => {
             const existing = this.getSessionRow(childId);
             if (initial && existing !== null) throw new Error("cloneSessionRows: conflicting fork lineage (child already exists)");
@@ -5394,6 +5692,10 @@ export class UnifiedStore {
             if (initial && !this.ingestSession(initial, undefined, { completeLog: true })) throw new Error("cloneSessionRows: initial child ingest failed");
             return true;
         });
+        } catch (err) {
+            this.clearFieldCaches(childId);
+            throw err;
+        }
     }
 
     private putContentRef(hash: string): void {

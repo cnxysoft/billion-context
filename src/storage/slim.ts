@@ -198,3 +198,133 @@ export function isEmptyStateValue(v: unknown): boolean {
     if (typeof v === "object") return Object.keys(v as object).length === 0;
     return false;
 }
+
+/**
+ * Row-backed large session metadata fields split out of sessions.metadata_json
+ * into the `metadata_fields` table so steady-state saves do not rewrite
+ * multi-MB unchanged reconciliation maps through the sessions row.
+ *
+ * `cacheLedger` stays in sessions.metadata_json with `lines: []` while its
+ * unbounded `lines` array is stored append-only in `cache_ledger_lines`, so
+ * `listWebSummaries()` still reads `agg`/`folds` directly without extra joins.
+ */
+export const ROW_BACKED_METADATA_FIELDS: readonly string[] = Object.freeze([
+    "foldAnchors",
+    "foldPositions",
+    "foldAnchorOrder",
+    "foldEpisodeOrder",
+    "recoveredMessageRefAliases",
+    "foldExpectedRebase",
+]);
+
+export const ROW_BACKED_METADATA_SET: ReadonlySet<string> = new Set(ROW_BACKED_METADATA_FIELDS);
+
+export interface MetadataSplitPayload {
+    /** sessions.metadata_json without ROW_BACKED_METADATA_FIELDS and with
+     *  cacheLedger.lines replaced by [] when cacheLedgerSplit is true. */
+    slimMetadataJson: string;
+    /** Present ROW_BACKED_METADATA_FIELDS serialized as JSON strings. */
+    fields: Record<string, string>;
+    /** Optional precomputed SHA-256 hex digests for `fields` entries so
+     *  UnifiedStore can diff without retaining raw multi-MB strings in RAM. */
+    fieldHashes?: Record<string, string>;
+    /** True when cacheLedger was a plain object with an Array `lines` property
+     *  whose entries live in `cache_ledger_lines`. */
+    cacheLedgerSplit: boolean;
+    /** Shallow-snapshotted copy of cacheLedger.lines at plan creation time
+     *  (immune to post-plan push/truncate/splice mutations). */
+    cacheLedgerLines: readonly unknown[] | null;
+    /** Snapshot length of cacheLedger.lines at plan creation time. */
+    cacheLedgerLinesLen: number;
+    /** Pre-serialized JSON of cacheLedger.lines[len - 1] at plan creation time
+     *  (captures in-place mutations on the last line before any later mutation). */
+    cacheLedgerLastLineJson: string | null;
+    /** Set true when a caller mutates `plan.session.metadataJson` directly
+     *  (survives shallow `{ ...plan }` copies). */
+    invalidated?: boolean;
+}
+
+function isPlainJsonRecord(v: unknown): v is Record<string, unknown> {
+    return v !== null && typeof v === "object" && !Array.isArray(v) && typeof (v as { toJSON?: unknown }).toJSON !== "function";
+}
+
+function serializePlainObjectWithLineOverride(obj: Record<string, unknown>, linesJsonArray: string): string {
+    const keys = Object.keys(obj);
+    const parts: string[] = [];
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        if (k === "lines") {
+            parts.push(`"lines":[${linesJsonArray}]`);
+            continue;
+        }
+        const v = obj[k];
+        if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+        const enc = JSON.stringify(v);
+        if (enc !== undefined) parts.push(`${JSON.stringify(k)}:${enc}`);
+    }
+    return `{${parts.join(",")}}`;
+}
+
+/**
+ * Rehydrates sessions.metadata_json with its row-backed `metadata_fields` and
+ * append-only `cache_ledger_lines` without parsing/re-stringifying the multi-MB
+ * field blobs or individual ledger lines.
+ *
+ * Rollback safety (#7574 discipline):
+ * - If the column ALREADY carries a field (written by an older build that does
+ *   not read `metadata_fields`), the column wins for that field.
+ * - If `cacheLedger.lines` in the column is non-empty (legacy DB or older-build
+ *   write), the column's lines win.
+ */
+export function hydrateMetadataJson(
+    slimMetadataJson: string,
+    fields: Readonly<Record<string, string>>,
+    ledgerLines: readonly string[],
+): string {
+    const fieldKeys = Object.keys(fields).sort();
+    if (fieldKeys.length === 0 && ledgerLines.length === 0) return slimMetadataJson;
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(slimMetadataJson);
+    } catch {
+        return slimMetadataJson;
+    }
+    if (!isPlainJsonRecord(parsed)) return slimMetadataJson;
+    const validLedgerLines: string[] = [];
+    for (let i = 0; i < ledgerLines.length; i++) {
+        const line = ledgerLines[i];
+        if (typeof line === "string" && line.trim().length > 0) validLedgerLines.push(line);
+    }
+    const cl = parsed["cacheLedger"];
+    const hydrateLines =
+        validLedgerLines.length > 0 &&
+        isPlainJsonRecord(cl) &&
+        Array.isArray(cl["lines"]) &&
+        cl["lines"].length === 0;
+    const missingFields: Array<[string, string]> = [];
+    for (let i = 0; i < fieldKeys.length; i++) {
+        const k = fieldKeys[i]!;
+        const raw = fields[k];
+        if (typeof raw !== "string" || raw.trim().length === 0) continue;
+        if (!Object.hasOwn(parsed, k)) missingFields.push([k, raw]);
+    }
+    if (!hydrateLines && missingFields.length === 0) return slimMetadataJson;
+    const topKeys = Object.keys(parsed);
+    const parts: string[] = [];
+    for (let i = 0; i < topKeys.length; i++) {
+        const k = topKeys[i]!;
+        if (k === "cacheLedger" && hydrateLines) {
+            parts.push(`"cacheLedger":${serializePlainObjectWithLineOverride(cl as Record<string, unknown>, validLedgerLines.join(","))}`);
+            continue;
+        }
+        const v = parsed[k];
+        if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+        const enc = JSON.stringify(v);
+        if (enc !== undefined) parts.push(`${JSON.stringify(k)}:${enc}`);
+    }
+    for (let i = 0; i < missingFields.length; i++) {
+        const [k, rawJson] = missingFields[i]!;
+        parts.push(`${JSON.stringify(k)}:${rawJson}`);
+    }
+    return `{${parts.join(",")}}`;
+}

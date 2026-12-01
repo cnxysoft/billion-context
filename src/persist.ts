@@ -563,6 +563,7 @@ export class SessionStore {
      *  synchronously on EVERY call; a microtask-batched run per turn keeps
      *  the immediate-ish semantics while coalescing same-tick calls. */
     private readonly writerOffPending = new Map<string, () => void>();
+    private readonly foldedRawTailBridge = new WeakMap<Session, { foldedRef: CoreMessage[]; rawRef: CoreMessage[] }>();
     /** #6780 P0: armed proof that a pre-forward durability ingest (#6326,
      *  ingestRowsNow) already made THIS session's current state durable in
      *  this tick. The writer-off coalesced build (armed by prepare's
@@ -2292,15 +2293,15 @@ export class SessionStore {
         }
     }
 
-    /** #3301: stored message decompositions (+ seq±1 neighbors) for
+    /** #3301: stored message decompositions (+ optional seq±1 neighbors) for
      *  fold-anchor backfill after a wire-shape flip (consumed by
      *  fold-decomposition-lookup → reconcileFoldCoverage.storedMessages).
      *  Full mode only (same gate as the other unified reads); null when
      *  unavailable — callers fall back to wire-side backfill. Never throws. */
-    unifiedMessageRows(sessionId: string, msgIds: readonly string[]): { seq: number; msgId: string; content: string }[] | null {
+    unifiedMessageRows(sessionId: string, msgIds: readonly string[], includeNeighbors = true): { seq: number; msgId: string; content: string }[] | null {
         if (!this.shadow?.readsUnified || msgIds.length === 0) return null;
         try {
-            return this.shadow.messagesForIds(sessionId, msgIds, true);
+            return this.shadow.messagesForIds(sessionId, msgIds, includeNeighbors);
         } catch {
             return null;
         }
@@ -3344,14 +3345,14 @@ export class SessionStore {
                 // The raw rows stay interned from the saves that saw them;
                 // folded saves present the envelope render (no override),
                 // which the delta path already routes to the full ingest.
-                const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
+                const tail = this.rawTailForUnifiedSave(session);
                 if (!this.egressProjectionFrozen(session)) {
                     const startEpoch = session.revisionEpoch ?? 0;
                     const startReqs = session.stats.requests;
                     const isStale = (): boolean => (session.revisionEpoch ?? 0) !== startEpoch || session.stats.requests !== startReqs;
                     this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                         tail && tail.length > 0
-                            ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
+                            ? { lastMessages: tail, lastMessagesFolded: false }
                             : undefined, session.contentStore ?? undefined, { asyncVerify: true, isStale });
                 }
                 this.noteOwnCommit(session.id, record);
@@ -3441,6 +3442,7 @@ export class SessionStore {
      *  where it matters). */
     private convergeToDisk(session: Session, disk: PersistedSession): void {
         const fresh = buildSession(disk);
+        this.foldedRawTailBridge.delete(session);
         const droppedRetrievals = session.pendingRetrievals.length;
         session.state = fresh.state;
         session.blockContents = fresh.blockContents;
@@ -3548,10 +3550,10 @@ export class SessionStore {
             }
             const payload = session.decompositionLog;
             if (payload !== undefined) session.decompositionLog = undefined;
-            const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
+            const tail = this.rawTailForUnifiedSave(session);
             this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                 tail && tail.length > 0
-                    ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
+                    ? { lastMessages: tail, lastMessagesFolded: false }
                     : undefined, session.contentStore ?? undefined, { deferVerify: true });
             this.noteOwnCommit(session.id, record);
             this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
@@ -4082,12 +4084,47 @@ export class SessionStore {
      *  restart restores (buildSession stamps lastMessagesFolded). Mid-turn
      *  saves (inFlight > 0) keep the raw tail: the live turn may still read
      *  it, and snapshotMessages re-arms the raw copy on the next request. */
+    /** Returns the raw message tail for unified SQLite ingest. When
+     *  foldResidentTail already folded session.lastMessages between turns while
+     *  session.transient.pluginMessages.original STILL holds the exact same raw
+     *  array reference that was folded, bridge it back so between-turn plugin
+     *  tool saves (e.g. compress) stay on the O(delta) path and do not overwrite
+     *  the stored raw tailSeqs watermark with a truncated folded envelope. */
+    private rawTailForUnifiedSave(session: Session): CoreMessage[] | undefined {
+        if (session.lastMessagesFolded !== true) return session.lastMessages;
+        const bridge = this.foldedRawTailBridge.get(session);
+        if (
+            bridge !== undefined &&
+            session.lastMessages === bridge.foldedRef &&
+            session.transient?.pluginMessages?.original === bridge.rawRef &&
+            bridge.rawRef.length > 0
+        ) {
+            return bridge.rawRef;
+        }
+        return undefined;
+    }
+
     private foldResidentTail(session: Session): void {
         if (session.inFlight > 0) return;
         const raw = session.lastMessages;
         if (!raw || raw.length === 0) return;
-        session.lastMessages = boundedFoldedSnapshot(session);
+        const wasUnfolded = session.lastMessagesFolded !== true;
+        const prevBridge = wasUnfolded ? undefined : this.foldedRawTailBridge.get(session);
+        const folded = boundedFoldedSnapshot(session);
+        session.lastMessages = folded;
         session.lastMessagesFolded = true;
+        if (wasUnfolded && folded !== undefined && session.transient?.pluginMessages?.original === raw) {
+            this.foldedRawTailBridge.set(session, { foldedRef: folded, rawRef: raw });
+        } else if (
+            prevBridge !== undefined &&
+            prevBridge.foldedRef === raw &&
+            folded !== undefined &&
+            session.transient?.pluginMessages?.original === prevBridge.rawRef
+        ) {
+            this.foldedRawTailBridge.set(session, { foldedRef: folded, rawRef: prevBridge.rawRef });
+        } else {
+            this.foldedRawTailBridge.delete(session);
+        }
     }
 
     /** #5506: the EXACT metadata shape buildRecord persists ({...live,

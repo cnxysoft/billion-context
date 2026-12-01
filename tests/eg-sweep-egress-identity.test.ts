@@ -65,7 +65,7 @@ function tablesOf(db: Db): string[] {
 }
 
 const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_usage", "kv_store", "session_ext", "sessions"];
-const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
+const LEGACY_TABLES = ["blocks", "cache_ledger_lines", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "metadata_fields", "orphan_blocks", "refs", "state_fields"];
 
 // ---------------------------------------------------------------------------
 // A1: the table creation gate (fresh eg db = 8 tables; convergence back to 20)
@@ -82,7 +82,7 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
         migrateSchema(db); // default: legacyTables = true
         const all = tablesOf(db);
         for (const t of [...EG_CORE_TABLES, ...LEGACY_TABLES]) assert.ok(all.includes(t), `converged db carries ${t}`);
-        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 20 tables after convergence (got ${all.length})`);
+        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly ${EG_CORE_TABLES.length + LEGACY_TABLES.length} tables after convergence (got ${all.length})`);
     } finally {
         db.close();
         rmBestEffort(dir);
@@ -94,7 +94,7 @@ test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this c
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db);
-        assert.equal(tablesOf(db).length, 20, `legacy fresh db keeps all 20 tables (got ${tablesOf(db).join(", ")})`);
+        assert.equal(tablesOf(db).length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `legacy fresh db keeps all ${EG_CORE_TABLES.length + LEGACY_TABLES.length} tables (got ${tablesOf(db).join(", ")})`);
     } finally {
         db.close();
         rmBestEffort(dir);

@@ -25,7 +25,7 @@ export interface StoredRow {
 
 interface DecompositionSource {
     /** null = no index available (legacy/shadow/degraded); [] = index has none of them. */
-    rows(sessionId: string, msgIds: readonly string[]): StoredRow[] | null;
+    rows(sessionId: string, msgIds: readonly string[], includeNeighbors?: boolean): StoredRow[] | null;
 }
 
 const MAX_LOOKUP_PER_PASS = 256;
@@ -34,9 +34,9 @@ const MAX_TRIED = 8192;
 
 function defaultSource(): DecompositionSource {
     return {
-        rows(sessionId, msgIds) {
+        rows(sessionId, msgIds, includeNeighbors = true) {
             try {
-                return getStore().unifiedMessageRows(sessionId, msgIds);
+                return getStore().unifiedMessageRows(sessionId, msgIds, includeNeighbors);
             } catch (err) {
                 loggerLog("warn", `[fold-reconcile] stored decomposition lookup failed: ${String(err)}`);
                 return null;
@@ -79,7 +79,7 @@ export function storedRowLookupFor(
     sessionId: string,
     source: DecompositionSource = defaultSource(),
 ): (msgIds: readonly string[]) => StoredRow[] | null {
-    return (msgIds) => source.rows(sessionId, msgIds);
+    return (msgIds) => source.rows(sessionId, msgIds, false);
 }
 
 export function resolveStoredDecompositions(
