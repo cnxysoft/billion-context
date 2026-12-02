@@ -396,6 +396,11 @@ export interface SessionStorageStats {
         /** #6785 step 7: the reaped-block journal rows (orphan_blocks). */
         orphanBlocks: number;
         sessionExt: number;
+        egressState: number;
+        egressFlow: number;
+        egressBlockState: number;
+        egressBlockFlow: number;
+        egressUsage: number;
         checkpoints: number;
         pinnedCheckpoints: number;
         /** #5874: the L1 identity entry this session owns (l1_world, keyed
@@ -404,9 +409,7 @@ export interface SessionStorageStats {
         /** #6785 step 8: the row-backed CompressionState fields (state_fields). */
         stateFields: number;
     };
-    /** Bytes held in inline JSON columns of this session's rows (sessions
-     *  record + blocks payload_json + session_ext value_json) — everything
-     *  except the content-addressed blobs. */
+    /** Logical bytes of inline session, extension, block and egress payloads. */
     inlineBytes: number;
     /** CAS payload bytes whose last references are released by deletion. */
     casExclusiveBytes: number;
@@ -2394,11 +2397,11 @@ export class UnifiedStore {
             const flowBoundsForCovered = (payloadJson: string): [number, number] => {
                 if (egressNum === null) {
                     try {
-                        egressNum = new Map(
-                            egressStateView(this.db, s.sessionId)
-                                .filter((r) => r.num > 0 && r.msgid !== EGRESS_SYSTEM_MSGID)
-                                .map((r) => [r.msgid, r.num] as const),
-                        );
+                        const m = new Map<string, number>();
+                        for (const r of egressStateView(this.db, s.sessionId)) {
+                            if (typeof r.rid === "number" && r.rid > 0 && r.msgid !== EGRESS_SYSTEM_MSGID) m.set(r.msgid, r.rid);
+                        }
+                        egressNum = m;
                     } catch {
                         egressNum = new Map(); // corrupt/absent flow: no claim, never fail the save
                     }
@@ -3028,16 +3031,15 @@ export class UnifiedStore {
             const live = this.snapPinLiveIds(sid);
             const known = new Set(live);
             const seqs = opts?.seqs ?? null;
-            // Two cursors (egress-state.nextSeqs semantics): op_seq orders
-            // EVERY row (B/I/D/U) and is the seqs-carrier guard; log_seq
-            // numbers I rows only and is never reused across folds (D rows
-            // keep their log_seq gone). The message frontier is the highest
-            // number EVER ISSUED — MAX(log_seq) over the rows, falling back
-            // to the newest base's highWater once a compaction physically
-            // removed the I rows it subsumes (#7574 leaves only the B row —
-            // the exact rule nextSeqs applies, egressMessageHighWater).
-            // live.length understates it after any fold, so derive positions
-            // from it, not the live view (discussions/7591 review L1:
+            // Single cursor (egress-state.nextSeqs semantics): op_seq orders
+            // EVERY row (I/D/U) as a dense op page and is the seqs-carrier
+            // guard; it is NOT a message number. The message number is the
+            // row's rid, issued once (MAX(rid) over the WHOLE flow, retired
+            // rows included) and never re-issued across folds. The message
+            // frontier is that highest number EVER ISSUED — the exact rule
+            // nextSeqs applies (egressMessageHighWater). live.length
+            // understates it after any fold, so derive positions from it,
+            // not the live view (discussions/7591 review L1:
             // bookkeeping-only, but the persisted witness must stay truthful).
             // NOTE (review L2): the arm turn itself — runStage0 runs in the
             // lane BEFORE the egress flag is latched to the sessions row —
@@ -3410,6 +3412,44 @@ export class UnifiedStore {
         return egressStateAt(this.db, sessionId, logSeq);
     }
 
+    // ── egress_debug (wire evidence table, 2026-11-29 owner ruling; renamed
+    //    eg_debug→egress_debug 2026-11-30) ─────────────────────────────────
+    // ONE row per forwarded request: inc_headers = client→bili as received,
+    // out_headers = bili→upstream actually forwarded, resp_headers + status =
+    // upstream reply. `ids` = the id channels observed (a SEPARATE plane from
+    // the header JSON — body x-bili-msg-ids is a body field, the pf-tail-ids /
+    // branch-ids headers are headers; never folded into the header columns).
+    // Evidence table: NEVER pruned. Every method is fire-and-forget guarded —
+    // debug logging must never break the request path.
+
+    /** Insert the request row (IN + OUT known); returns the row id (0 on any
+     *  failure — the caller then skips the response update). */
+    egDebugInsert(args: {
+        sessionId: string;
+        ts: number;
+        url: string | null;
+        incHeaders: string | null;
+        outHeaders: string | null;
+        ids: string | null;
+    }): number {
+        try {
+            const r = this.db.prepare(
+                "INSERT INTO egress_debug (session_id, ts, url, inc_headers, out_headers, ids) VALUES (?, ?, ?, ?, ?, ?)",
+            ).run(args.sessionId, args.ts, args.url, args.incHeaders, args.outHeaders, args.ids);
+            return typeof r.lastInsertRowid === "number" ? r.lastInsertRowid : 0;
+        } catch {
+            return 0;
+        }
+    }
+
+    /** Fill in the upstream response (status + headers) for a live row. */
+    egDebugSetResponse(rowId: number, status: number, respHeaders: string | null): void {
+        if (rowId <= 0) return;
+        try {
+            this.db.prepare("UPDATE egress_debug SET status = ?, resp_headers = ? WHERE id = ?").run(status, respHeaders, rowId);
+        } catch { /* evidence table — never throw into the request path */ }
+    }
+
     /** 7773 walk-back: one O(n) pass over the flow's FULL history returning
      *  the newest healthy NON-EMPTY prefix (seq + view), or null when no
      *  non-empty healthy prefix exists. */
@@ -3433,8 +3473,8 @@ export class UnifiedStore {
     }
 
     egressStateMaxSeq(sessionId: string): number {
-        // op_seq is the row-ordering high-water (log_seq is the per-message
-        // number and only I rows carry it — it is not the row cursor).
+        // op_seq is the dense op-page cursor; the per-message number is the
+        // row's rid (I rows only, never re-issued) and is not a row cursor.
         const row = this.db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sessionId) as { mx: number };
         return Number(row.mx) || 0;
     }
@@ -3983,6 +4023,7 @@ export class UnifiedStore {
      *  for turn-key derivation. Content bytes resolved via CAS; rows whose
      *  blob is gone are skipped. Read-only. */
     messagesForIds(sessionId: string, msgIds: readonly string[], includeNeighbors: boolean): { seq: number; msgId: string; content: string }[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (msgIds.length === 0) return [];
         const CHUNK = 500;
         const rows = new Map<number, { seq: number; msgId: string; contentHash: string }>();
@@ -4045,6 +4086,7 @@ export class UnifiedStore {
      *  come back absent; retired rows (rewound/undo history) stay excluded,
      *  matching every other view-lane reader. */
     messageContentByRefNums(sessionId: string, refNums: readonly number[]): MessageRefContentRow[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (refNums.length === 0) return [];
         const nums = [...new Set(refNums)];
         const CHUNK = 500;
@@ -4070,6 +4112,7 @@ export class UnifiedStore {
      *  ids come back absent and retired rows stay excluded, exactly like the
      *  ref-number sibling. */
     messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (msgIds.length === 0) return [];
         const ids = [...new Set(msgIds)];
         const CHUNK = 500;
@@ -4207,15 +4250,41 @@ export class UnifiedStore {
         });
     }
 
-    /** #3928: per-session storage footprint for `bili sessions ls`. Counts
-     *  never cascade into each other: inline bytes cover only JSON columns,
-     *  CAS bytes only content-addressed blobs; the CAS split compares the
-     *  global refcount with this deletion's per-hash release count. */
+    /** #3928: per-session logical footprint for ls/rm. Inline payloads and
+     *  exclusive CAS blobs are disjoint. eg_debug survives session deletion. */
     sessionStorageStats(sessionId: string): SessionStorageStats {
+        const coreRows = { sessions: 0, sessionExt: 0, egressState: 0, egressFlow: 0, egressBlockState: 0, egressBlockFlow: 0, egressUsage: 0 };
+        const totals = this.db.prepare(`
+            SELECT 'sessions' AS kind, COUNT(*) AS n, SUM(
+                LENGTH(CAST(meta_json AS BLOB)) + LENGTH(CAST(stats_json AS BLOB)) + LENGTH(CAST(metadata_json AS BLOB)) +
+                LENGTH(CAST(kstate_json AS BLOB)) + LENGTH(CAST(tail_json AS BLOB)) +
+                COALESCE(LENGTH(CAST(ccr_json AS BLOB)), 0) + COALESCE(LENGTH(CAST(orphans_json AS BLOB)), 0)
+            ) AS bytes FROM sessions WHERE session_id = ?
+            UNION ALL SELECT 'sessionExt', COUNT(*), SUM(LENGTH(CAST(value_json AS BLOB))) FROM session_ext WHERE session_id = ?
+            UNION ALL SELECT 'egressState', COUNT(*), SUM(LENGTH(CAST(bytes AS BLOB)) + COALESCE(LENGTH(CAST(sys_in AS BLOB)), 0))
+                FROM egress_state WHERE session_id = ?
+            UNION ALL SELECT 'egressFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(bytes AS BLOB)), 0))
+                FROM egress_flow WHERE session_id = ?
+            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_block_state WHERE session_id = ?
+            UNION ALL SELECT 'egressBlockFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0))
+                FROM egress_block_flow WHERE session_id = ?
+            UNION ALL SELECT 'egressUsage', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_usage WHERE session_id = ?
+        `).all(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as { kind: keyof typeof coreRows; n: number; bytes: number | null }[];
+        let inlineBytes = 0;
+        for (const row of totals) {
+            coreRows[row.kind] = row.n;
+            inlineBytes += row.bytes ?? 0;
+        }
+        const emptyProjection = {
+            conversations: 0, messages: 0, media: 0, blocks: 0, deadRefs: 0, refs: 0, ccrEntries: 0,
+            orphanBlocks: 0, checkpoints: 0, pinnedCheckpoints: 0, l1Entries: 0, stateFields: 0,
+        };
+        if (!this.legacyTablesPresent) {
+            return { rows: { ...coreRows, ...emptyProjection }, inlineBytes, casExclusiveBytes: 0, casExclusiveBlobs: 0, casSharedBlobs: 0 };
+        }
         const counts = this.db
             .prepare(
                 "SELECT " +
-                    "(SELECT COUNT(*) FROM sessions WHERE session_id = ?) AS sessions, " +
                     "(SELECT COUNT(*) FROM conversations WHERE session_id = ?) AS conversations, " +
                     "(SELECT COUNT(*) FROM messages WHERE session_id = ?) AS messages, " +
                     "(SELECT COUNT(*) FROM message_media WHERE session_id = ?) AS media, " +
@@ -4224,42 +4293,24 @@ export class UnifiedStore {
                     "(SELECT COUNT(*) FROM refs WHERE session_id = ?) AS refs, " +
                     "(SELECT COUNT(*) FROM ccr_entries WHERE session_id = ?) AS ccrEntries, " +
                     "(SELECT COUNT(*) FROM orphan_blocks WHERE session_id = ?) AS orphanBlocks, " +
-                    "(SELECT COUNT(*) FROM session_ext WHERE session_id = ?) AS ext, " +
-                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ?) AS cps, " +
-                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND pinned = 1) AS pinnedCps, " +
+                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ?) AS checkpoints, " +
+                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND pinned = 1) AS pinnedCheckpoints, " +
                     "(SELECT COUNT(*) FROM l1_world WHERE ledger_id = ?) AS l1Entries, " +
                     "(SELECT COUNT(*) FROM state_fields WHERE session_id = ?) AS stateFields",
             )
-            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as {
-            sessions: number; conversations: number;
-            messages: number; media: number; blocks: number; deadRefs: number;
-            refs: number; ccrEntries: number; orphanBlocks: number; ext: number; cps: number; pinnedCps: number;
-            l1Entries: number; stateFields: number;
-        };
-        const inlineBytes =
-            ((this.db
-                .prepare(
-                    "SELECT COALESCE(SUM(LENGTH(CAST(meta_json AS BLOB))), 0) + COALESCE(SUM(LENGTH(CAST(stats_json AS BLOB))), 0) " +
-                        "+ COALESCE(SUM(LENGTH(CAST(metadata_json AS BLOB))), 0) + COALESCE(SUM(LENGTH(CAST(kstate_json AS BLOB))), 0) " +
-                        "+ COALESCE(SUM(LENGTH(CAST(tail_json AS BLOB))), 0) + COALESCE(SUM(LENGTH(CAST(ccr_json AS BLOB))), 0) " +
-                        "+ COALESCE(SUM(LENGTH(CAST(orphans_json AS BLOB))), 0) AS b " +
-                        "FROM sessions WHERE session_id = ?",
-                )
-                .get(sessionId) as { b: number }).b ?? 0) +
-            ((this.db
-                .prepare("SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b FROM blocks WHERE session_id = ?")
-                .get(sessionId) as { b: number }).b ?? 0) +
-            ((this.db
-                .prepare("SELECT COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0) AS b FROM session_ext WHERE session_id = ?")
-                .get(sessionId) as { b: number }).b ?? 0) +
-            (this.metadataSplitTablesPresent
-                ? ((this.db
+            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as typeof emptyProjection;
+        inlineBytes += (this.db
+            .prepare("SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b FROM blocks WHERE session_id = ?")
+            .get(sessionId) as { b: number }).b;
+        if (this.metadataSplitTablesPresent) {
+            inlineBytes +=
+                ((this.db
                     .prepare("SELECT COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0) AS b FROM metadata_fields WHERE session_id = ?")
                     .get(sessionId) as { b: number }).b ?? 0) +
-                  ((this.db
+                ((this.db
                     .prepare("SELECT COALESCE(SUM(LENGTH(CAST(line_json AS BLOB))), 0) AS b FROM cache_ledger_lines WHERE session_id = ?")
-                    .get(sessionId) as { b: number }).b ?? 0)
-                : 0);
+                    .get(sessionId) as { b: number }).b ?? 0);
+        }
         const cas = this.db
             .prepare(
                 `WITH owned_refs(hash, released) AS (
@@ -4278,22 +4329,7 @@ export class UnifiedStore {
             )
             .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as { exclusiveBytes: number; exclusiveBlobs: number; sharedBlobs: number };
         return {
-            rows: {
-                sessions: counts.sessions,
-                conversations: counts.conversations,
-                messages: counts.messages,
-                media: counts.media,
-                blocks: counts.blocks,
-                deadRefs: counts.deadRefs,
-                refs: counts.refs,
-                ccrEntries: counts.ccrEntries,
-                orphanBlocks: counts.orphanBlocks,
-                sessionExt: counts.ext,
-                checkpoints: counts.cps,
-                pinnedCheckpoints: counts.pinnedCps,
-                l1Entries: counts.l1Entries,
-                stateFields: counts.stateFields,
-            },
+            rows: { ...coreRows, ...counts },
             inlineBytes,
             casExclusiveBytes: cas.exclusiveBytes,
             casExclusiveBlobs: cas.exclusiveBlobs,
@@ -5540,6 +5576,7 @@ export class UnifiedStore {
      *  drop the newest live rows from the cloned child. Null when the session
      *  has no live rows. */
     lastLiveSeq(sessionId: string): number | null {
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data
         const row = this.db
             .prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ? AND retired_at IS NULL")
             .get(sessionId) as Record<string, unknown>;
@@ -5617,43 +5654,56 @@ export class UnifiedStore {
                     if (existing.parentSessionId === parentId && existing.forkPointSeq === throughSeq) return true;
                     throw new Error("cloneSessionRows: conflicting fork lineage");
                 }
-                const already = this.db
-                    .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ?")
-                    .get(childId) as Record<string, unknown>;
+                // KDD #25: missing legacy group = no data — the messages table
+                // doesn't exist on a fresh eg instance, so there are no child
+                // rows to conflict with.
+                const already = this.legacyTablesPresent
+                    ? this.db
+                        .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ?")
+                        .get(childId) as Record<string, unknown>
+                    : { n: 0 };
                 if ((already.n as number) > 0) throw new Error("cloneSessionRows: conflicting fork lineage (child already has messages)");
             }
-            this.db
-                .prepare(
-                    `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
-                     SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
-                     WHERE session_id = ? AND seq <= ?`,
-                )
-                .run(childId, parentId, throughSeq);
-            this.db
-                .prepare(
-                    `INSERT INTO message_media (session_id, seq, media_hash)
-                     SELECT ?, seq, media_hash FROM message_media
-                     WHERE session_id = ? AND seq <= ?`,
-                )
-                .run(childId, parentId, throughSeq);
-            // One refcount bump per COPIED ROW — the same discipline as the
-            // insert path (putContent per landed row) and every release path
-            // (deleteSession/gc/retire release per row). DISTINCT here
-            // under-counted when one session attached the same media bytes to
-            // two messages (two mapping rows, one hash → +1 instead of +2):
-            // deleting the child then the parent dropped the count to zero
-            // while a third session still referenced the bytes, and the
-            // zero-ref sweep deleted live media. (For message content the
-            // serialized JSON embeds the message id, so distinct == per-row
-            // there — but per-row is the invariant, not the optimization.)
-            const hashes = this.db
-                .prepare("SELECT content_hash AS h FROM messages WHERE session_id = ?")
-                .all(childId) as Record<string, unknown>[];
-            for (const row of hashes) this.putContentRef(row.h as string);
-            const media = this.db
-                .prepare("SELECT media_hash AS h FROM message_media WHERE session_id = ?")
-                .all(childId) as Record<string, unknown>[];
-            for (const row of media) this.putContentRef(row.h as string);
+            // KDD #25: the messages/message_media tables don't exist on a fresh
+            // eg instance — the egress op log is the content authority for
+            // egress-on sessions, so the legacy copy degrades to a no-op. The
+            // egress op-log copy below (egressPointForkSession) and the lineage
+            // row still run: they are the real content authority for egress-on
+            // and must always happen.
+            if (this.legacyTablesPresent) {
+                this.db
+                    .prepare(
+                        `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
+                         SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
+                         WHERE session_id = ? AND seq <= ?`,
+                    )
+                    .run(childId, parentId, throughSeq);
+                this.db
+                    .prepare(
+                        `INSERT INTO message_media (session_id, seq, media_hash)
+                         SELECT ?, seq, media_hash FROM message_media
+                         WHERE session_id = ? AND seq <= ?`,
+                    )
+                    .run(childId, parentId, throughSeq);
+                // One refcount bump per COPIED ROW — the same discipline as the
+                // insert path (putContent per landed row) and every release path
+                // (deleteSession/gc/retire release per row). DISTINCT here
+                // under-counted when one session attached the same media bytes to
+                // two messages (two mapping rows, one hash → +1 instead of +2):
+                // deleting the child then the parent dropped the count to zero
+                // while a third session still referenced the bytes, and the
+                // zero-ref sweep deleted live media. (For message content the
+                // serialized JSON embeds the message id, so distinct == per-row
+                // there — but per-row is the invariant, not the optimization.)
+                const hashes = this.db
+                    .prepare("SELECT content_hash AS h FROM messages WHERE session_id = ?")
+                    .all(childId) as Record<string, unknown>[];
+                for (const row of hashes) this.putContentRef(row.h as string);
+                const media = this.db
+                    .prepare("SELECT media_hash AS h FROM message_media WHERE session_id = ?")
+                    .all(childId) as Record<string, unknown>[];
+                for (const row of media) this.putContentRef(row.h as string);
+            }
             // Ruling 7439 (fork = whole-table copy): the egress op log is
             // self-contained (bytes + canonical numbers in its own tables),
             // so the fork copies BOTH tables wholesale in this same

@@ -1162,7 +1162,7 @@ test("Round 4: runStage0 skips snapR3Latched when armed0 is false, and UnifiedSt
         ins.run("s_corrupt", "{bad json");
         ins.run("s_corrupt_flow", "{bad json");
         db.prepare(
-            "INSERT INTO egress_flow (session_id, op_seq, log_seq, row_type, rid, msgid, payload, bytes, created_at) VALUES (?, 1, 1, 'I', 1, 'm1', '{}', 2, 1)",
+            "INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, payload, bytes, created_at) VALUES (?, 1, 'I', 1, 'm1', '{}', '{}', 1)",
         ).run("s_corrupt_flow");
 
         insConv.run("conv_true", "s_true");
