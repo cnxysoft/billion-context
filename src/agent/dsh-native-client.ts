@@ -695,42 +695,81 @@ function probeForms(): string[] {
  *  a fresh theme pin — mid-session theme toggles land within one slow phase.
  *  No extra timers are scheduled here (the test pins in tests/dsh-settings-ui
  *  count every delay on this queue). */
+function isDocumentHidden(): boolean {
+    const doc = (globalThis as { document?: { hidden?: unknown } }).document;
+    return doc?.hidden === true;
+}
+
+function onDocumentVisible(cb: () => void): () => void {
+    const doc = (globalThis as {
+        document?: {
+            hidden?: unknown;
+            addEventListener?: (type: string, fn: () => void) => void;
+            removeEventListener?: (type: string, fn: () => void) => void;
+        };
+    }).document;
+    if (typeof doc?.addEventListener !== "function" || typeof doc?.removeEventListener !== "function") {
+        return () => {};
+    }
+    const handler = (): void => {
+        if (doc.hidden !== true) cb();
+    };
+    doc.addEventListener("visibilitychange", handler);
+    return () => {
+        doc.removeEventListener?.("visibilitychange", handler);
+    };
+}
+
 function probeOrigin(onOrigin: (origin: string) => void, onTheme?: (theme: "light" | "dark") => void, onTick?: (origin: string) => void): () => void {
     if (typeof fetch !== "function") return () => {};
     let cancelled = false;
     let settled = false;
+    let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempts = 0;
+    const schedule = (delay: number): void => {
+        if (!cancelled) timer = setTimeout(() => void poll(), delay);
+    };
     const poll = async (): Promise<void> => {
-        // #3373: try the known-good form first — under a path-prefix gateway
-        // that becomes the relative form after its first hit.
-        let sawOk = false;
-        for (const form of probeForms()) {
-            try {
-                const res = await fetch(form);
-                if (!res.ok) continue;
-                sawOk = true;
-                const data = (await res.json()) as { origin?: unknown; relay?: unknown };
-                let bind: string | undefined;
-                if (data.relay === true) bind = relayBaseOf(res);
-                else if (typeof data.origin === "string" && data.origin.length > 0) bind = data.origin;
-                if (bind !== undefined && !cancelled) {
-                    winningProbeForm = form;
-                    onOrigin(bind);
-                    settled = true;
-                    // #3100: every resolution is also an embed-probe retry slot —
-                    // a snapshot-only origin (older hosts without the route)
-                    // never flows through onOrigin again after mount.
-                    if (onTick !== undefined) onTick(bind);
-                    break;
-                }
-            } catch {
-                // host without the route (older builds) or transient error: try the next form
-            }
+        if (inFlight || cancelled) return;
+        if (settled && isDocumentHidden()) {
+            schedule(SLOW_POLL_INTERVAL_MS);
+            return;
         }
-        if (sawOk && onTheme && !cancelled) {
-            const theme = detectHostTheme();
-            if (theme !== undefined) onTheme(theme);
+        inFlight = true;
+        try {
+            // #3373: try the known-good form first — under a path-prefix gateway
+            // that becomes the relative form after its first hit.
+            let sawOk = false;
+            for (const form of probeForms()) {
+                try {
+                    const res = await fetch(form);
+                    if (!res.ok) continue;
+                    sawOk = true;
+                    const data = (await res.json()) as { origin?: unknown; relay?: unknown };
+                    let bind: string | undefined;
+                    if (data.relay === true) bind = relayBaseOf(res);
+                    else if (typeof data.origin === "string" && data.origin.length > 0) bind = data.origin;
+                    if (bind !== undefined && !cancelled) {
+                        winningProbeForm = form;
+                        onOrigin(bind);
+                        settled = true;
+                        // #3100: every resolution is also an embed-probe retry slot —
+                        // a snapshot-only origin (older hosts without the route)
+                        // never flows through onOrigin again after mount.
+                        if (onTick !== undefined) onTick(bind);
+                        break;
+                    }
+                } catch {
+                    // host without the route (older builds) or transient error: try the next form
+                }
+            }
+            if (sawOk && onTheme && !cancelled) {
+                const theme = detectHostTheme();
+                if (theme !== undefined) onTheme(theme);
+            }
+        } finally {
+            inFlight = false;
         }
         if (cancelled) return;
         attempts += 1;
@@ -738,12 +777,25 @@ function probeOrigin(onOrigin: (origin: string) => void, onTheme?: (theme: "ligh
         // slow phase — the origin can land (background heal) or move
         // (runtime re-bind) at any time.
         const delay = !settled && attempts < POLL_MAX_ATTEMPTS ? POLL_INTERVAL_MS : SLOW_POLL_INTERVAL_MS;
-        if (!cancelled) timer = setTimeout(() => void poll(), delay);
+        schedule(delay);
     };
+    const stopVisible = onDocumentVisible(() => {
+        if (!cancelled && settled && !inFlight) {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+                timer = undefined;
+            }
+            void poll();
+        }
+    });
     void poll();
     return () => {
         cancelled = true;
-        if (timer !== undefined) clearTimeout(timer);
+        stopVisible();
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+        }
     };
 }
 
@@ -840,9 +892,15 @@ export function apply(ctx: ClientContext): void {
                     });
             };
             load();
-            const timer: ReturnType<typeof setInterval> = setInterval(load, CTX_POLL_MS);
+            const timer: ReturnType<typeof setInterval> = setInterval(() => {
+                if (!isDocumentHidden()) load();
+            }, CTX_POLL_MS);
+            const stopVisible = onDocumentVisible(() => {
+                if (!cancelled) load();
+            });
             return () => {
                 cancelled = true;
+                stopVisible();
                 clearInterval(timer);
             };
         }, [origin, reloadTick, statusPath]);
@@ -1122,8 +1180,13 @@ export function apply(ctx: ClientContext): void {
                     .catch(() => { if (!cancelled) setRows([]); });
             };
             load();
-            const timer: ReturnType<typeof setInterval> = setInterval(load, UPSTREAM_POLL_MS);
-            return () => { cancelled = true; clearInterval(timer); };
+            const timer: ReturnType<typeof setInterval> = setInterval(() => {
+                if (!isDocumentHidden()) load();
+            }, UPSTREAM_POLL_MS);
+            const stopVisible = onDocumentVisible(() => {
+                if (!cancelled) load();
+            });
+            return () => { cancelled = true; stopVisible(); clearInterval(timer); };
         }, [origin]);
         if (rows.length === 0) return null;
         const header = rows.length === 1 ? t("upstreams_down_one") : t("upstreams_down_many").replace("{n}", String(rows.length));

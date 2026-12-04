@@ -2165,8 +2165,10 @@ export class SessionStore {
                     moves.push([oldRef, newRef, count]);
                 }
                 if (moves.length > 0) {
-                    for (const [oldRef] of moves) delete snap[oldRef];
-                    for (const [, newRef, count] of moves) snap[newRef] = count;
+                    const nextSnap: Record<string, number> = { ...snap };
+                    for (const [oldRef] of moves) delete nextSnap[oldRef];
+                    for (const [, newRef, count] of moves) nextSnap[newRef] = count;
+                    (state as { tokenSnapshot?: Record<string, number> }).tokenSnapshot = nextSnap;
                     this.log("info", `[persist] remapped ${moves.length} token-snapshot entries onto ledger-aligned refs for ${session.id} (#4599)`);
                 }
             }

@@ -671,6 +671,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         proxyWatchers,
         initialWatcherPid,
         watcherLastSeen,
+        watcherHeartbeatGraceMs: WATCHER_HEARTBEAT_GRACE_MS,
         // #3544: indirect so the route can be built before startServer wires
         // the real shutdown (which lives in its closure).
         requestShutdown: (reason: string) => { lifecycleHooks.requestShutdown?.(reason); },
@@ -799,6 +800,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         const connRec = connRecords.get(req.socket);
         if (connRec) {
             connRec.requests++;
+            const isWatcher = req.method === "POST" && req.url === "/__bili/watcher";
+            if (connRec.requests === 1) connRec.watcherOnly = isWatcher;
+            else if (!isWatcher) connRec.watcherOnly = false;
             res.on("finish", () => { connRec.lastResponseEndAt = Date.now(); });
         }
         try {
@@ -968,6 +972,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         lingerBackstopAt: number | null;
         /** #2895: the self-restart force-close owns this socket — classify as intentional (never ABORTIVE) and bypass the post-response linger arm. */
         restartForced: boolean;
+        /** True while this socket has served ONLY POST /__bili/watcher
+         *  heartbeats — suppresses routine idle close/linger log writes to
+         *  flash while preserving abortive/backstop warnings. */
+        watcherOnly: boolean;
     }
     const connRecords = new Map<net.Socket, ConnRecord>();
     let connSeq = 0;
@@ -1016,7 +1024,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 rec.lingerBackstopAt = performance.now();
                 log("warn", `[conn#${rec.id}] ${rec.kind} linger backstop: no peer close signal ${knobPostResponseLingerMs()}ms after post-response close — destroying (peer may see RST/ECONNRESET)`);
             } else if (why === "peer-fin") {
-                log("debug", `[conn#${rec.id}] ${rec.kind} linger complete: peer close signal received — closing cleanly`);
+                if (!rec.watcherOnly) {
+                    log("debug", `[conn#${rec.id}] ${rec.kind} linger complete: peer close signal received — closing cleanly`);
+                }
             }
             origDestroy();
         };
@@ -1044,7 +1054,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 return origDestroy();
             }
             armed = true;
-            log("info", `[conn#${rec.id}] ${rec.kind} post-response close: lingering for peer close signal (budget ${knobPostResponseLingerMs()}ms)`);
+            if (!rec.watcherOnly) {
+                log("info", `[conn#${rec.id}] ${rec.kind} post-response close: lingering for peer close signal (budget ${knobPostResponseLingerMs()}ms)`);
+            }
             // http leaves the socket paused between requests; without resume()
             // the peer's EOF would never reach us and every linger would run
             // out on the backstop. Draining also removes unread recv residual
@@ -1075,6 +1087,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             paired: null,
             lingerBackstopAt: null,
             restartForced: false,
+            watcherOnly: false,
         };
         connRecords.set(socket, rec);
         if (socket instanceof tls.TLSSocket) {
@@ -1146,7 +1159,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // intentional path carries its own dedicated marker above.
             if (reason === "destroyed") {
                 log("warn", `[conn#${rec.id}] ${rec.kind} closed reason=destroyed age=${now - rec.openedAt}ms reqs=${rec.requests} [ABORTIVE — peer may see RST/ECONNRESET]`);
-            } else {
+            } else if (!rec.watcherOnly) {
                 log("debug", `[conn#${rec.id}] ${rec.kind} closed reason=${reason} age=${now - rec.openedAt}ms reqs=${rec.requests}`);
             }
         });
@@ -2400,13 +2413,23 @@ const WATCHER_IDLE_GRACE_MS = 5_000;
 // interval is also the BASELINE for #5152's lag measurement: a tick that
 // arrives WATCHER_TICK_MS later than its predecessor was a tick the event loop
 // could not run — that excess is the proxy's own blindness, not evidence about
-// the owner.
-const WATCHER_TICK_MS = 2_000;
+// the owner. Windows and test runs stay at 2s; non-Windows production relaxes
+// to 5s to reduce idle timer wakeups on mobile/battery hosts.
+const WATCHER_TICK_MS = process.platform === "win32" || process.env.NODE_TEST_CONTEXT !== undefined ? 2_000 : 5_000;
 
 // #3544: how long a heartbeat-opted owner may go silent before the watchdog
-// counts it dead even though its pid still exists (recycled). 3 missed beats
-// at the 5s client interval, tolerant of scheduler skew on a busy host.
-const WATCHER_HEARTBEAT_GRACE_MS = 15_000;
+// counts it dead even though its pid still exists (recycled). Windows keeps
+// 15s (3 missed beats at 5s because Windows reuses pids aggressively);
+// non-Windows (Linux/Android/macOS) relaxes to 90s so the host worker can
+// auto-pace to 30s beats instead of waking the CPU every 5s while idle.
+const WATCHER_HEARTBEAT_GRACE_MS = (() => {
+    const raw = process.env.BILI_WATCHER_HEARTBEAT_GRACE_MS;
+    if (raw !== undefined) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 1_000) return Math.floor(parsed);
+    }
+    return process.platform === "win32" ? 15_000 : 90_000;
+})();
 
 /** #3544: pure liveness verdict for one watched pid. A pid is dead when
  *  kill(pid,0) says so, OR when it opted into heartbeats and went quiet past

@@ -65,6 +65,10 @@ interface AdminCtx {
     /** #3544: last-heartbeat timestamps for hb-opted watchers (optional —
      *  absent on contexts built before #3544). */
     watcherLastSeen?: Map<number, number>;
+    /** Advertised heartbeat staleness window (ms) so the host's owner-heartbeat
+     *  worker can pace itself cleanly on non-Windows/mobile hosts without ever
+     *  outpacing older proxies (which omit this field). */
+    watcherHeartbeatGraceMs?: number;
     /** #3544: triggers the server's graceful shutdown (stale-proxy rotation);
      *  optional — absent on contexts built before #3544. */
     requestShutdown?: (reason: string) => void;
@@ -596,7 +600,11 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 proxyWatchers.add(pid);
                 if (parsed.hb === true) watcherLastSeen?.set(pid, Date.now());
                 res.writeHead(200, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: true, watchers: proxyWatchers.size }));
+                res.end(JSON.stringify({
+                    ok: true,
+                    watchers: proxyWatchers.size,
+                    ...(ctx.watcherHeartbeatGraceMs !== undefined ? { heartbeatGraceMs: ctx.watcherHeartbeatGraceMs } : {}),
+                }));
             }
             return;
         } catch (err) {

@@ -31,7 +31,7 @@ import { refToIndex } from "../../kernel/src/refs.js";
 import { sha256Hex, type BlockRow, type CcrEntryRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store.js";
 import { serializeAndDescribeCoreMessage, splitMediaContent, identityOfStoredContent } from "./identity.js";
 import { cacheLedgerFingerprint } from "../cache-ledger.js";
-import { CcrLedgerRow, hydrateMetadataJson, hydrateSlimCcrStore, isEmptyStateValue, ROW_BACKED_METADATA_SET, slimCcrEnvelope, splitKstate, type MetadataSplitPayload } from "./slim.js";
+import { CcrLedgerRow, hydrateMetadataJson, hydrateSlimCcrStore, isEmptyStateValue, ROW_BACKED_KSTATE_FIELDS, ROW_BACKED_METADATA_SET, slimCcrEnvelope, type MetadataSplitPayload } from "./slim.js";
 import { log as loggerLog } from "../logger.js";
 
 /**
@@ -533,6 +533,81 @@ export function buildRefRows(byRawRef: Record<string, string>, sessionId?: strin
     }
     rememberRefRows(byRawRef, rows, sessionId);
     return rows.slice();
+}
+
+const ROW_BACKED_KSTATE_SET: ReadonlySet<string> = new Set(ROW_BACKED_KSTATE_FIELDS);
+const stateArrayJsonCache = new WeakMap<unknown[], { len: number; first: unknown; mid: unknown; last: unknown; json: string; hash: string }>();
+const stateRecordJsonCache = new WeakMap<object, { len: number; firstKey: string; midKey: string; lastKey: string; firstVal: unknown; midVal: unknown; lastVal: unknown; json: string; hash: string }>();
+
+function serializeCachedKstateField(field: string, v: unknown): { json: string; hash?: string } {
+    if (field === "lastPassIds" && Array.isArray(v) && v.length >= 32) {
+        const len = v.length;
+        const midIdx = len >> 1;
+        const first = v[0];
+        const mid = v[midIdx];
+        const last = v[len - 1];
+        const cached = stateArrayJsonCache.get(v);
+        if (cached !== undefined && cached.len === len && cached.first === first && cached.mid === mid && cached.last === last) {
+            return { json: cached.json, hash: cached.hash };
+        }
+        const json = JSON.stringify(v);
+        const hash = sha256Hex(json);
+        stateArrayJsonCache.set(v, { len, first, mid, last, json, hash });
+        return { json, hash };
+    }
+    if ((field === "tsStamps" || field === "tokenSnapshot") && v !== null && typeof v === "object" && !Array.isArray(v) && typeof (v as { toJSON?: unknown }).toJSON !== "function") {
+        const rec = v as Record<string, unknown>;
+        const keys = Object.keys(rec);
+        const len = keys.length;
+        if (len >= 32) {
+            const midIdx = len >> 1;
+            const firstKey = keys[0]!;
+            const midKey = keys[midIdx]!;
+            const lastKey = keys[len - 1]!;
+            const firstVal = rec[firstKey];
+            const midVal = rec[midKey];
+            const lastVal = rec[lastKey];
+            const cached = stateRecordJsonCache.get(v);
+            if (
+                cached !== undefined &&
+                cached.len === len &&
+                cached.firstKey === firstKey &&
+                cached.midKey === midKey &&
+                cached.lastKey === lastKey &&
+                cached.firstVal === firstVal &&
+                cached.midVal === midVal &&
+                cached.lastVal === lastVal
+            ) {
+                return { json: cached.json, hash: cached.hash };
+            }
+            const json = JSON.stringify(v);
+            const hash = sha256Hex(json);
+            stateRecordJsonCache.set(v, { len, firstKey, midKey, lastKey, firstVal, midVal, lastVal, json, hash });
+            return { json, hash };
+        }
+    }
+    return { json: JSON.stringify(v) };
+}
+
+function splitKstateCached(
+    fields: readonly string[],
+    state: Record<string, unknown>,
+): { column: Record<string, unknown>; rows: Record<string, string>; rowHashes: Record<string, string> } {
+    const column: Record<string, unknown> = {};
+    const rows: Record<string, string> = {};
+    const rowHashes: Record<string, string> = {};
+    for (const field of fields) {
+        const v = state[field];
+        if (v === undefined) continue;
+        if (ROW_BACKED_KSTATE_SET.has(field)) {
+            const ser = serializeCachedKstateField(field, v);
+            rows[field] = ser.json;
+            if (ser.hash !== undefined) rowHashes[field] = ser.hash;
+        } else {
+            column[field] = v;
+        }
+    }
+    return { column, rows, rowHashes };
 }
 
 const FOLD_OBJECT_KEYS = new Set(["foldAnchors", "foldCoverageByBlock"]);
@@ -1124,8 +1199,9 @@ function finishPlan(
     }
     // #6785 step 8: the kstate slim split — bounded fields stay in the
     // column (order preserved), unbounded record/array fields ride one row
-    // each in state_fields (see splitKstate).
-    const { column: kstateColumn, rows: stateFields } = splitKstate(MERGE_STATE_FIELDS, kstateRaw);
+    // each in state_fields (with WeakMap serialization+hash caching for
+    // multi-MB steady-state fields like tsStamps/lastPassIds).
+    const { column: kstateColumn, rows: stateFields, rowHashes: stateFieldHashes } = splitKstateCached(MERGE_STATE_FIELDS, kstateRaw);
 
     const metadataSplit = splitSessionMetadata(session.metadata);
     const sessionRow: SessionRow = {
@@ -1173,6 +1249,7 @@ function finishPlan(
         refs,
         ccrEntries,
         stateFields,
+        stateFieldHashes,
         ...(metadataSplit ? { metadataSplit } : {}),
         pluginSnapshotSeqs,
         tailSeqs,

@@ -460,6 +460,9 @@ export interface IngestSessionInput {
      *  keeps only the bounded fields; rows are upserted on change and a row
      *  for a field that becomes undefined is dropped (bounded ≤ 9). */
     stateFields?: Record<string, string>;
+    /** Optional precomputed SHA-256 hex digests for `stateFields` entries so
+     *  applyStateFields can skip re-hashing unchanged multi-MB kstate rows. */
+    stateFieldHashes?: Readonly<Record<string, string>>;
     /** Row-backed large metadata fields + append-only cacheLedger.lines split
      *  off sessions.metadata_json for SQLite steady-state performance. Absent
      *  when the caller provided a raw metadataJson override directly. */
@@ -1349,7 +1352,11 @@ export class UnifiedStore {
      *  column-merge drop-undefined semantics, bounded ≤ 9). Legacy sessions
      *  with no incoming rows keep their column copy (the read path falls
      *  back to it); rows always win over the column on read. */
-    private applyStateFields(sessionId: string, fields: Record<string, string>): Map<string, { len: number; hash: string }> {
+    private applyStateFields(
+        sessionId: string,
+        fields: Record<string, string>,
+        fieldHashes?: Readonly<Record<string, string>>,
+    ): Map<string, { len: number; hash: string }> {
         let existingMap = this.committedStateFields.get(sessionId);
         if (existingMap === undefined) {
             const existing = this.db
@@ -1368,7 +1375,7 @@ export class UnifiedStore {
             }
         }
         for (const [field, valueJson] of Object.entries(fields)) {
-            const fp = UnifiedStore.fieldFingerprint(valueJson);
+            const fp = UnifiedStore.fieldFingerprint(valueJson, fieldHashes?.[field]);
             nextMap.set(field, fp);
             if (UnifiedStore.sameFingerprint(existingMap.get(field), fp)) continue;
             upsertStmt ??= this.db.prepare(
@@ -2112,7 +2119,7 @@ export class UnifiedStore {
 
             // #6785 step 8: row-backed kstate fields ride the same tx (the
             // column keeps only the bounded fields — see splitKstate).
-            stateFieldsCacheUpdate = this.applyStateFields(s.sessionId, input.stateFields ?? {});
+            stateFieldsCacheUpdate = this.applyStateFields(s.sessionId, input.stateFields ?? {}, input.stateFieldHashes);
             if (metadataSplit) {
                 metadataFieldsCacheUpdate = this.applyMetadataFields(s.sessionId, metadataSplit.fields, metadataSplit.fieldHashes);
                 ledgerLinesCacheUpdate = this.applyCacheLedgerLines(s.sessionId, metadataSplit);
