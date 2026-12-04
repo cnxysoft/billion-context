@@ -39,7 +39,8 @@ export type ResponseFunctionCall = {
 
 export type ResponseFunctionCallOutput = {
   type: "function_call_output";
-  call_id: string;
+  /** Codex named notifications are standalone external context. */
+  call_id?: string;
   output: string;
   [key: string]: unknown;
 };
@@ -615,7 +616,10 @@ export function responsesToCore(
         const text = isStringOut
           ? output.output
           : JSON.stringify(output.output);
-        const name = toolNames.get(output.call_id);
+        const name =
+          output.call_id === undefined
+            ? undefined
+            : toolNames.get(output.call_id);
         const slotIndex = msgs.length;
         const base = isStringOut
           ? (matchCanonicalHint(
@@ -868,7 +872,7 @@ function patchOriginalItem(
   if (original.type === "function_call_output") {
     return {
       ...original,
-      call_id: next.toolCallId ?? String(original.call_id ?? ""),
+      ...(next.toolCallId !== undefined ? { call_id: next.toolCallId } : {}),
       output: next.text ?? "",
     };
   }
@@ -1224,8 +1228,8 @@ export function coreToResponses(
         }
       }
     } else if (message.role === "tool") {
-      const callId = message.toolCallId ?? "";
-      if (customToolCallIds.has(callId)) {
+      const callId = message.toolCallId;
+      if (callId !== undefined && customToolCallIds.has(callId)) {
         out.push({
           type: "custom_tool_call_output",
           call_id: callId,
@@ -1233,8 +1237,9 @@ export function coreToResponses(
         } as ResponseInputItem);
       } else {
         out.push({
+          ...(raw?.type === "function_call_output" ? raw : {}),
           type: "function_call_output",
-          call_id: callId,
+          ...(callId !== undefined ? { call_id: callId } : {}),
           output: message.text ?? "",
         });
       }

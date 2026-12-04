@@ -4,7 +4,7 @@ import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableR
 import { bodyMightCarryImages, collectIncomingImageCandidates, type IncomingImageCandidate } from "../image-restore.js";
 import { countImagesInParsedBody, imageTokensInParsedBody } from "../image-tokens.js";
 import { recordNudgeInject } from "../cache-ledger.js";
-import { injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
+import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { resolveAbsorbSettings } from "../compress-settings.js";
 import { effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions } from "../config.js";
@@ -24,10 +24,10 @@ import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAncho
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0, type Stage0PrefixPinCache } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
-import { compressBreakerArmed } from "../stream.js";
+import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, registerPendingDurability, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
@@ -61,7 +61,7 @@ import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrement
 import { RESPONSES_INC_ACK_BYTES_HEADER, RESPONSES_INC_ACK_COUNT_HEADER, RESPONSES_INC_ACK_HASH_HEADER, RESPONSES_INC_CAP_HEADER, isResponsesIncrementalEnabled } from "../agent/responses-incremental.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
-import { envelopeLaneGuard } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 const ACTIVE_HINTS_TTL_MS = 1_800_000;
 let activeResponsesHints: {
@@ -114,9 +114,13 @@ export async function prepareResponses(
         ? fastpathHit.entry.prefixRawWireCount + fastpathHit.tailItems.length
         : (Array.isArray(parsed.input) ? parsed.input.length : 1);
     const stream = parsed.stream === true;
-    // Plugin envelope lane guard (discussions/7978): x_bili_env is only
-    // accepted on the openai lane (v1) — strip + fail loud, mirroring it.
-    envelopeLaneGuard(parsed as Record<string, unknown>, sessionId);
+    // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
+    // UNCONDITIONALLY (upstream must never see them) + the same gate-off
+    // drift 400 as every other lane. This lane ACCEPTS the envelope — the
+    // v1 "OpenAI lane only" guard is gone (2026-12-04 owner ruling: all four
+    // protocols ride the single id protocol). Entries are RESPONSES wire
+    // items (message items + function_call/function_call_output typed items).
+    const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
     ++session.stats.requests;
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
@@ -206,7 +210,7 @@ export async function prepareResponses(
     // on the body (src/msgid-pin.ts) — read and STRIPPED before any
     // projection so the real upstream never sees a field it does not know.
     // (Same discipline as the openai twin.)
-    const incomingMsgIds = (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    let incomingMsgIds = (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
     const incomingSeqsRaw = incomingSeqsOf(parsed);
     delete (parsed as unknown as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     delete (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
@@ -289,6 +293,7 @@ export async function prepareResponses(
     let committedPrefixEntry: ResponsesPrefixEntry | null = null;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     const responseExtraHeaders: Record<string, string> = {};
+    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -328,8 +333,48 @@ export async function prepareResponses(
         // fold coverage, and byte-stable verbatim re-emission) for EVERY
         // client, not just plugin/codex; the head prefix still hoists into
         // systemParts for strict single-system upstreams (#377).
+        // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY: an
+        // envelope session's body carries ONLY x_bili_env + model + scalars
+        // (+ x_bili_system) — NO vendor `input`. Entries are RESPONSES wire
+        // items (message items + function_call / function_call_output typed
+        // items — the wire is item-native, so the converter flows them all
+        // through the normal path). Splice at the WIRE level:
+        // create = the entries; append = the ledger's OWN rows up to and
+        // including the anchor (coreToResponses rebuilds each core's run
+        // byte-exact) + the tail. x_bili_system becomes parsed.instructions
+        // (the lane's native system carrier). Legacy bodies (input present)
+        // flow through untouched.
+        const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "responses", sessionId) : undefined;
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        let envSpliced: { prefixEls: number } | undefined;
+        // Append-only override for the RECORD form (see the openai lane):
+        // ledger prefix cores (element structure + client ids intact) + the
+        // tail cores canonicalized alone — never the re-canonicalized
+        // spliced wire (it would collapse the prefix's separate elements
+        // and re-mint their client ids on every append).
+        let envRecordMsgs: BiliMessage[] | undefined;
+        if (env !== undefined && (!Array.isArray(parsed.input) || (parsed.input as unknown[]).length === 0)) {
+            if (envSysText !== undefined) parsed.instructions = envSysText;
+            const entries = env.entries.map((e) => e.msg as unknown as ResponseInputItem);
+            if (env.cmd === "create") {
+                parsed.input = entries;
+            } else {
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                envSpliced = { prefixEls };
+                const pg = wirePinGroups(prefix);
+                if (pg !== null) {
+                    const tailConv = responsesToCore({ ...parsed, input: entries });
+                    envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
+                }
+                parsed.input = [...coreToResponses(prefix), ...entries];
+            }
+            log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
+        }
         const convHintForRespInc = pluginConversationHeader(req.headers);
         const respIncCapOn = isResponsesIncrementalEnabled()
+            && !egressPlaneGateOn()
+            && env === undefined
+            && incomingMsgIds === undefined
             && req.headers[RESPONSES_INC_CAP_HEADER] === "1"
             && convHintForRespInc !== undefined
             && convHintForRespInc === sessionId;
@@ -341,7 +386,7 @@ export async function prepareResponses(
         };
         let canonicalSysDev: Array<{ role: string; text: string }>;
         let projection: ResponsesProjection;
-        const inc = fastpathHit !== undefined && tailPostStrip !== undefined
+        const inc = env === undefined && fastpathHit !== undefined && tailPostStrip !== undefined
             ? buildIncrementalResponsesProjection(fastpathHit.entry, parsed, tailPostStrip)
             : null;
         if (inc !== null && fastpathHit !== undefined) {
@@ -392,7 +437,7 @@ export async function prepareResponses(
             const nextHints: (CanonicalBaseHint | undefined)[] = [];
             projection = responsesToCore(parsed, { prevHints, nextHints });
             if (nextHints.length > 0) setActiveResponsesHints(sessionId, nextHints);
-            if (prefixCache?.seed !== undefined && Array.isArray(parsed.input) && !echoReplaced && compactionDropped === 0 && markerCounts.carriers === 0 && !isCompactionTrigger && compactForm === undefined) {
+            if (env === undefined && prefixCache?.seed !== undefined && Array.isArray(parsed.input) && !echoReplaced && compactionDropped === 0 && markerCounts.carriers === 0 && !isCompactionTrigger && compactForm === undefined) {
                 // Snapshot fields that later steps (e.g. reconcileSystemAnchor)
                 // may mutate so deferred RTT seeding observes the exact pre-anchor
                 // projection, and drop the closure reference immediately after
@@ -499,7 +544,19 @@ export async function prepareResponses(
             if (outcome.outbound !== fresh) projection.systemParts = outcome.outbound ? [outcome.outbound] : [];
         }
         let { msgs } = projection;
+        if (envRecordMsgs !== undefined) msgs = envRecordMsgs;
         originalMessages = msgs;
+        // Envelope checks + pin handoff (same contract as the openai lane):
+        // create → full list; append → [anchor, ...tail] short list — both
+        // feed runStage0 below, which dispatches full vs incremental pin
+        // exactly as the openai lane does (same shared stage-0 helper).
+        if (env !== undefined) {
+            checkAppendAnchor(env, sessionId);
+            checkAppendReplay(env, sessionId);
+            const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
+            incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
+            log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
+        }
         // #6181 2×2: stamp the M2 seqs carrier onto the converted array
         // (parallel to input; malformed/absent → null → the M2 fast path is
         // disabled, the full-resend world-match path still works).
@@ -856,6 +913,20 @@ export async function prepareResponses(
         // two DELIBERATE differences are explicit inputs: the compaction
         // trigger (#2155/#2432 — a trigger request never carries the nudge)
         // and the codex-intercept health window (#2774).
+        // #8193: hoist the emergency-bar check so the rescue permission and
+        // modelWantsIt share ONE call — emergencyNudgeArmed ARMS its gate on
+        // first sight (metadata side effect), so it must not run twice in one
+        // turn. The ternary mirrors the old `shouldInject ||
+        // emergencyNudgeArmed(...)` short-circuit exactly (same call count,
+        // same first-seen arm).
+        const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
+            ? false
+            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
+        // #8205: hoist so the rescue grant and the modelWantsIt conjunct share
+        // the SAME value — the grant must cover kernel-driven decisions
+        // (shouldInject), not only the host emergency arm (see
+        // breakerRescueGrant).
+        const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
         const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
@@ -863,9 +934,10 @@ export async function prepareResponses(
             compactionTrigger: isCompactionTrigger,
             suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
             breakerArmed: compressBreakerArmed(session),
+            breakerRescue: breakerRescueGrant(session, modelWantsIt),
             autoFoldEngaged: autoFoldEngaged(loopConfig, session),
             growthFoldingArmed: growthFoldingArmed(loopConfig, codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined, autoFoldFloor(session)),
-            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct)),
+            modelWantsIt,
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
@@ -905,7 +977,10 @@ export async function prepareResponses(
                 // parts (the developer block is injected below and rebuilt
                 // live every turn — recording it would churn the system
                 // row). Unreadable flow → hard fail.
-                const armed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: egressSide });
+                // #8098: session-latch arming (KDD#25) — once latched, degraded
+                // turns stay gated (see the identical note in prepare-openai).
+                const armed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: egressSide })
+                    || (pluginMode && session.metadata["egressAuthority"] === true);
                 // The reject check sits AFTER processTurn here (the openai
                 // lane has it pre-kernel, prepare-openai.ts:384): the decision
                 // does not depend on the turn content, but the record needs
@@ -913,7 +988,7 @@ export async function prepareResponses(
                 // in-memory kernel state — nothing is recorded and the retry
                 // self-heals (single-txn, idempotent).
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCore, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session));
+                const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session), armed);
                 if (served !== null) laneCore = served;
             }
         }
@@ -998,7 +1073,7 @@ export async function prepareResponses(
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : rebuiltInput;
-                        inputItems.push({ type: "message", role: "user", content: withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers) });
+                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
                         log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rendered.text.length} chars)`);
                         nudgeOutcome = "injected";
@@ -1024,7 +1099,7 @@ export async function prepareResponses(
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : [...stableItems];
-                        inputItems.push({ type: "message", role: "user", content: withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers) });
+                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
                         log("debug", `[${sessionId}] [inject] compress directive appended as trailing user turn`);
                         nudgeOutcome = "injected";
@@ -1045,7 +1120,7 @@ export async function prepareResponses(
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : rebuiltInput;
-                        inputItems.push({ type: "message", role: "user", content: withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers) });
+                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
                         log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rendered.text.length} chars)`);
                         nudgeOutcome = "injected";
@@ -1070,6 +1145,11 @@ export async function prepareResponses(
         // BEFORE the generic 503; zero kernel side effects by construction
         // (it throws before processTurn).
         if (err instanceof FoundationRejectError) throw err;
+        // Envelope fault (malformed / re-anchor): hard 400 with the
+        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // the generic forward (the envelope turn has no usable legacy
+        // fallback: its authority IS the envelope).
+        if (err instanceof EnvelopeRejectError) throw err;
         // Ruling 7439-5 (C3, PR #7684): an unreadable op-log on an armed turn
         // is a HARD fail (500 + x-bili-egress: unreadable) — the generic
         // forward below would send the CLIENT'S bytes, which the ruling
@@ -1273,7 +1353,16 @@ export async function prepareResponses(
         judgeBaseline,
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
-        responseExtraHeaders: Object.keys(responseExtraHeaders).length > 0 || pendingPrefixSeed !== undefined ? responseExtraHeaders : undefined,
+        // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
+        // this ack (op_seq + element count) — unparseable/absent → re-create.
+        responseExtraHeaders: (() => {
+            const ack = envRaw !== undefined ? buildAck(sessionId) : undefined;
+            if (ack !== undefined) responseExtraHeaders[ENV_ACK_HEADER] = ack;
+            return Object.keys(responseExtraHeaders).length > 0 || pendingPrefixSeed !== undefined
+                ? responseExtraHeaders
+                : undefined;
+        })(),
+        envDebug,
         systemNotes: sysNotes,
         protocol: "responses",
         stream,

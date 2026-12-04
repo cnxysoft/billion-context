@@ -234,7 +234,7 @@ billion-context/
 │   │   ├── native-ws-intercept.ts #  WebSocket-companion intercept: Codex Responses upgrades → /bili/ lane (#2111)
 │   │   ├── opencode-acp-command.ts #  /acp + /acp-cache command hooks (V1+V2)
 │   │   ├── opencode.ts           #   opencode V1 plugin (attach respawn + test seam)
-│   │   ├── opencode-v2.ts        #   opencode V2 plugin (ModelApi probe, #1569)
+│   │   ├── opencode-v2.ts        #   opencode V2 plugin (ModelApi probe, #1569); /acp synthetic panel visible cap 16 KiB — stable 2.4.x TUI has no host-side ~1 KB cap (dev-build artifact, #877/#880), #8171
 │   │   ├── opencode-native.ts    #   opencode native bootstrap gate
 │   │   ├── opencode-legacy.ts    #   Legacy DCP hooks table
 │   │   ├── pi.ts                 #   pi plugin factory (session derivation, #1333/#1362; routed Anthropic thread compatibility)
@@ -250,10 +250,13 @@ billion-context/
 │   │   ├── conversation-recall.ts #   Fallback identity when host attribution context is missing (#4082)
 │   │   ├── dsh-compaction-disable.ts #   Load-time overlay standing dsh basic compaction down (#3354)
 │   │   ├── dsh-compaction-gate.ts #   Always-on compaction gate entry, independent of bili-native (#3662)
+│   │   ├── envelope-attach.ts    #   Envelope attach SDK (discussions/7978): the shared 4-lane wire-side attach — gate mirror, wire detect, per-wire vendor key/system carrier, entry zip, ack state machine, loud bail; pi/dsh host seams import it, never reimplement
 │   │   ├── envelope-client.ts    #   Envelope client SDK (discussions/7978): EnvelopeClientState — the ONLY sanctioned state machine for x_bili_env attach (create/append decision, ack memory, 400 recovery); integrators import it, never reimplement
 │   │   ├── fork-adopt.ts         #   Client half of fork adoption: prefix match + receipt (#2399, msgid track #6262)
 │   │   ├── host-log.ts           #   Host-safe log channel: durable record, zero terminal traffic (#2827)
 │   │   ├── incremental-client.ts #   Host-process incremental-turn client: diff, ack, resync (#3248)
+│   │   ├── inline-engine-ref.ts  #   Lazy runtime loader for dist/inline-engine.js (opaque specifier; host entries never pull the engine graph at import, #8074/KDD#26)
+│   │   ├── inline-origin.ts      #   Single definition of the INLINE_ORIGIN marker URL (shared by fetch chain + engine loader, #8074)
 │   │   ├── responses-incremental.ts #   Native Responses incremental transport: Phase B beforeStringify deep-snapshot + Phase A zero-parse string slicing, streaming SHA-256, and content-bound restore
 │   │   ├── opencode-msgids.ts    #   Opencode msgid harvest + wire alignment (#4491)
 │   │   ├── opencode-v2-msgids.ts #   Opencode V2 per-turn msgid extraction + header stamp (#5825)

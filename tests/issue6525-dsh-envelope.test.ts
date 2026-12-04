@@ -6,11 +6,16 @@
  * one element into N cores on agentic turns; the server dual-modes the pin,
  * per-core when 1:1, wire-groups with derived sibling ids when split) so
  * host-pinned prefixes exist on EVERY full-resend turn, not only the
- * anthropic-wire incremental lane. Resolution never re-implements the host's
- * wire transforms: the pi-ai lockstep walkers prove wire-element ⇔
- * host-message pairing; any pairing mismatch bails to no field. These tests
- * pin the resulting accept/bail matrix against REAL walker behavior (no
- * re-implementations).
+ * anthropic-wire incremental lane.
+ *
+ * #8098 REWRITE (2026-12-02 owner ruling): the walkers stamp POSITIONALLY —
+ * the client sends its msgids, it does not re-prove the content (the server
+ * ledger is authoritative: freeze + hard identity/invariant gates catch any
+ * drift loudly). Content fields (reasoning_content, byte drift) no longer
+ * bail; only STRUCTURAL mismatches do (missing id, mid-history system,
+ * exhausted pool, leftover, duplicates — the reject-class parity that keeps
+ * the all-or-nothing envelope honest). These tests pin that accept/bail
+ * matrix against REAL walker behavior (no re-implementations).
  */
 import assert from "node:assert";
 import { test } from "node:test";
@@ -55,10 +60,15 @@ test("openai: assistant with parallel tool_calls → element id (N tool_call cor
     assert.deepStrictEqual(resolve(wire, host), ["a1"]);
 });
 
-test("openai: reasoning_content anywhere → bail (walker refuse, conversion not statically provable)", () => {
+// #8098: content fields no longer gate the stamp. reasoning_content is a
+// content field, not a role — the openai walker classifies by role only and
+// stamps positionally. (The old fingerprint walker bailed here because the
+// conversion of reasoning_content was "not statically provable"; the server
+// ledger now owns byte authority, so the client just sends its ids.)
+test("openai: reasoning_content anywhere → stamps positionally (#8098)", () => {
     const wire = oai([{ role: "user", content: "a" }, { role: "assistant", content: "hi", reasoning_content: "R" }]);
     const host = [user("u1", "a"), asst("a1", [text("hi")])];
-    assert.strictEqual(resolve(wire, host), undefined);
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "a1"]);
 });
 
 test("openai: non-leading system element → bail (ambiguous placement)", () => {
@@ -73,10 +83,14 @@ test("openai: host list shorter than the wire (dropped message) → bail (leftov
     assert.strictEqual(resolve(wire, host), undefined);
 });
 
-test("openai: host entry with a different byte stream → bail (fingerprint mismatch, never positional)", () => {
+// #8098: byte drift no longer gates the stamp — pairing is positional, never
+// a fingerprint match. The host's bytes and the wire bytes differ here, but
+// the ids still align positionally; the server-side freeze keeps the
+// accepted ledger bytes authoritative if the drift is real.
+test("openai: host entry with a different byte stream → stamps positionally (#8098)", () => {
     const wire = oai([{ role: "user", content: "a" }, { role: "user", content: "b" }]);
     const host = [user("u1", "a"), user("u2", "c")];
-    assert.strictEqual(resolve(wire, host), undefined);
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "u2"]);
 });
 
 test("duplicate host ids → bail (reject-class parity with hostMsgIdsOf / validateMsgIds)", () => {
@@ -151,20 +165,25 @@ test("hostMessagesCanHaveEnvelopeIds: zero-parse pre-check rejects id-less dsh-s
     assert.strictEqual(canHaveIds([{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "f" }] }]), false);
     assert.strictEqual(canHaveIds([{ role: "tool", toolCallId: "c1", content: "ok" }]), false);
     assert.strictEqual(canHaveIds([{ id: "t1", role: "tool", content: "ok" }]), false); // missing toolCallId
-    assert.strictEqual(canHaveIds([{ id: "a1", role: "assistant", content: "plain string" }]), false); // assistant string unsupported
+    assert.strictEqual(canHaveIds([{ id: "a1", role: "assistant", content: "plain string" }]), true); // #8098 accepts non-empty assistant string
+    assert.deepStrictEqual(resolve(oai([{ role: "assistant", content: "plain string" }]), [{ id: "a1", role: "assistant", content: "plain string" }]), ["a1"]);
+    assert.strictEqual(canHaveIds([{ role: "assistant", content: "plain string" }]), false); // id-less assistant string still bails
     assert.strictEqual(canHaveIds([{ id: "x1", role: "custom_unknown", content: "hi" }]), false);
     assert.strictEqual(canHaveIds([{ role: "assistant", content: [{ type: "unknown_block" }] }]), false);
     assert.strictEqual(canHaveIds([null]), false);
 
-    // Soundness (no false negatives): entries skipped by makeEntryTake (empty / whitespace / non-string block.text / system)
+    // Soundness (no false negatives): entries skipped by branchCandidates (#8098:
+    // system, empty string/array user content, degenerate assistant without text/toolCall)
     // must still return true when remaining visible entries carry valid ids!
     const hostWithSkipped = [
         { role: "system", content: "sys without id" },
-        { role: "assistant", content: [{ type: "text" }] }, // non-string text -> textPart() skips -> parts=[]
-        { role: "user", content: "   " }, // whitespace-only -> parts=[]
-        { role: "user", content: [{ type: "text", text: undefined }, { type: "text", text: "  " }] },
+        { role: "assistant", content: [{ type: "text" }] }, // no non-empty text or toolCall -> skipped on openai
+        { role: "user", content: "" }, // empty string -> skipped by branchCandidates
+        { role: "user", content: [] }, // empty array -> skipped by branchCandidates
         user("u1", "hello"),
     ];
     assert.strictEqual(canHaveIds(hostWithSkipped), true);
     assert.deepStrictEqual(resolve(oai([{ role: "user", content: "hello" }]), hostWithSkipped), ["u1"]);
+    // Non-empty whitespace user without id produces a null-id candidate in #8098 and must bail:
+    assert.strictEqual(canHaveIds([{ role: "user", content: "   " }, user("u1", "hello")]), false);
 });

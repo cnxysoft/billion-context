@@ -128,7 +128,10 @@ test("read-back header detects reference and metadata drift while preserving can
                 cacheLedger: { runs: [{ at: 1_700_000_000_001, n: 2 }] },
                 foldPositions: change === "metadata" ? ["second", "first"] : ["first", "second"],
             };
-            if (change === "missing") delete metadata.foldPositions;
+            if (change === "missing") {
+                delete metadata.foldPositions;
+                db.prepare("DELETE FROM metadata_fields WHERE session_id = ? AND field = ?").run(view.id, "foldPositions");
+            }
             db.prepare("UPDATE sessions SET metadata_json = ? WHERE session_id = ?")
                 .run(JSON.stringify(change === "null-metadata" ? null : metadata), view.id);
         });

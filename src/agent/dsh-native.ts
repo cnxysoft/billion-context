@@ -71,6 +71,8 @@ import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyV
 import { createForkAdopter, probeChildHasTraffic, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
+import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
+import { egressPlaneGateOn } from "../knobs.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, incrementalCacheRetouchEnabled, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { hasAnyPendingResponsesSlice, isEligibleResponsesIncUrl, isResponsesIncrementalEnabled, normalizeUpstreamUrlKey, RESPONSES_BEFORE_STRINGIFY_SYMBOL, RESPONSES_INC_MODE_HEADER, RESPONSES_INC_TURN_HEADER, ResponsesIncrementalClient, type ResponsesBeforeStringifyContext } from "./responses-incremental.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
@@ -1368,12 +1370,12 @@ function dshFpContent(content: unknown): unknown {
 
 /** #6525 fast pre-check BEFORE parsedBodyOnce(init): returns false ONLY when
  *  `resolveEnvelopeMsgIds(parsed, hostMessages)` is mathematically guaranteed
- *  to return `undefined` regardless of `parsed` (mirrors `makeEntryTake` +
- *  `entryFingerprint` in pi-msgids.ts). Eliminates multi-MiB JSON.parse + V8
- *  AST GC churn when the host omits message ids (e.g. dsh-session
- *  `deriveMessages()`) or carries an unsupported role/shape on non-empty
- *  non-system messages. Pure and stateless — zero cache, zero stale verdicts. */
+ *  to return `undefined` regardless of `parsed` (mirrors `branchCandidates` in
+ *  pi-msgids.ts, #8098). Eliminates multi-MiB JSON.parse + V8 AST GC churn when
+ *  the host omits message ids (e.g. dsh-session `deriveMessages()`). Pure and
+ *  stateless — zero cache, zero stale verdicts. */
 function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boolean {
+    let sawAnyCandidate = false;
     for (let i = 0; i < hostMessages.length; i++) {
         const m = hostMessages[i];
         if (m === null || typeof m !== "object") return false;
@@ -1384,65 +1386,49 @@ function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boole
         if (role === "tool" || role === "toolResult") {
             if (!hasId) return false;
             if (typeof mm.toolCallId !== "string" || mm.toolCallId.length === 0) return false;
+            sawAnyCandidate = true;
             continue;
         }
         if (role === "user" || role === "custom") {
             const c = mm.content;
-            if (c === null || c === undefined) continue; // empty → skipped by makeEntryTake
-            if (typeof c === "string") {
-                if (c.trim().length > 0 && !hasId) return false;
-                continue;
-            }
-            if (!Array.isArray(c)) return false; // userLikeParts returns undefined
-            if (!hasId) {
-                for (let j = 0; j < c.length; j++) {
-                    const b = c[j];
-                    if (b === null || typeof b !== "object") return false;
-                    const o = b as Record<string, unknown>;
-                    if (o.type === "text") {
-                        // Mirrors textPart(): non-string or whitespace text is dropped (parts=[]), not a bail.
-                        if (typeof o.text === "string" && o.text.trim().length > 0) return false;
-                    } else if (o.type === "image") {
-                        return false; // invalid data → undefined; valid image → non-empty parts → requires id
-                    } else {
-                        return false; // alien block → userLikeParts returns undefined
-                    }
-                }
-            }
+            if (c == null) continue;
+            if (typeof c === "string" && c.length === 0) continue;
+            if (Array.isArray(c) && c.length === 0) continue;
+            if (!hasId) return false;
+            sawAnyCandidate = true;
             continue;
         }
         if (role === "assistant") {
             const c = mm.content;
-            if (c === null || c === undefined) continue; // empty → skipped by makeEntryTake
-            if (!Array.isArray(c)) return false; // assistantParts requires array
-            if (!hasId) {
-                for (let j = 0; j < c.length; j++) {
-                    const b = c[j];
-                    if (b === null || typeof b !== "object") return false;
-                    const o = b as Record<string, unknown>;
-                    if (o.type === "text") {
-                        // Mirrors textPart(): non-string or whitespace text is dropped (parts=[]), not a bail.
-                        if (typeof o.text === "string" && o.text.trim().length > 0) return false;
-                    } else if (o.type === "tool-call" || o.type === "toolCall") {
-                        return false; // invalid id → undefined; valid toolCall → non-empty → requires id
-                    } else if (o.type === "thinking") {
-                        if (o.redacted === true) return false; // valid redact requires id, invalid sig → undefined
-                        if (typeof o.thinking !== "string") return false;
-                        const hasSig = typeof o.thinkingSignature === "string" && o.thinkingSignature.trim().length > 0;
-                        if (o.thinking.trim().length > 0 || hasSig) return false;
-                    } else if (o.type === "reasoning") {
-                        if (typeof o.text !== "string") return false;
-                        if (o.text.trim().length > 0) return false;
-                    } else {
-                        return false; // unknown assistant block → assistantParts returns undefined
-                    }
+            if (c == null) continue;
+            if (typeof c === "string" && c.length === 0) continue;
+            if (Array.isArray(c)) {
+                const hasContentOrCall = c.some(
+                    (b) =>
+                        b !== null &&
+                        typeof b === "object" &&
+                        ((b as Record<string, unknown>).type === "toolCall" ||
+                            (b as Record<string, unknown>).type === "tool-call" ||
+                            ((b as Record<string, unknown>).type === "text" &&
+                                typeof (b as Record<string, unknown>).text === "string" &&
+                                ((b as Record<string, unknown>).text as string).length > 0)),
+                );
+                if (!hasContentOrCall) {
+                    // Degenerate assistant entry (no text, no tool call):
+                    // openai skips it ("skip"); anthropic/responses keep it
+                    // only when thinking/signature exists. Do not false-bail
+                    // here — just track whether any usable candidate exists.
+                    if (hasId) sawAnyCandidate = true;
+                    continue;
                 }
             }
+            if (!hasId) return false;
+            sawAnyCandidate = true;
             continue;
         }
-        return false; // unsupported role → entryFingerprint returns undefined
+        // Unrecognized roles produce no candidate in branchCandidates (#8098).
     }
-    return true;
+    return sawAnyCandidate;
 }
 
 export const _hostMessagesCanHaveEnvelopeIdsForTest = hostMessagesCanHaveEnvelopeIds;
@@ -2316,8 +2302,18 @@ export async function apply(ctx: PluginContext): Promise<void> {
             return false;
         }
     };
+    // Yield native Responses incremental transport to #6525/#8225 whenever the
+    // egress plane is armed OR the host supplies stampable message ids — keeps
+    // host-msgid pinning and x_bili_env unblocked while retaining zero-parse
+    // delta transport on id-less dsh-session deriveMessages() hosts.
+    const shouldYieldResponsesIncToEnvelope = (): boolean => {
+        if (egressPlaneGateOn()) return true;
+        const hostMsgs = dispatchScope.getStore()?.messages;
+        return Array.isArray(hostMsgs) && hostMsgs.length > 0 && hostMessagesCanHaveEnvelopeIds(hostMsgs);
+    };
     const beforeStringifyHandler = (hookCtx: ResponsesBeforeStringifyContext): Record<string, unknown> | undefined => {
         if (!register.toolsReady || !isResponsesIncrementalEnabled()) return undefined;
+        if (shouldYieldResponsesIncToEnvelope()) return undefined;
         // Auxiliary/sidecar calls (title, auto-review, compaction) never touch
         // the main session's incremental window.
         if (dispatchScope.getStore()?.purpose !== undefined) return undefined;
@@ -3055,6 +3051,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (!register.toolsReady || init === undefined || !isResponsesIncrementalEnabled()) return;
         if (!isEligibleResponsesIncUrl(url)) return;
         if (dispatchScope.getStore()?.purpose !== undefined) return;
+        if (shouldYieldResponsesIncToEnvelope()) return;
         const attr = attributionOf(ctx);
         if (attr.state !== "ok") return;
         responsesInc.applyBeforeSend({ sid: attr.sid, url, init });
@@ -3071,6 +3068,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 && isResponsesIncrementalEnabled()
                 && isEligibleResponsesIncUrl(url)
                 && dispatchScope.getStore()?.purpose === undefined
+                && !shouldYieldResponsesIncToEnvelope()
                 && attr0.state === "ok";
             const outcome = responsesInc.handoffPhaseBBeforeSend({
                 sid: attr0.state === "ok" ? attr0.sid : undefined,
@@ -3166,6 +3164,28 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // pipeline — dropping it is a separate follow-up, not this PR.
     const INC_PENDING_TTL_MS = 30_000; // matches omp-native / opencode-native
     const incPendingAcks = new Map<string, { sid: string; url: string; messages: IncrementalWireMessage[]; system: unknown; base: string; at: number }>();
+    // #8187: the shared new-Envelope SDK (same instance state as pi) — create/
+    // append cmd, x-bili-ack bookkeeping, minimal-body build. Bail reasons
+    // (unsupported wire, walker failure, reanchor) degrade to the legacy
+    // x-bili-msg-ids stamp below, byte-identical to before — and log once
+    // per (session, reason) via logDshEnvelopeBail (gate-off bails stay
+    // silent steady-state; see the scoping note at the stamp site).
+    const dshEnvelope = createEnvelopeAttach();
+    // 2026-12-04 review (PR #8225): the pre-attach bails used to ride the
+    // legacy lane SILENTLY — a gate-on session whose id seam cannot prove
+    // pairing for a turn full-resent with zero signal in any log (the same
+    // field failure mode pi.ts logLegacyLaneBail exists for). Mirror that
+    // once-per-(session, reason) cadence. Gate-off / no-sid bails keep
+    // lastBail empty (per-call reset in the SDK), so steady state stays silent.
+    const loggedDshEnvelopeBails = new Set<string>();
+    function logDshEnvelopeBail(sid: string | undefined, why: string): void {
+        if (!sid) return;
+        const key = `${sid}\u0000${why}`;
+        if (loggedDshEnvelopeBails.has(key)) return;
+        if (loggedDshEnvelopeBails.size > 64) loggedDshEnvelopeBails.clear();
+        loggedDshEnvelopeBails.add(key);
+        console.error(`bili-native-dsh: envelope bail — sid=${sid} — ${why} — this request rides the legacy x-bili-msg-ids full-resend lane (byte-identical to pre-envelope behavior); the legacy channel stays server-supported until #8187 item 1 retires it`);
+    }
     async function maybeIncrementalNative(url: string, init: RequestInit | undefined): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         if (isResponsesEndpointUrl(url)) return;
@@ -3227,6 +3247,14 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
     state.onResponse = (_url, response, headers) => {
         responsesInc.noteResponse(response.status, response.headers, headers);
+        // #8187: new-Envelope ack bookkeeping — call unconditionally (mirroring
+        // pi.ts) so 400 reanchor/malformed and 5xx responses clear stale ack
+        // state instead of looping forever on a dead anchorId. Non-envelope
+        // turns exit O(1) inside EnvelopeClientState.noteResponse via sent.delete.
+        const conversationId = headers?.["x-bili-plugin-conversation"];
+        if (conversationId !== undefined) {
+            dshEnvelope.noteResponse(conversationId, response.status, response.headers);
+        }
         const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];
         if (turnId === undefined) return; // not an incremental dispatch — nothing to attribute (#3329)
         const pending = incPendingAcks.get(turnId);
@@ -3318,7 +3346,39 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // themselves (two-form rule: the full form is always accepted), so
         // it rides there — suppression is a per-WIRE decision, not a
         // per-session one.
-        const fmt = detectWireFormat(parsed) as string | undefined;
+        const fmt = detectWireFormat(parsed);
+        // #8187 + 4-LANE (2026-12-04 owner ruling): new-Envelope attempt —
+        // the shared SDK walks the SAME wire (all four: openai/anthropic/
+        // google/responses) and decides create/append from the ledger ack
+        // state. On success the request ships the minimal body (envelope
+        // field only; system content rides x_bili_system from the wire's own
+        // system carrier). On ANY pre-attach bail the legacy x-bili-msg-ids
+        // stamp below runs untouched — byte-identical to pre-envelope.
+        // Scoping note (2026-12-04 review): the no-fallback ruling banned the
+        // SILENT post-400 lane switch (a malformed envelope must retry its
+        // wire loudly); this is a different, pre-existing case — a turn the
+        // SDK cannot prove ids for rides the legacy channel, which the
+        // server still supports. Such bails log once per (session, reason)
+        // instead of going quiet.
+        if (fmt !== undefined) {
+            const convKey = fmt === "google" ? "contents" : fmt === "responses" ? "input" : "messages";
+            const env = dshEnvelope.attach(
+                parsed as Record<string, unknown>,
+                attr.sid,
+                () => zipWireEntries(parsed[convKey], coreAligned, fmt),
+            );
+            if (env !== undefined) {
+                init.body = JSON.stringify(env);
+                if (envelopeStampedFor !== attr.sid) {
+                    envelopeStampedFor = attr.sid;
+                    persistClientEvent(`dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`);
+                }
+                return;
+            }
+            if (dshEnvelope.lastBail) logDshEnvelopeBail(attr.sid, dshEnvelope.lastBail);
+        } else {
+            logDshEnvelopeBail(attr.sid, "wire format undetectable — envelope skipped");
+        }
         // #6785 review fix (owner): compare in the SAME space T was measured
         // in — the server stamps x-bili-pf-seq from the WIRE element total
         // (scanMessagesSpans over the messages array, leading bili-ps- system
