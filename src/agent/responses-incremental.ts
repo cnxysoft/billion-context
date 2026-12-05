@@ -960,7 +960,7 @@ export class ResponsesIncrementalClient {
             }
         }
         const inputSnaps = stagedSeed?.inputSnaps;
-        if (inputSnaps !== undefined || (localPrefixCharLen !== undefined && localFullHash !== undefined)) {
+        if (inputSnaps !== undefined || (localPrefixCharLen !== undefined && localFullHash !== undefined) || acked !== undefined) {
             const turnId = `rinc_${randomUUID()}`;
             headers.set(RESPONSES_INC_TURN_HEADER, turnId);
             init.headers = headers;
@@ -1012,9 +1012,10 @@ export class ResponsesIncrementalClient {
         const ackCount = ackCountRaw ? Number(ackCountRaw) : NaN;
         if (!ackHash || !Number.isInteger(ackCount) || ackCount <= 0) {
             // Server returned 200 without ack (e.g. cache evicted on echoReplaced /
-            // compaction / overflowRefold / early hold). Clear stale client ack so
-            // Turn N+1 cleanly re-seeds instead of wasting a guaranteed 409!
-            if (isDeltaTurn) this.ackedBySid.delete(pending.sid);
+            // compaction / overflowRefold / early hold, or host stamped biliMsgIds
+            // on a full turn). Clear any stale client ack so Turn N+1 cleanly
+            // re-seeds instead of wasting a guaranteed 409 or overriding biliMsgIds!
+            this.ackedBySid.delete(pending.sid);
             this.ensureSweepTimer();
             return;
         }
@@ -1026,6 +1027,7 @@ export class ResponsesIncrementalClient {
                 : undefined;
             const hasBytes = pending.localPrefixCharLen !== undefined && pending.localFullHash !== undefined;
             if (validSnaps === undefined && !hasBytes) {
+                this.ackedBySid.delete(pending.sid);
                 this.ensureSweepTimer();
                 return;
             }

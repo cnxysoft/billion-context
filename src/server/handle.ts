@@ -815,6 +815,10 @@ async function handleRequest(
             sendResponsesIncResync("ineligible");
             return;
         }
+        if (egressPlaneGateOn()) {
+            sendResponsesIncResync("egress-plane");
+            return;
+        }
         const convHint = pluginConversationHeader(req.headers);
         const baseCount = Number(responsesIncBaseCountRaw);
         const deltaHit = tryMatchResponsesIncrementalDelta(bodyBuffer, convHint, baseCount, responsesIncBaseHash ?? "");

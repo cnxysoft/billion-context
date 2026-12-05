@@ -669,3 +669,175 @@ test("Direct-send #3304 safety & Phase B bypass protection: restores full body &
         await upstream.close();
     }
 });
+
+test("Responses incremental: coexists with #6525 biliMsgIds and yields cleanly on egressPlane", async () => {
+    const upstream = makeFakeUpstream();
+    const upstreamOrigin = await upstream.start();
+    const proxy = await startServer(makeProxyOptions(upstreamOrigin));
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as AddressInfo).port;
+    const proxyOrigin = `http://127.0.0.1:${proxyPort}`;
+    // Use production defaults (phaseBMinItems=4, phaseAMinBytes=16_384) so
+    // Step 3 proves sub-threshold rewritten full turns also clear stale acks.
+    const client = new ResponsesIncrementalClient();
+    const prevEgress = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
+    try {
+        const rawUrl = `${upstreamOrigin}/v1/responses`;
+        const urlKey = normalizeUpstreamUrlKey(rawUrl);
+        const routedUrl = `${proxyOrigin}/bili/${rawUrl}`;
+
+        // 1. Real dsh-native order: applyBeforeSend runs BEFORE maybeStampEnvelopeMsgIds
+        //    splices biliMsgIds onto init.body. Server must strip biliMsgIds + hop headers
+        //    and withhold x-bili-resp-inc-ack-* so #6525 stays active.
+        const sidPinned = "sess-resp-inc-pinned-ids";
+        const pinnedItems = [
+            { type: "message", role: "user", content: "Pinned turn 1" } as ResponseInputItem,
+            { type: "message", role: "assistant", content: [{ type: "output_text", text: "Reply 1" }] } as ResponseInputItem,
+            { type: "message", role: "user", content: "Pinned turn 2" } as ResponseInputItem,
+        ];
+        const pinnedBaseParams = {
+            model: "gpt-5",
+            instructions: "sys",
+            input: pinnedItems,
+        };
+        const pinnedInit: RequestInit = {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-bili-plugin": "dsh",
+                [PLUGIN_CONVERSATION_HEADER]: sidPinned,
+            },
+            body: JSON.stringify(pinnedBaseParams),
+        };
+        client.applyBeforeSend({ sid: sidPinned, url: rawUrl, init: pinnedInit });
+        // Splice biliMsgIds AFTER applyBeforeSend (mirrors maybeStampEnvelopeMsgIds)
+        const baseBodyStr = pinnedInit.body as string;
+        pinnedInit.body = `${baseBodyStr.slice(0, -1)},"biliMsgIds":["u1","a1","u2"]}`;
+        const respPinned = await fetch(routedUrl, pinnedInit);
+        assert.equal(respPinned.status, 200);
+        await respPinned.json();
+        assert.equal(respPinned.headers.get(RESPONSES_INC_ACK_COUNT_HEADER), null, "server must withhold resp-inc ack when biliMsgIds is stamped");
+        assert.equal((upstream.received[0]!.body as unknown as Record<string, unknown>).biliMsgIds, undefined, "upstream must not see biliMsgIds");
+        for (const h of RESPONSES_INC_CLIENT_HEADERS) {
+            assert.equal(upstream.received[0]!.headers[h], undefined, `upstream must not see ${h}`);
+        }
+        client.noteResponse(respPinned.status, respPinned.headers, outgoingHeadersOf(rawUrl, pinnedInit));
+        assert.equal(client.statsForTest().acked, 0, "client must not enter delta mode when biliMsgIds succeeded");
+
+        // 2. When Turn 1 has NO biliMsgIds (e.g. agentic Responses turn where
+        //    resolveEnvelopeMsgIds bails), server acks delta mode and Turn 2 hits Phase B refs.
+        const sidAgentic = "sess-resp-inc-agentic";
+        const items1 = makeBaseHistory(4); // 9 items (>= phaseBMinItems=4)
+        const params1 = { model: "gpt-5", instructions: "sys", input: items1 };
+        client.planBeforeStringify({ sid: sidAgentic, urlKey, params: params1, canRun: true });
+        const init1: RequestInit = {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-bili-plugin": "dsh",
+                [PLUGIN_CONVERSATION_HEADER]: sidAgentic,
+            },
+            body: JSON.stringify(params1),
+        };
+        client.applyBeforeSend({ sid: sidAgentic, url: rawUrl, init: init1 });
+        const resp1 = await fetch(routedUrl, init1);
+        assert.equal(resp1.status, 200);
+        await resp1.json();
+        assert.ok(resp1.headers.get(RESPONSES_INC_ACK_COUNT_HEADER), "server must issue resp-inc ack when no biliMsgIds/env");
+        client.noteResponse(resp1.status, resp1.headers, outgoingHeadersOf(rawUrl, init1));
+        assert.equal(client.statsForTest().acked, 1);
+
+        // Turn 2: Phase B refs delta hit!
+        const items1Next = [...items1, { type: "message", role: "user", content: "Turn 2 agentic append" } as ResponseInputItem];
+        const params1Next = { model: "gpt-5", instructions: "sys", input: items1Next };
+        const slicedTurn2 = client.planBeforeStringify({ sid: sidAgentic, urlKey, params: params1Next, canRun: true });
+        assert.ok(slicedTurn2, "Turn 2 must slice via Phase B refs");
+        const initTurn2: RequestInit = {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-bili-plugin": "dsh",
+                [PLUGIN_CONVERSATION_HEADER]: sidAgentic,
+            },
+            body: JSON.stringify(slicedTurn2),
+        };
+        assert.equal(client.handoffPhaseBBeforeSend({ sid: sidAgentic, url: rawUrl, init: initTurn2, canStampDelta: true }), "stamped");
+        assert.equal(outgoingHeadersOf(rawUrl, initTurn2)?.[RESPONSES_INC_MODE_HEADER], "refs");
+        const respTurn2 = await fetch(routedUrl, initTurn2);
+        assert.equal(respTurn2.status, 200);
+        await respTurn2.json();
+        assert.equal(respTurn2.headers.get(RESPONSES_INC_ACK_COUNT_HEADER), String(items1Next.length));
+        client.noteResponse(respTurn2.status, respTurn2.headers, outgoingHeadersOf(rawUrl, initTurn2));
+        assert.equal(client.statsForTest().acked, 1);
+
+        // 3. Sub-threshold rewritten full turn (< 4 items AND < 16 KiB) that now stamps
+        //    biliMsgIds (no server ack) MUST still clear stale ackedBySid!
+        assert.equal(client.planBeforeStringify({ sid: sidAgentic, urlKey, params: pinnedBaseParams, canRun: true }), undefined);
+        const initRewritten: RequestInit = {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-bili-plugin": "dsh",
+                [PLUGIN_CONVERSATION_HEADER]: sidAgentic,
+            },
+            body: JSON.stringify(pinnedBaseParams),
+        };
+        client.applyBeforeSend({ sid: sidAgentic, url: rawUrl, init: initRewritten });
+        const rewrittenStr = initRewritten.body as string;
+        initRewritten.body = `${rewrittenStr.slice(0, -1)},"biliMsgIds":["u1","a1","u2"]}`;
+        const respRewritten = await fetch(routedUrl, initRewritten);
+        assert.equal(respRewritten.status, 200);
+        await respRewritten.json();
+        assert.equal(respRewritten.headers.get(RESPONSES_INC_ACK_COUNT_HEADER), null);
+        client.noteResponse(respRewritten.status, respRewritten.headers, outgoingHeadersOf(rawUrl, initRewritten));
+        assert.equal(client.statsForTest().acked, 0, "200 without ack on sub-threshold rewritten full turn must clear stale ackedBySid");
+
+        // 4. Live egressPlane activation: server replies 409 resync (egress-plane) on any delta turn!
+        const initSeed2: RequestInit = {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-bili-plugin": "dsh",
+                [PLUGIN_CONVERSATION_HEADER]: sidAgentic,
+            },
+            body: JSON.stringify(params1),
+        };
+        client.planBeforeStringify({ sid: sidAgentic, urlKey, params: params1, canRun: true });
+        client.applyBeforeSend({ sid: sidAgentic, url: rawUrl, init: initSeed2 });
+        const respSeed2 = await fetch(routedUrl, initSeed2);
+        assert.equal(respSeed2.status, 200);
+        await respSeed2.json();
+        client.noteResponse(respSeed2.status, respSeed2.headers, outgoingHeadersOf(rawUrl, initSeed2));
+        assert.equal(client.statsForTest().acked, 1);
+
+        const items2 = [...items1, { type: "message", role: "user", content: "Turn after egress flip" } as ResponseInputItem];
+        const params2 = { model: "gpt-5", instructions: "sys", input: items2 };
+        const sliced2 = client.planBeforeStringify({ sid: sidAgentic, urlKey, params: params2, canRun: true });
+        assert.ok(sliced2);
+        const initDelta: RequestInit = {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-bili-plugin": "dsh",
+                [PLUGIN_CONVERSATION_HEADER]: sidAgentic,
+            },
+            body: JSON.stringify(sliced2),
+        };
+        assert.equal(client.handoffPhaseBBeforeSend({ sid: sidAgentic, url: rawUrl, init: initDelta, canStampDelta: true }), "stamped");
+
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+        const respEgressResync = await fetch(routedUrl, initDelta);
+        assert.equal(respEgressResync.status, 409, "egressPlaneGateOn() must 409-resync any stale delta turn");
+        assert.equal(respEgressResync.headers.get(RESPONSES_INC_RESYNC_HEADER), "1");
+        const resyncBody = await respEgressResync.json() as { reason?: string };
+        assert.equal(resyncBody.reason, "egress-plane");
+    } finally {
+        if (prevEgress === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgress;
+        client.clear();
+        await closeServer(proxy);
+        await upstream.close();
+    }
+});

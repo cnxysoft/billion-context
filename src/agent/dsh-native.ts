@@ -2302,15 +2302,19 @@ export async function apply(ctx: PluginContext): Promise<void> {
             return false;
         }
     };
-    // Yield native Responses incremental transport to #6525/#8225 whenever the
-    // egress plane is armed OR the host supplies stampable message ids — keeps
-    // host-msgid pinning and x_bili_env unblocked while retaining zero-parse
-    // delta transport on id-less dsh-session deriveMessages() hosts.
-    const shouldYieldResponsesIncToEnvelope = (): boolean => {
-        if (egressPlaneGateOn()) return true;
-        const hostMsgs = dispatchScope.getStore()?.messages;
-        return Array.isArray(hostMsgs) && hostMsgs.length > 0 && hostMessagesCanHaveEnvelopeIds(hostMsgs);
-    };
+    // Yield native Responses incremental transport whenever the egress plane
+    // (#8225 x_bili_env) is armed. When egress plane is off, do NOT pre-emptively
+    // yield on hostMessagesCanHaveEnvelopeIds(): newer dsh-session messages carry
+    // `.id` even on agentic Responses turns where resolveEnvelopeMsgIds() bails
+    // (reasoning / tool_call items split one host message into multiple wire items),
+    // which disabled delta transport AND forced full multi-MiB JSON.parse every
+    // turn while stamping nothing. Instead, let the server's `respIncCapOn` gate
+    // (`!egressPlaneGateOn() && env === undefined && incomingMsgIds === undefined`)
+    // arbitrate: if Turn 1 stamps `biliMsgIds`, the server withholds
+    // `x-bili-resp-inc-ack-*` so Turn 2+ keeps stamping `biliMsgIds`; if Turn 1
+    // cannot stamp `biliMsgIds`, the server acks delta mode and Turn 2+ slices
+    // zero-parse deltas without touching `maybeStampEnvelopeMsgIds`.
+    const shouldYieldResponsesIncToEnvelope = (): boolean => egressPlaneGateOn();
     const beforeStringifyHandler = (hookCtx: ResponsesBeforeStringifyContext): Record<string, unknown> | undefined => {
         if (!register.toolsReady || !isResponsesIncrementalEnabled()) return undefined;
         if (shouldYieldResponsesIncToEnvelope()) return undefined;
