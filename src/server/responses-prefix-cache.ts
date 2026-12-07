@@ -5,11 +5,10 @@ import { markerArtifactCount, stripRawStage, type RawStripCounts } from "../mark
 import type { Stage0PrefixPinCache } from "../snapshot/stage0.js";
 import type { IncomingImageCandidate } from "../image-restore.js";
 import { estimateResponsesInputArrayTokens } from "../preflight.js";
+import { responsesCacheMaxEntries, responsesCacheTtlMs } from "../agent/responses-incremental.js";
 
 type ResponseLayoutSlot = ResponsesProjection["layout"][number];
 
-const CACHE_TTL_MS = 1_800_000; // 30 min (matches activeResponsesHints)
-const MAX_CACHE_ENTRIES = 4;
 const SAMPLE_BYTES = 32;
 const SENTINEL_USER_TEXT = "__bili_responses_prefix_sentinel_v1__";
 const SENTINEL_USER_ITEM: ResponseInputItem = {
@@ -846,7 +845,8 @@ function storeEntry(entry: ResponsesPrefixEntry): void {
         clearTimeout(cacheEntries[existingIdx]!.timer);
         cacheEntries.splice(existingIdx, 1);
     }
-    while (cacheEntries.length >= MAX_CACHE_ENTRIES) {
+    const maxEntries = responsesCacheMaxEntries();
+    while (cacheEntries.length >= maxEntries) {
         const evicted = cacheEntries.shift()!;
         clearTimeout(evicted.timer);
     }
@@ -857,7 +857,7 @@ function armTimer(sessionId: string, entryRef: { current?: ResponsesPrefixEntry 
     const timer = setTimeout(() => {
         const idx = cacheEntries.findIndex((e) => e === entryRef.current);
         if (idx !== -1) cacheEntries.splice(idx, 1);
-    }, CACHE_TTL_MS);
+    }, responsesCacheTtlMs());
     timer.unref?.();
     return timer;
 }

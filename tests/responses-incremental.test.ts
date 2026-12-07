@@ -7,7 +7,12 @@ import type { AddressInfo } from "node:net";
 import { defaultConfig } from "acp-kernel";
 import type { ResponseInputItem, ResponsesRequestBody } from "acp-kernel/wire";
 import {
+    DEFAULT_RESPONSES_CACHE_MAX_ENTRIES,
+    DEFAULT_RESPONSES_CACHE_TTL_MS,
     hasAnyPendingResponsesSlice,
+    MAX_RESPONSES_CACHE_MAX_ENTRIES,
+    MAX_RESPONSES_CACHE_TTL_MS,
+    MIN_RESPONSES_CACHE_TTL_MS,
     normalizeUpstreamUrlKey,
     RESPONSES_INC_ACK_COUNT_HEADER,
     RESPONSES_INC_ACK_HASH_HEADER,
@@ -18,6 +23,8 @@ import {
     RESPONSES_INC_MODE_HEADER,
     RESPONSES_INC_RESYNC_HEADER,
     RESPONSES_INC_TURN_HEADER,
+    responsesCacheMaxEntries,
+    responsesCacheTtlMs,
     ResponsesIncrementalClient,
     restorePendingResponsesSliceByBody,
     streamSha256Utf8,
@@ -839,5 +846,75 @@ test("Responses incremental: coexists with #6525 biliMsgIds and yields cleanly o
         client.clear();
         await closeServer(proxy);
         await upstream.close();
+    }
+});
+
+test("Responses cache TTL (4h default) & max entries (2 default): env parsing, clamping, and aligned LRU caps", () => {
+    const prevTtl = process.env.BILI_RESPONSES_CACHE_TTL_MS;
+    const prevMax = process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES;
+    try {
+        delete process.env.BILI_RESPONSES_CACHE_TTL_MS;
+        delete process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES;
+
+        assert.equal(responsesCacheTtlMs(), DEFAULT_RESPONSES_CACHE_TTL_MS);
+        assert.equal(responsesCacheTtlMs(), 4 * 60 * 60 * 1000);
+        assert.equal(responsesCacheMaxEntries(), DEFAULT_RESPONSES_CACHE_MAX_ENTRIES);
+        assert.equal(responsesCacheMaxEntries(), 2);
+
+        // Valid custom values
+        process.env.BILI_RESPONSES_CACHE_TTL_MS = "7200000";
+        assert.equal(responsesCacheTtlMs(), 7_200_000);
+        process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES = "4";
+        assert.equal(responsesCacheMaxEntries(), 4);
+
+        // Floor & ceiling clamps
+        process.env.BILI_RESPONSES_CACHE_TTL_MS = "100";
+        assert.equal(responsesCacheTtlMs(), MIN_RESPONSES_CACHE_TTL_MS);
+        process.env.BILI_RESPONSES_CACHE_TTL_MS = "9999999999";
+        assert.equal(responsesCacheTtlMs(), MAX_RESPONSES_CACHE_TTL_MS);
+        process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES = "0";
+        assert.equal(responsesCacheMaxEntries(), 1);
+        process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES = "99";
+        assert.equal(responsesCacheMaxEntries(), MAX_RESPONSES_CACHE_MAX_ENTRIES);
+
+        // Invalid values fall back safely to defaults
+        for (const bad of ["", "abc", "-5000", "12.5", "100ms", "999999999999999999999"]) {
+            process.env.BILI_RESPONSES_CACHE_TTL_MS = bad;
+            assert.equal(responsesCacheTtlMs(), DEFAULT_RESPONSES_CACHE_TTL_MS, `bad TTL ${bad}`);
+            process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES = bad;
+            assert.equal(responsesCacheMaxEntries(), DEFAULT_RESPONSES_CACHE_MAX_ENTRIES, `bad max ${bad}`);
+        }
+
+        // Client ackedBySid LRU respects default cap of 2 and dynamic override of 3
+        delete process.env.BILI_RESPONSES_CACHE_TTL_MS;
+        delete process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES;
+        const client = new ResponsesIncrementalClient({ phaseBMinItems: 2, phaseAMinBytes: 64 });
+        const url = "https://api.example.com/v1/responses";
+        const urlKey = normalizeUpstreamUrlKey(url);
+        const seedOne = (sid: string) => {
+            const items = makeBaseHistory(2);
+            const params = { model: "gpt-5", instructions: "sys", input: items };
+            client.planBeforeStringify({ sid, urlKey, params, canRun: true });
+            const init: RequestInit = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(params) };
+            client.applyBeforeSend({ sid, url, init });
+            client.noteResponse(200, new Headers({
+                [RESPONSES_INC_ACK_COUNT_HEADER]: String(items.length),
+                [RESPONSES_INC_ACK_HASH_HEADER]: `hash-${sid}`,
+            }), outgoingHeadersOf(url, init));
+        };
+        seedOne("s1");
+        seedOne("s2");
+        assert.equal(client.statsForTest().acked, 2);
+        seedOne("s3");
+        assert.equal(client.statsForTest().acked, 2, "default LRU cap must stay at 2");
+        process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES = "3";
+        seedOne("s4");
+        assert.equal(client.statsForTest().acked, 3, "overridden LRU cap of 3 must retain 3 acked sessions");
+        client.clear();
+    } finally {
+        if (prevTtl === undefined) delete process.env.BILI_RESPONSES_CACHE_TTL_MS;
+        else process.env.BILI_RESPONSES_CACHE_TTL_MS = prevTtl;
+        if (prevMax === undefined) delete process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES;
+        else process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES = prevMax;
     }
 });

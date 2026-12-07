@@ -58,12 +58,11 @@ import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, 
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrementalResponsesPrefixEntry, evictResponsesPrefixEntry, isLiveResponsesPrefixEntry, ResponsesIncResyncError, seedResponsesPrefixCache, type ResponsesPrefixEntry, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
-import { RESPONSES_INC_ACK_BYTES_HEADER, RESPONSES_INC_ACK_COUNT_HEADER, RESPONSES_INC_ACK_HASH_HEADER, RESPONSES_INC_CAP_HEADER, isResponsesIncrementalEnabled } from "../agent/responses-incremental.js";
+import { RESPONSES_INC_ACK_BYTES_HEADER, RESPONSES_INC_ACK_COUNT_HEADER, RESPONSES_INC_ACK_HASH_HEADER, RESPONSES_INC_CAP_HEADER, isResponsesIncrementalEnabled, responsesCacheTtlMs } from "../agent/responses-incremental.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
-const ACTIVE_HINTS_TTL_MS = 1_800_000;
 let activeResponsesHints: {
     sessionId: string;
     hints: (CanonicalBaseHint | undefined)[];
@@ -74,7 +73,7 @@ function setActiveResponsesHints(sessionId: string, hints: (CanonicalBaseHint | 
     if (activeResponsesHints !== null) clearTimeout(activeResponsesHints.timer);
     const timer = setTimeout(() => {
         if (activeResponsesHints?.hints === hints) activeResponsesHints = null;
-    }, ACTIVE_HINTS_TTL_MS);
+    }, responsesCacheTtlMs());
     timer.unref?.();
     activeResponsesHints = { sessionId, hints, timer };
 }

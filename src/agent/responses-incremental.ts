@@ -49,12 +49,31 @@ export function isResponsesIncrementalEnabled(): boolean {
     return true;
 }
 
+export const DEFAULT_RESPONSES_CACHE_TTL_MS = 14_400_000; // 4 hours (aligned across server prefix cache, client ack, and active hints)
+export const MIN_RESPONSES_CACHE_TTL_MS = 60_000; // 1 minute floor
+export const MAX_RESPONSES_CACHE_TTL_MS = 86_400_000; // 24 hours ceiling (safe below 32-bit setTimeout cap)
+export const DEFAULT_RESPONSES_CACHE_MAX_ENTRIES = 2; // 1 hot main session + 1 aux session
+export const MAX_RESPONSES_CACHE_MAX_ENTRIES = 16;
+
+export function responsesCacheTtlMs(): number {
+    const raw = (process.env.BILI_RESPONSES_CACHE_TTL_MS ?? "").trim();
+    if (!/^\d+$/.test(raw)) return DEFAULT_RESPONSES_CACHE_TTL_MS;
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) return DEFAULT_RESPONSES_CACHE_TTL_MS;
+    return Math.min(MAX_RESPONSES_CACHE_TTL_MS, Math.max(MIN_RESPONSES_CACHE_TTL_MS, n));
+}
+
+export function responsesCacheMaxEntries(): number {
+    const raw = (process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES ?? "").trim();
+    if (!/^\d+$/.test(raw)) return DEFAULT_RESPONSES_CACHE_MAX_ENTRIES;
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) return DEFAULT_RESPONSES_CACHE_MAX_ENTRIES;
+    return Math.min(MAX_RESPONSES_CACHE_MAX_ENTRIES, Math.max(1, n));
+}
+
 const STREAM_HASH_CHUNK_CHARS = 65_536;
-const ACK_TTL_MS = 1_800_000; // 30 min (matches server responses-prefix-cache TTL)
 const INFLIGHT_TTL_MS = 30_000;
 const PENDING_ORIGINAL_TTL_MS = 120_000;
-const SWEEP_INTERVAL_MS = 30_000;
-const MAX_ACK_SESSIONS = 2;
 const MAX_PENDING_TURNS = 32;
 const MAX_PENDING_STAGED = 16;
 const DEFAULT_PHASE_A_MIN_BYTES = 16_384;
@@ -566,7 +585,8 @@ export class ResponsesIncrementalClient {
     private readonly pendingTurns = new Map<string, PendingTurn>();
     private readonly pendingDelta = new Map<string, PendingBeforeStringifyDelta>();
     private readonly pendingSeedBySid = new Map<string, PendingBeforeStringifySeed>();
-    private sweepTimer: ReturnType<typeof setInterval> | undefined;
+    private sweepTimer: ReturnType<typeof setTimeout> | undefined;
+    private sweepTimerDueAt = 0;
     private readonly phaseAMinBytes: number;
     private readonly phaseBMinItems: number;
 
@@ -581,27 +601,60 @@ export class ResponsesIncrementalClient {
     }
 
     private ensureSweepTimer(): void {
-        const hasAny =
-            this.ackedBySid.size > 0 ||
-            this.inFlightBySid.size > 0 ||
-            this.pendingTurns.size > 0 ||
-            this.pendingDelta.size > 0 ||
-            this.pendingSeedBySid.size > 0;
-        if (hasAny) {
-            if (this.sweepTimer === undefined) {
-                this.sweepTimer = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS);
-                this.sweepTimer.unref?.();
-            }
-        } else if (this.sweepTimer !== undefined) {
-            clearInterval(this.sweepTimer);
-            this.sweepTimer = undefined;
+        const ackTtlMs = responsesCacheTtlMs();
+        let nextDueAt = Infinity;
+        for (const v of this.ackedBySid.values()) {
+            const due = v.at + ackTtlMs;
+            if (due < nextDueAt) nextDueAt = due;
         }
+        for (const v of this.inFlightBySid.values()) {
+            const due = v.at + INFLIGHT_TTL_MS;
+            if (due < nextDueAt) nextDueAt = due;
+        }
+        for (const v of this.pendingTurns.values()) {
+            const due = v.at + PENDING_ORIGINAL_TTL_MS;
+            if (due < nextDueAt) nextDueAt = due;
+        }
+        for (const v of this.pendingDelta.values()) {
+            const due = v.at + INFLIGHT_TTL_MS;
+            if (due < nextDueAt) nextDueAt = due;
+        }
+        for (const v of this.pendingSeedBySid.values()) {
+            const due = v.at + INFLIGHT_TTL_MS;
+            if (due < nextDueAt) nextDueAt = due;
+        }
+        if (!Number.isFinite(nextDueAt)) {
+            if (this.sweepTimer !== undefined) {
+                clearTimeout(this.sweepTimer);
+                this.sweepTimer = undefined;
+                this.sweepTimerDueAt = 0;
+            }
+            return;
+        }
+        // Keep existing one-shot timer if already aligned within 500ms; otherwise
+        // re-arm for the exact earliest deadline so long idle acks cause ZERO
+        // periodic wakeups on mobile.
+        if (this.sweepTimer !== undefined && Math.abs(this.sweepTimerDueAt - nextDueAt) <= 500) {
+            return;
+        }
+        if (this.sweepTimer !== undefined) {
+            clearTimeout(this.sweepTimer);
+        }
+        const delayMs = Math.min(MAX_RESPONSES_CACHE_TTL_MS, Math.max(50, nextDueAt - Date.now()));
+        this.sweepTimerDueAt = nextDueAt;
+        this.sweepTimer = setTimeout(() => {
+            this.sweepTimer = undefined;
+            this.sweepTimerDueAt = 0;
+            this.sweep();
+        }, delayMs);
+        this.sweepTimer.unref?.();
     }
 
     private sweep(): void {
         const now = Date.now();
+        const ackTtlMs = responsesCacheTtlMs();
         for (const [k, v] of this.ackedBySid) {
-            if (now - v.at >= ACK_TTL_MS) this.ackedBySid.delete(k);
+            if (now - v.at >= ackTtlMs) this.ackedBySid.delete(k);
         }
         for (const [k, v] of this.inFlightBySid) {
             if (now - v.at >= INFLIGHT_TTL_MS) this.inFlightBySid.delete(k);
@@ -620,9 +673,10 @@ export class ResponsesIncrementalClient {
     }
 
     private setAcked(state: AckedResponsesState): void {
+        const maxAckSessions = responsesCacheMaxEntries();
         this.ackedBySid.delete(state.sid);
         this.ackedBySid.set(state.sid, state);
-        while (this.ackedBySid.size > MAX_ACK_SESSIONS) {
+        while (this.ackedBySid.size > maxAckSessions) {
             const oldest = this.ackedBySid.keys().next().value;
             if (oldest !== undefined) this.ackedBySid.delete(oldest);
             else break;
