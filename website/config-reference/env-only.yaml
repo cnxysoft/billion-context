@@ -678,3 +678,66 @@ entries:
     desc_en: "Override the path of the bundled model registry snapshot (the models.dev snapshot read at runtime since #8131/KDD#26 — it is no longer inlined into every entry bundle). Unset: resolved relative to the importing entry at dist/registry-snapshot.json or dist/agent/../registry-snapshot.json. Missing/unreadable file degrades to an empty bundled snapshot (same discipline as lazy zod/jimp) — the live registry sources still apply."
     desc_zh: "内置模型快照文件的路径覆盖（#8131/KDD#26 起快照在运行时读盘、不再内联进每个入口 bundle）。缺省：按导入方入口深度解析 dist/registry-snapshot.json（dist/agent/* 入口取其上一级）。文件缺失/不可读时降级为空内置快照（同 zod/jimp 纪律），实时 registry 来源不受影响。"
     desc_ja: "バンドル済みモデルレジストリスナップショットのファイルパスのオーバーライド（#8131/KDD#26 以降、スナップショットは起動時にディスクから読み込み、エントリー bundle へのインライン展開は廃止）。未設定時: 読み込む側のエントリーの深さに応じて dist/registry-snapshot.json（dist/agent/* エントリは 1 階層上）を解決。ファイル欠落/読み込み不能時は空のスナップショットにデグレード（zod/jimp と同じ規律）— ライブレジストリソースは引き続き有効。"
+  - key: BILI_BOOT_WARM_HOT
+    type: boolean-ish
+    default: "on"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Set 0 to disable the post-listen background warm of the most-recently persisted session (otherwise scheduled 200 ms after listen and run only while no request is in flight)."
+    desc_zh: "设为 0 关闭监听后对最近持久会话的后台预热（否则在 listen 后 200ms 调度，且仅在没有请求在途时执行）。"
+    desc_ja: "0 に設定すると、listen 後に最も最近の永続セッションをバックグラウンドでウォームする処理を無効にします（通常は listen の 200 ms 後にスケジュールされ、リクエストが処理中でない場合にのみ実行されます）。"
+  - key: BILI_RESPONSES_PREFIX_CACHE
+    type: boolean-ish
+    default: "on"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Set 0 to disable the Responses-lane prefix cache (and the incremental resend lane that depends on it)."
+    desc_zh: "设为 0 关闭 Responses 车道的 prefix cache（以及依赖它的增量重发车道）。"
+    desc_ja: "0 に設定すると Responses レーンのプレフィックスキャッシュ（およびそれに依存する増分再送レーン）を無効にします。"
+  - key: BILI_RESPONSES_INCREMENTAL
+    type: boolean-ish
+    default: "on"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Set 0 to disable the delta-only incremental resend lane while keeping the prefix cache; either this or BILI_RESPONSES_PREFIX_CACHE set to 0 disables the lane."
+    desc_zh: "设为 0 只关闭只发增量的增量重发车道、保留 prefix cache；本变量或 BILI_RESPONSES_PREFIX_CACHE 任一为 0 即关闭该车道。"
+    desc_ja: "0 に設定すると、プレフィックスキャッシュを残したまま差分のみを送る増分再送レーンを無効にします。本変数または BILI_RESPONSES_PREFIX_CACHE のいずれかが 0 ならレーンは無効になります。"
+  - key: BILI_RESPONSES_CACHE_TTL_MS
+    type: integer
+    default: "14400000 (4 h; clamp 60000..86400000)"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "TTL in milliseconds for Responses-lane incremental cache entries. Default 14400000 (4 h); values are clamped to 60000..86400000 and a non-numeric value falls back to the default."
+    desc_zh: "Responses 车道增量缓存条目的 TTL（毫秒）。默认 14400000（4 小时）；取值被 clamp 到 60000..86400000，非数值回落到默认值。"
+    desc_ja: "Responses レーンの増分キャッシュエントリの TTL（ミリ秒）。既定は 14400000（4 時間）。値は 60000..86400000 にクランプされ、数値でない場合は既定値にフォールバックします。"
+  - key: BILI_RESPONSES_CACHE_MAX_ENTRIES
+    type: integer
+    default: "2 (clamp 1..16)"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Maximum live Responses-lane incremental cache entries (default 2: one main and one auxiliary session), clamped to 1..16."
+    desc_zh: "Responses 车道增量缓存的最大存活条目数（默认 2：一个主会话加一个辅助会话），clamp 到 1..16。"
+    desc_ja: "Responses レーンの増分キャッシュの最大有効エントリ数（既定は 2：メイン 1 つと補助 1 つ）。1..16 にクランプされます。"
+  - key: BILI_WATCHER_HEARTBEAT_GRACE_MS
+    type: integer
+    default: "15000 (win32) / 90000 (other platforms)"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "How long a heartbeat-opted owner may stay silent before the watchdog counts it dead even though its pid still exists (Windows pid reuse). Default 15000 ms on win32 and 90000 ms elsewhere; values below 1000 are ignored."
+    desc_zh: "心跳型 owner 静默多久后看门狗判定其已死，即使 pid 仍然存在（Windows 会复用 pid）。默认 win32 15000 毫秒、其他平台 90000 毫秒；小于 1000 的取值被忽略。"
+    desc_ja: "ハートビートを採用したオーナーが、pid がまだ存在していても（Windows の pid 再利用）ウォッチドッグに死亡と判定されるまでの無音時間。既定は win32 で 15000 ms、それ以外のプラットフォームで 90000 ms。1000 未満の値は無視されます。"
+  - key: ACP_REASONING_KEEP
+    type: string
+    default: "unset"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Responses API only: set none to drop all reasoning items. By default reasoning is routed through the compression pipeline and hidden once its turn is summarized, keeping the Codex prompt-cache prefix bounded."
+    desc_zh: "仅 Responses API：设为 none 丢弃全部 reasoning 项。默认让 reasoning 走压缩管道，其轮次被摘要后自动隐藏，从而让 Codex 的 prompt-cache 前缀保持有界。"
+    desc_ja: "Responses API のみ: none に設定すると、すべての推論アイテムを破棄します。既定では推論は圧縮パイプラインを通過し、そのターンが要約されると自動的に隠されるため、Codex のプロンプトキャッシュプレフィックスは有界に保たれます。"

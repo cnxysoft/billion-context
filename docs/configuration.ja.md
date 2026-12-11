@@ -472,6 +472,13 @@
 | `BILI_PLUGIN_BYPASS` | string | auto (unset = the inbound header decides) | — | x-bili-plugin-bypass パススルー判定のオペレーターオーバーライド（#6220）、リクエストごとに読み取り（再起動不要）。3 状態：未設定（または auto）= 現状 — 受信ヘッダーがリクエストごとに判定（legacy opencode-acp セッションはバイパス、その他はフルパイプライン）；1/on/true = 強制バイパス — すべての受信リクエストをそのまま転送（ツール注入なし、nudge なし、セッションバインドなし）；0/off/false = 常にバイパスしない — 受信 x-bili-plugin-bypass ヘッダーをすべて無視し、legacy opencode-acp セッションもフルパイプラインを通過。識別できない値は auto（= 現状）として扱われます。#6220 の owner 承認デザインにより環境変数のみ（ヘッダーはホストがスタンプするワイヤー契約であり、オーバーライドはプロセス単位のオペレーター姿勢であり、ルート単位の設定フィールドではない）。 |
 | `BILI_SESSION_CONTENT_STORE_PIN` | 1/true | unset (fold after save) | — | 各セッションの CCR コンテンツストア（{byRef}/{byHash} の原文）を、保存完了後に折りたたむ代わりにメモリにレジデントのまま保持します（#4788 フェーズ 2、ディスカッション #3916-E）。ストアは初回アクセス時に統一 ccr ミラーまたは .content-store.json サイドカーから再マテリアライズされます。未設定、0/false、その他の値 = 折りたたみ（デフォルト）。設計上、環境変数のみ。 |
 | `BILI_REGISTRY_SNAPSHOT` | string | shipped dist/registry-snapshot.json | — | バンドル済みモデルレジストリスナップショットのファイルパスのオーバーライド（#8131/KDD#26 以降、スナップショットは起動時にディスクから読み込み、エントリー bundle へのインライン展開は廃止）。未設定時: 読み込む側のエントリーの深さに応じて dist/registry-snapshot.json（dist/agent/* エントリは 1 階層上）を解決。ファイル欠落/読み込み不能時は空のスナップショットにデグレード（zod/jimp と同じ規律）— ライブレジストリソースは引き続き有効。 |
+| `BILI_BOOT_WARM_HOT` | boolean-ish | on | — | 0 に設定すると、listen 後に最も最近の永続セッションをバックグラウンドでウォームする処理を無効にします（通常は listen の 200 ms 後にスケジュールされ、リクエストが処理中でない場合にのみ実行されます）。 |
+| `BILI_RESPONSES_PREFIX_CACHE` | boolean-ish | on | — | 0 に設定すると Responses レーンのプレフィックスキャッシュ（およびそれに依存する増分再送レーン）を無効にします。 |
+| `BILI_RESPONSES_INCREMENTAL` | boolean-ish | on | — | 0 に設定すると、プレフィックスキャッシュを残したまま差分のみを送る増分再送レーンを無効にします。本変数または BILI_RESPONSES_PREFIX_CACHE のいずれかが 0 ならレーンは無効になります。 |
+| `BILI_RESPONSES_CACHE_TTL_MS` | integer | 14400000 (4 h; clamp 60000..86400000) | — | Responses レーンの増分キャッシュエントリの TTL（ミリ秒）。既定は 14400000（4 時間）。値は 60000..86400000 にクランプされ、数値でない場合は既定値にフォールバックします。 |
+| `BILI_RESPONSES_CACHE_MAX_ENTRIES` | integer | 2 (clamp 1..16) | — | Responses レーンの増分キャッシュの最大有効エントリ数（既定は 2：メイン 1 つと補助 1 つ）。1..16 にクランプされます。 |
+| `BILI_WATCHER_HEARTBEAT_GRACE_MS` | integer | 15000 (win32) / 90000 (other platforms) | — | ハートビートを採用したオーナーが、pid がまだ存在していても（Windows の pid 再利用）ウォッチドッグに死亡と判定されるまでの無音時間。既定は win32 で 15000 ms、それ以外のプラットフォームで 90000 ms。1000 未満の値は無視されます。 |
+| `ACP_REASONING_KEEP` | string | unset | — | Responses API のみ: none に設定すると、すべての推論アイテムを破棄します。既定では推論は圧縮パイプラインを通過し、そのターンが要約されると自動的に隠されるため、Codex のプロンプトキャッシュプレフィックスは有界に保たれます。 |
 
 <!-- /bili:gen -->
 

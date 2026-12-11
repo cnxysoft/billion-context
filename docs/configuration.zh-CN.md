@@ -475,6 +475,13 @@
 | `BILI_PLUGIN_BYPASS` | string | auto (unset = the inbound header decides) | — | x-bili-plugin-bypass 透传判定的运维覆盖开关（#6220），逐请求读取（无需重启）。三态：未设置（或 auto）= 现状——由入站头逐请求决定（legacy opencode-acp 会话绕过，其余走完整管线）；1/on/true = 强制 bypass——所有入站请求原样透传（不注入工具、不注入 nudge、不绑定会话）；0/off/false = 永不 bypass——忽略任何入站 x-bili-plugin-bypass 头，即使 legacy opencode-acp 会话也走完整管线。无法识别的取值按 auto 处理（= 现状）。按 #6220 owner 拍板仅环境变量（该头是宿主盖戳的线路契约，覆盖是逐进程运维姿态，而非逐路由配置项）。 |
 | `BILI_SESSION_CONTENT_STORE_PIN` | 1/true | unset (fold after save) | — | 让每个会话的 CCR 内容存储（{byRef}/{byHash} 原文）常驻内存，而不是在落盘后折叠掉（#4788 二期，讨论 #3916-E）；存储会在首次触及时从统一 ccr 镜像或 .content-store.json 侧车重新物化。未设置、0/false 或其他值 = 折叠（默认）。设计上仅环境变量。 |
 | `BILI_REGISTRY_SNAPSHOT` | string | shipped dist/registry-snapshot.json | — | 内置模型快照文件的路径覆盖（#8131/KDD#26 起快照在运行时读盘、不再内联进每个入口 bundle）。缺省：按导入方入口深度解析 dist/registry-snapshot.json（dist/agent/* 入口取其上一级）。文件缺失/不可读时降级为空内置快照（同 zod/jimp 纪律），实时 registry 来源不受影响。 |
+| `BILI_BOOT_WARM_HOT` | boolean-ish | on | — | 设为 0 关闭监听后对最近持久会话的后台预热（否则在 listen 后 200ms 调度，且仅在没有请求在途时执行）。 |
+| `BILI_RESPONSES_PREFIX_CACHE` | boolean-ish | on | — | 设为 0 关闭 Responses 车道的 prefix cache（以及依赖它的增量重发车道）。 |
+| `BILI_RESPONSES_INCREMENTAL` | boolean-ish | on | — | 设为 0 只关闭只发增量的增量重发车道、保留 prefix cache；本变量或 BILI_RESPONSES_PREFIX_CACHE 任一为 0 即关闭该车道。 |
+| `BILI_RESPONSES_CACHE_TTL_MS` | integer | 14400000 (4 h; clamp 60000..86400000) | — | Responses 车道增量缓存条目的 TTL（毫秒）。默认 14400000（4 小时）；取值被 clamp 到 60000..86400000，非数值回落到默认值。 |
+| `BILI_RESPONSES_CACHE_MAX_ENTRIES` | integer | 2 (clamp 1..16) | — | Responses 车道增量缓存的最大存活条目数（默认 2：一个主会话加一个辅助会话），clamp 到 1..16。 |
+| `BILI_WATCHER_HEARTBEAT_GRACE_MS` | integer | 15000 (win32) / 90000 (other platforms) | — | 心跳型 owner 静默多久后看门狗判定其已死，即使 pid 仍然存在（Windows 会复用 pid）。默认 win32 15000 毫秒、其他平台 90000 毫秒；小于 1000 的取值被忽略。 |
+| `ACP_REASONING_KEEP` | string | unset | — | 仅 Responses API：设为 none 丢弃全部 reasoning 项。默认让 reasoning 走压缩管道，其轮次被摘要后自动隐藏，从而让 Codex 的 prompt-cache 前缀保持有界。 |
 
 <!-- /bili:gen -->
 

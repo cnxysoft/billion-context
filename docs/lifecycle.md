@@ -230,6 +230,17 @@
 | `BILI_DSH_CONTEXT_TAB` | dsh.contextTab 的 env 层（#4237）：`=0` 隐藏 DSH 顶栏「上下文」标签页（压缩及其余入口全部不受影响）；其他值强制开并覆盖文件层；缺省按文件层（默认 true）；下次页面加载 / dsh 重启生效 |
 | `BILI_DSH_MAX_TESTED_VERSION` | dsh native lane「高于已测最高版」启动提示的上限（#4545）：从注入包上方最近的 node_modules/@deepseek-ai/dsh/package.json 读运行中的构建，**严格高于**上限才弹一条启动提示，建议先回滚；默认 0.2.0-rc.2（CI e2e 锚点），新版本验证通过后抬高；空串 = 关闭检查；只提示不拦截 |
 
+### 2.10 会话/响应车道预热与缓存（fork 性能调优）
+
+| 变量 | 一句话用途 |
+|------|-----------|
+| `BILI_BOOT_WARM_HOT` | `=0` 关闭 listen 后对最近持久会话的后台预热（默认开；listen 后 200ms 调度，仅在无在途请求时执行） |
+| `BILI_RESPONSES_PREFIX_CACHE` | `=0` 关闭 Responses 车道 prefix cache 及依赖它的增量重发（默认开） |
+| `BILI_RESPONSES_INCREMENTAL` | `=0` 只关增量重发、保留 prefix cache（本变量或前者任一为 0 即关） |
+| `BILI_RESPONSES_CACHE_TTL_MS` | Responses 增量缓存条目 TTL，默认 14400000（4h），clamp 60000..86400000 |
+| `BILI_RESPONSES_CACHE_MAX_ENTRIES` | Responses 增量缓存最大条目数，默认 2（1 主 + 1 aux），clamp 1..16 |
+| `BILI_WATCHER_HEARTBEAT_GRACE_MS` | 心跳型 owner 静默多久判死（默认 win32 15000 / 其他 90000，<1000 忽略；#3544） |
+
 ## 3. 非环境变量的 BILI_* 标识符（勿与上表混淆）
 
 以下共享 `BILI_` 前缀但是代码常量/工具表/错误码，不是环境变量，不在 CI 检查范围：
