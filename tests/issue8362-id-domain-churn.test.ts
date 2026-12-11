@@ -247,6 +247,36 @@ test("negative #8362: id churn alone does not rescue a genuinely compacted view"
     }
 });
 
+test("side-request #8362: a sub-threshold wire does not rescue (the repair pass would noop)", async () => {
+    const rig = await startRig();
+    const conv = "dshc-idchurn-side-request";
+    try {
+        await seedAndFold(rig, conv);
+        await post(rig, conv, [checkpointMessage(), ...seedInput()]);
+        const primed = getSession(conv)!;
+        assert.ok((primed.state.blocks ?? []).some((b) => b.active), "precondition: live fold block");
+        // A side request carries fewer than SIDE_REQUEST_MAX_MSGS (10) messages.
+        // The claim ladder alone would call this id-domain churn (every covered
+        // id is on the wire, only the ids changed), but the repair pass later on
+        // the same turn noops on sub-threshold wires — rescuing here would
+        // deactivate the fold with no reconcile behind it, so the guard must
+        // decline and the destructive rebase stays in charge.
+        const wire = [checkpointMessage(), ...seedInput().slice(0, 8)];
+        assert.ok(wire.length < 10, "wire stays below SIDE_REQUEST_MAX_MSGS");
+        await post(rig, conv, wire, reMintedIds("side", wire.length));
+
+        const s = getSession(conv)!;
+        assert.equal(s.metadata.dshIdDomainChurnRescues, undefined, "no rescue on a side request");
+        assert.equal((s.state.blocks ?? []).length, 0, "destructive rebase still runs");
+        const boundary = s.metadata.nativeCompactionBoundary as { pendingRebase?: boolean } | undefined;
+        assert.ok(boundary, "native-compaction boundary recorded");
+        assert.equal(boundary?.pendingRebase, false, "rebase consumed within the same request");
+        assert.ok(conflictEventsOf(s).some((e) => e.kind === "native-compaction"), "classified as native-compaction");
+    } finally {
+        await rig.close();
+    }
+});
+
 test("retired covered ids do not dilute the churn ratio (#8362)", async () => {
     const rig = await startRig();
     const conv = "dshc-idchurn-retired";

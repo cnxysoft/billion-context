@@ -359,7 +359,7 @@ export async function prepareGoogle(
             if (dshGap && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs))) {
                 const missing = dshGap.expected - dshGap.matched;
                 const idChurn = foldMode === "repair" && missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected
-                    ? assessIdDomainChurn(session, msgs, dshGap, sessionId)
+                    ? assessIdDomainChurn(session, msgs, dshGap, sessionId, inboundMessageCount)
                     : null;
                 if (idChurn !== null) {
                     // #8362: adjudicated id churn — keep the generic rewrite gates

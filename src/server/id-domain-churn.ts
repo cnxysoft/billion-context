@@ -18,8 +18,9 @@
 // blocks in place; when it is not, the messages are genuinely gone (a real host
 // compaction), so the destructive rebase is correct.
 
-import { METADATA_ANCHORS, METADATA_EXPECTED_REBASE, METADATA_ORDER, METADATA_POSITIONS, planReconciliation } from "../fold-reconcile.js";
+import { METADATA_ANCHORS, METADATA_EXPECTED_REBASE, METADATA_ORDER, METADATA_POSITIONS, SIDE_REQUEST_MAX_MSGS, planReconciliation } from "../fold-reconcile.js";
 import type { FoldAnchor } from "../fold-reconcile.js";
+import { log as loggerLog } from "../logger.js";
 import { coveredRealHistoryIds } from "../session.js";
 import type { Session } from "../session.js";
 import type { CoreMessage } from "acp-kernel";
@@ -88,12 +89,21 @@ export function assessIdDomainChurn(
     msgs: CoreMessage[],
     coverage: { expected: number; matched: number },
     sessionId?: string,
+    inboundMessageCount?: number,
 ): IdDomainChurn | null {
     if (coverage.expected <= 0) return null;
+    // A rescue is only meaningful when the repair pass later on this turn will
+    // actually reconcile: `reconcileFoldCoverage` noops on side requests, and a
+    // rescue that suppresses the rebase/detect gates without that repair would
+    // silently deactivate the blocks (fold state lost, no boundary recorded).
+    if (msgs.length < SIDE_REQUEST_MAX_MSGS || (inboundMessageCount !== undefined && inboundMessageCount < SIDE_REQUEST_MAX_MSGS)) return null;
     let probe: { claims: number; unmatched: number; retiredCovered: number };
     try {
         probe = probeReanchors(session, msgs);
-    } catch {
+    } catch (error) {
+        // A probe failure must not be indistinguishable from "this really was a
+        // compaction": keep a trace so an incident can tell the two apart.
+        loggerLog("warn", `[#8362] id-domain churn probe failed (${sessionId ?? "?"}): ${error instanceof Error ? error.message : String(error)}`);
         return null;
     }
     if (probe.claims <= 0) return null;

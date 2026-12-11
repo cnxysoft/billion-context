@@ -890,7 +890,7 @@ export async function prepareResponses(
                     const missing = localGap.expected - localGap.matched;
                     const minMissing = dshHit ? DSH_LOCAL_COMPACTION_MIN_MISSING : CODEX_LOCAL_COMPACTION_MIN_MISSING;
                     const idChurn = dshHit && foldMode === "repair" && missing >= minMissing && missing * 2 >= localGap.expected
-                        ? assessIdDomainChurn(session, msgs, localGap, sessionId)
+                        ? assessIdDomainChurn(session, msgs, localGap, sessionId, inboundMessageCount)
                         : null;
                     if (idChurn !== null) {
                         session.metadata.dshIdDomainChurnRescues = ((session.metadata.dshIdDomainChurnRescues as number | undefined) ?? 0) + 1;

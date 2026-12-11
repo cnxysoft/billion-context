@@ -278,7 +278,7 @@ export const METADATA_FOLD_COVERAGE = "foldCoverageByBlock";
  *  Same value as REWRITE_MIN_INCOMING_TOTAL (src/session.ts), which the #1195
  *  sibling warn guards with; kept local so the module's only host imports
  *  stay the #2695 reap/ledger hooks below. */
-const SIDE_REQUEST_MAX_MSGS = 10;
+export const SIDE_REQUEST_MAX_MSGS = 10;
 /** pi's NON_VISION_USER_IMAGE_PLACEHOLDER (pi-stable-ai transform-messages):
  *  replaying a conversation onto a text-only model replaces every image
  *  part with this fixed line — the byte-stable seam pass 4 matches. Kept in
