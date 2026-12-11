@@ -185,6 +185,12 @@ export const LIVE_FILES = [
     // needed (explicit --port, no zone env) — the entry is for the SPAWN_RE
     // tripwire alone, like #5631's restart-survival rows.
     "tests/egress-restart-e2e.test.ts",
+    // fork watcher-heartbeat feature (#3544 surface): spawns ONE bare `node -e`
+    // keeper child as a live PID holder and starts the in-process proxy on
+    // port 0 with listen(0) receiver fixtures, so no fixed port is ever bound
+    // (the zone band is a formality) — the entry is for the SPAWN_RE tripwire
+    // alone, like #5046/#7156.
+    "tests/watcher-heartbeat-idle-power.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
