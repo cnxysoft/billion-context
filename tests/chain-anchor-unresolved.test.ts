@@ -218,9 +218,9 @@ test("9: declared empty-continuation against a full ledger → the whole-ledger 
     const sid = "s-chain-9";
     turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
     const before = st.egressStateView(sid);
-    // input absent + previous_response_id: the B3 fast path covers the
-    // plugin lane, but an idless client lands here — recording an empty
-    // conversation would D the ENTIRE ledger. The guard catches it.
+    // input absent + previous_response_id: every lane lands here now (the
+    // former B3 fast path was removed upstream, 9ffd040ba) — recording an
+    // empty conversation would D the ENTIRE ledger. The guard catches it.
     assert.throws(
         () => turn(st, sid, [], { chainDeclared: true }),
         EgressChainAnchorError,

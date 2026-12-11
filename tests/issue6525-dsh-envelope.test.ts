@@ -19,7 +19,7 @@
  */
 import assert from "node:assert";
 import { test } from "node:test";
-import { _envelopeMsgIdsForTest as resolve } from "../src/agent/dsh-native.js";
+import { _envelopeMsgIdsForTest as resolve, _hostMessagesCanHaveEnvelopeIdsForTest as canHaveIds } from "../src/agent/dsh-native.js";
 
 // dsh host messages = pi-ai Message shape (id added by the host):
 // user: string | (text|image)[]; assistant: (text|thinking|toolCall)[];
@@ -296,4 +296,34 @@ test("degenerate inputs → undefined (never throws)", () => {
     assert.strictEqual(resolve({ model: "m", messages: [] }, [user("u1", "a")]), undefined);
     assert.strictEqual(resolve({ model: "m", messages: [{ role: "user", content: "a" }] }, null), undefined);
     assert.strictEqual(resolve({ model: "m", messages: [{ role: "user", content: "a" }] }, [null]), undefined);
+});
+
+test("hostMessagesCanHaveEnvelopeIds: zero-parse pre-check rejects id-less dsh-session messages and stays sound on empty/skipped entries", () => {
+    // dsh-session deriveMessages() emits host messages without `.id` -> immediate false on index 0 (0 JSON.parse)
+    assert.strictEqual(canHaveIds([{ role: "user", content: "hello" }]), false);
+    assert.strictEqual(canHaveIds([sys("S"), { role: "user", content: [{ type: "text", text: "hello" }] }]), false);
+    assert.strictEqual(canHaveIds([{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "f" }] }]), false);
+    assert.strictEqual(canHaveIds([{ role: "tool", toolCallId: "c1", content: "ok" }]), false);
+    assert.strictEqual(canHaveIds([{ id: "t1", role: "tool", content: "ok" }]), false); // missing toolCallId
+    assert.strictEqual(canHaveIds([{ id: "a1", role: "assistant", content: "plain string" }]), true); // #8098 accepts non-empty assistant string
+    assert.deepStrictEqual(resolve(oai([{ role: "assistant", content: "plain string" }]), [{ id: "a1", role: "assistant", content: "plain string" }]), ["a1"]);
+    assert.strictEqual(canHaveIds([{ role: "assistant", content: "plain string" }]), false); // id-less assistant string still bails
+    assert.strictEqual(canHaveIds([{ id: "x1", role: "custom_unknown", content: "hi" }]), false);
+    assert.strictEqual(canHaveIds([{ role: "assistant", content: [{ type: "unknown_block" }] }]), false);
+    assert.strictEqual(canHaveIds([null]), false);
+
+    // Soundness (no false negatives): entries skipped by branchCandidates (#8098:
+    // system, empty string/array user content, degenerate assistant without text/toolCall)
+    // must still return true when remaining visible entries carry valid ids!
+    const hostWithSkipped = [
+        { role: "system", content: "sys without id" },
+        { role: "assistant", content: [{ type: "text" }] }, // no non-empty text or toolCall -> skipped on openai
+        { role: "user", content: "" }, // empty string -> skipped by branchCandidates
+        { role: "user", content: [] }, // empty array -> skipped by branchCandidates
+        user("u1", "hello"),
+    ];
+    assert.strictEqual(canHaveIds(hostWithSkipped), true);
+    assert.deepStrictEqual(resolve(oai([{ role: "user", content: "hello" }]), hostWithSkipped), ["u1"]);
+    // Non-empty whitespace user without id produces a null-id candidate in #8098 and must bail:
+    assert.strictEqual(canHaveIds([{ role: "user", content: "   " }, user("u1", "hello")]), false);
 });

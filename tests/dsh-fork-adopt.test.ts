@@ -14,7 +14,7 @@ import { _resetPluginStateForTest, forkMessageIdentityHash } from "../src/plugin
 import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
-import { forkIdentityHashOf, forkOrderHashOf, manifestForkCapable, matchForkPrefix, openaiBodyToCore, resetForkCapabilityCacheForTest, tryForkAdoption } from "../src/agent/fork-adopt.ts";
+import { createForkAdopter, forkIdentityHashOf, forkOrderHashOf, manifestForkCapable, matchForkPrefix, openaiBodyToCore, probeChildHasTraffic, resetForkCapabilityCacheForTest, responsesBodyToCore, tryForkAdoption } from "../src/agent/fork-adopt.ts";
 import { sideShapedBody } from "../src/agent/dsh-native.ts";
 
 process.env.NODE_ENV = "test";
@@ -237,6 +237,41 @@ test("tryForkAdoption surfaces bounded snapshot diagnostics instead of a bare st
     assert.equal(calls.every((c) => !c.url.includes("/__bili/plugin/fork")), true);
 });
 
+test("Responses fork only projects replay after a usable snapshot", async () => {
+    const core = responsesBodyToCore({ input: [{ role: "user", content: "replayed question" }] });
+    assert.ok(core?.length);
+    for (const available of [false, true]) {
+        let projections = 0;
+        const body = { input: [{ role: "user", get content() { projections++; return "replayed question"; } }] };
+        const calls: Recorded[] = [];
+        const fetchImpl = routerFetch({
+            snapshot: () => {
+                assert.equal(projections, 0, "sending the snapshot GET does not require projection");
+                return available ? jsonRes(snapshotFixture(core)) : jsonRes({ code: "SNAPSHOT_UNAVAILABLE" }, 409);
+            },
+            fork: () => jsonRes({ ok: true }, 201),
+        }, calls);
+        const result = await tryForkAdoption({ base: "http://proxy", parentConversationId: "parent", childConversationId: "child", body, fetchImpl });
+        if (available) {
+            assert.deepEqual(result, { outcome: "adopted", branchPoint: 1, replayed: false });
+            assert.equal(projections, 1);
+            assert.equal(calls.length, 2);
+        } else {
+            assert.deepEqual(result, { outcome: "degraded", reason: "snapshot http 409 SNAPSHOT_UNAVAILABLE" });
+            assert.equal(projections, 0);
+            assert.equal(calls.length, 1);
+        }
+    }
+});
+
+test("empty Responses replay still skips the snapshot request", async () => {
+    const calls: Recorded[] = [];
+    const fetchImpl = routerFetch({ snapshot: () => jsonRes(snapshotFixture(seedCore)) }, calls);
+    const result = await tryForkAdoption({ base: "http://proxy", parentConversationId: "parent", childConversationId: "child", body: { input: [] }, fetchImpl });
+    assert.deepEqual(result, { outcome: "degraded", reason: "body unmappable" });
+    assert.equal(calls.length, 0);
+});
+
 test("tryForkAdoption sanitizes control characters out of snapshot diagnostics (#2469)", async () => {
     const dirty = { ok: false, code: "SNAP\x00SHOT\r\nCODE", error: "a\x01b\tc long ".repeat(10) };
     const calls: Recorded[] = [];
@@ -421,7 +456,65 @@ test("full chain: dsh fork child adopts the parent state and its replay is accep
         assert.equal(divergent.status, 409);
         const divergentBody = await divergent.json() as { code?: string };
         assert.equal(divergentBody.code, "CHILD_CONFLICT");
+
+        // Snapshot probes carrying an already-live childConversationId (requests > 0)
+        // short-circuit with 409 CHILD_CONFLICT without loading the parent session.
+        const existingChildSnap = await fetch(`${h.origin}/__bili/plugin/snapshot?conversationId=nonexistent-parent&childConversationId=child-sid`);
+        assert.equal(existingChildSnap.status, 409);
+        const existingChildBody = await existingChildSnap.json() as { code?: string };
+        assert.equal(existingChildBody.code, "CHILD_CONFLICT");
+
+        // checkOnly=1 returns 409 CHILD_CONFLICT for a live child and 204 No Content
+        // for a fresh child without loading the parent session.
+        assert.equal(await probeChildHasTraffic({ base: h.origin, parent: "nonexistent-parent", child: "child-sid" }), true);
+        const freshCheckOnly = await fetch(`${h.origin}/__bili/plugin/snapshot?conversationId=nonexistent-parent&childConversationId=brand-new-child&checkOnly=1`);
+        assert.equal(freshCheckOnly.status, 204);
+        assert.equal(await probeChildHasTraffic({ base: h.origin, parent: "nonexistent-parent", child: "brand-new-child" }), false);
+
+        // A brand-new child id still receives the parent snapshot normally.
+        const freshChildSnap = await fetch(`${h.origin}/__bili/plugin/snapshot?conversationId=parent-sid&childConversationId=brand-new-child`);
+        assert.equal(freshChildSnap.status, 200);
     } finally {
         await h.close();
     }
+});
+
+test("createForkAdopter.isSettled latches after terminal outcomes and stays open across transient retries", async () => {
+    const logs: string[] = [];
+    const adopter = createForkAdopter((line) => logs.push(line), {
+        maxAttempts: 2,
+        fetchImpl: (async (input) => {
+            const url = String(input);
+            if (url.includes("/__bili/plugin/manifest")) {
+                return new Response(JSON.stringify({ capabilities: { fork: { protocolVersion: 2 } } }), { status: 200 });
+            }
+            if (url.includes("parent-transient")) {
+                return new Response(JSON.stringify({ ok: false, code: "TEMP" }), { status: 503 });
+            }
+            return new Response(JSON.stringify({ ok: false, code: "CHILD_CONFLICT" }), { status: 409 });
+        }) as typeof fetch,
+    });
+    const body = { model: "claude-test", max_tokens: 1024, messages: [{ role: "user", content: "hi" }] };
+
+    assert.equal(adopter.isSettled("child-terminal"), false);
+    await adopter.maybeAdopt({ base: "http://127.0.0.1:9", parent: "parent-ok", child: "child-terminal", body });
+    assert.equal(adopter.isSettled("child-terminal"), true, "409 terminal outcome must settle the child immediately");
+
+    assert.equal(adopter.isSettled("child-transient"), false);
+    await adopter.maybeAdopt({ base: "http://127.0.0.1:9", parent: "parent-transient", child: "child-transient", body });
+    assert.equal(adopter.isSettled("child-transient"), false, "first 503 attempt leaves the retry window open");
+    await adopter.maybeAdopt({ base: "http://127.0.0.1:9", parent: "parent-transient", child: "child-transient", body });
+    assert.equal(adopter.isSettled("child-transient"), true, "exhausting maxAttempts settles the child");
+
+    assert.equal(adopter.isSettled("child-preprobed"), false);
+    adopter.markSettled("child-preprobed");
+    assert.equal(adopter.isSettled("child-preprobed"), true, "markSettled latches immediately after checkOnly CHILD_CONFLICT");
+});
+
+test("probeChildHasTraffic returns true only on 409 CHILD_CONFLICT and fails open otherwise", async () => {
+    const mockFetch = (status: number, body?: unknown) => (async () => new Response(body === undefined ? null : JSON.stringify(body), { status })) as unknown as typeof fetch;
+    assert.equal(await probeChildHasTraffic({ base: "http://127.0.0.1:9", parent: "p", child: "c", fetchImpl: mockFetch(409, { code: "CHILD_CONFLICT" }) }), true);
+    assert.equal(await probeChildHasTraffic({ base: "http://127.0.0.1:9", parent: "p", child: "c", fetchImpl: mockFetch(409, { code: "SNAPSHOT_UNAVAILABLE" }) }), false);
+    assert.equal(await probeChildHasTraffic({ base: "http://127.0.0.1:9", parent: "p", child: "c", fetchImpl: mockFetch(204) }), false);
+    assert.equal(await probeChildHasTraffic({ base: "http://127.0.0.1:9", parent: "p", child: "c", fetchImpl: mockFetch(500, { code: "ERR" }) }), false);
 });

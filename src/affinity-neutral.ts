@@ -138,8 +138,17 @@ function sortKeys(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(sortKeys);
     if (value !== null && typeof value === "object") {
         const record = value as Record<string, unknown>;
+        const keys = Object.keys(record);
+        if (keys.length <= 1) {
+            if (keys.length === 0) return Object.create(null);
+            const k = keys[0]!;
+            const out: Record<string, unknown> = Object.create(null);
+            out[k] = sortKeys(record[k]);
+            return out;
+        }
+        keys.sort();
         const out: Record<string, unknown> = Object.create(null);
-        for (const key of Object.keys(record).sort()) out[key] = sortKeys(record[key]);
+        for (const key of keys) out[key] = sortKeys(record[key]);
         return out;
     }
     return value;
@@ -188,37 +197,44 @@ function toolResultText(content: unknown): string {
     return content === undefined ? "" : canon(content);
 }
 
-/** Project a protocol message list onto wire-neutral turns. Pure: the same
- *  list always yields the same turn list (same-wire stability), and the
- *  same logical conversation yields the same list across wires. */
-export function neutralTurns(messages: unknown[]): NeutralTurn[] {
-    const list = stripLeadingSystemRun(messages);
+function createNeutralTurnAccumulator(fragmentScope: "all" | "tail") {
     const turns: NeutralTurn[] = [];
     let asst: NeutralTurn | null = null;
-    let asstFrags: string[] = [];
+    let asstFragments: (() => string)[] = [];
+    let tailFragments: (() => string[]) | undefined;
+    const pushTurn = (turn: NeutralTurn, fragments: () => string[]): void => {
+        if (fragmentScope === "all") turn.frags = fragments();
+        else tailFragments = fragments;
+        turns.push(turn);
+    };
+    const addAssistantFragment = (text: string, calls: string[]): void => {
+        if (asstFragments.length < MAX_TURN_FRAGS) {
+            asstFragments.push(() => fragmentHash("assistant", text, calls));
+        }
+    };
     const flushAssistant = (): void => {
         if (asst === null) return;
         if (asst.calls !== undefined && asst.calls.length === 0) {
             // no calls after all → plain assistant text turn
-            asst = { kind: "assistant", text: asst.text ?? "", frags: asstFrags.slice(0, MAX_TURN_FRAGS) };
+            asst = { kind: "assistant", text: asst.text ?? "" };
         } else if (asst.calls !== undefined) {
             // thinking text is renderer-divergent on tool turns — dropped
             delete asst.text;
-            asst.frags = asstFrags.slice(0, MAX_TURN_FRAGS);
         }
-        turns.push(asst);
+        const fragments = asstFragments;
+        pushTurn(asst, () => fragments.map((hash) => hash()));
         asst = null;
-        asstFrags = [];
+        asstFragments = [];
     };
-    const pushTextTurn = (kind: string, text: string, frags?: string[]): void => {
+    const pushTextTurn = (kind: string, text: string): void => {
         if (kind === "user" && CLIENT_MARKER_RE.test(text)) return; // client machinery
-        turns.push({ kind, text, ...(frags ? { frags } : {}) });
+        pushTurn({ kind, text }, () => [fragmentHash(kind, text, [])]);
     };
 
-    for (const message of list) {
+    const feed = (message: unknown): void => {
         if (!message || typeof message !== "object") {
-            turns.push({ kind: "raw", text: canon(message), frags: [fragmentHash("raw", canon(message), [])] });
-            continue;
+            pushTextTurn("raw", canon(message));
+            return;
         }
         const m = message as {
             role?: unknown;
@@ -268,15 +284,15 @@ export function neutralTurns(messages: unknown[]): NeutralTurn[] {
                 asst = asst ?? { kind: "assistant", text: "", calls: [] };
                 const joined = texts.join("");
                 asst.text = (asst.text ?? "") + joined;
-                asst.calls = [...(asst.calls ?? []), ...calls];
-                asstFrags.push(fragmentHash("assistant", joined, calls));
-                continue;
+                if (calls.length > 0) (asst.calls ??= []).push(...calls);
+                addAssistantFragment(joined, calls);
+                return;
             }
             flushAssistant();
-            for (const toolBody of toolBodies) turns.push({ kind: "tool", text: toolBody, frags: [fragmentHash("tool", toolBody, [])] });
-            if (calls.length > 0 && toolBodies.length === 0) turns.push({ kind: "assistant", calls, frags: [fragmentHash("assistant", "", calls)] });
-            else if (texts.length > 0) pushTextTurn(role, texts.join(""), [fragmentHash(role, texts.join(""), [])]);
-            continue;
+            for (const toolBody of toolBodies) pushTextTurn("tool", toolBody);
+            if (calls.length > 0 && toolBodies.length === 0) pushTurn({ kind: "assistant", calls }, () => [fragmentHash("assistant", "", calls)]);
+            else if (texts.length > 0) pushTextTurn(role, texts.join(""));
+            return;
         }
 
         // responses-protocol input items: {type:"function_call", …} /
@@ -286,15 +302,15 @@ export function neutralTurns(messages: unknown[]): NeutralTurn[] {
             // codex splits assistant commentary and the tool call across items —
             // merge into the pending run so it reduces like the openai render.
             asst = asst ?? { kind: "assistant", text: "", calls: [] };
-            asst.calls = [...(asst.calls ?? []), call];
-            asstFrags.push(fragmentHash("assistant", "", [call]));
-            continue;
+            (asst.calls ??= []).push(call);
+            addAssistantFragment("", [call]);
+            return;
         }
         if (typeof m.type === "string" && (m.type === "function_call_output" || m.type === "local_shell_call_output")) {
             flushAssistant();
             const body = typeof m.output === "string" ? m.output : canon(m.output ?? "");
-            turns.push({ kind: "tool", text: body, frags: [fragmentHash("tool", body, [])] });
-            continue;
+            pushTextTurn("tool", body);
+            return;
         }
 
         const role = typeof m.role === "string" ? m.role : "?";
@@ -305,8 +321,8 @@ export function neutralTurns(messages: unknown[]): NeutralTurn[] {
             const body = typeof m.content === "string" ? m.content : Array.isArray(m.content)
                 ? m.content.map((b) => { const t = blockText(b); return t !== null ? t : canon(b); }).join("")
                 : m.content === undefined || m.content === null ? "" : canon(m.content);
-            turns.push({ kind: "tool", text: body, frags: [fragmentHash("tool", body, [])] });
-            continue;
+            pushTextTurn("tool", body);
+            return;
         }
 
         // string content — openai and anthropic shorthand share this shape.
@@ -321,12 +337,12 @@ export function neutralTurns(messages: unknown[]): NeutralTurn[] {
                 asst = asst ?? { kind: "assistant", text: "", calls: [] };
                 const own = text + (typeof m.reasoning_content === "string" ? m.reasoning_content : "");
                 asst.text = (asst.text ?? "") + own;
-                asstFrags.push(fragmentHash("assistant", own, []));
-                continue;
+                addAssistantFragment(own, []);
+                return;
             }
             flushAssistant();
-            pushTextTurn(role, text, [fragmentHash(role, text, [])]);
-            continue;
+            pushTextTurn(role, text);
+            return;
         }
 
         // block-list content (anthropic; openai array content)
@@ -353,16 +369,16 @@ export function neutralTurns(messages: unknown[]): NeutralTurn[] {
                 asst = asst ?? { kind: "assistant", text: "", calls: [] };
                 const ownText = texts.join("") + (foreign ? "\u0000foreign:" + canon(m.content) : "");
                 asst.text = (asst.text ?? "") + ownText;
-                asst.calls = [...(asst.calls ?? []), ...calls];
-                asstFrags.push(fragmentHash("assistant", ownText, calls));
-                continue;
+                if (calls.length > 0) (asst.calls ??= []).push(...calls);
+                addAssistantFragment(ownText, calls);
+                return;
             }
             flushAssistant();
-            for (const r of results) turns.push({ kind: "tool", text: r, frags: [fragmentHash("tool", r, [])] }); // split multi-result messages
-            if (results.length > 0 && texts.length > 0 && role === "user") pushTextTurn("user", texts.join(""), [fragmentHash("user", texts.join(""), [])]);
-            else if (results.length === 0 && texts.length > 0) pushTextTurn(role, texts.join(""), [fragmentHash(role, texts.join(""), [])]);
-            else if (results.length === 0 && texts.length === 0 && role === "user" && foreign) pushTextTurn("user", canon(m.content), [fragmentHash("user", canon(m.content), [])]);
-            continue;
+            for (const r of results) pushTextTurn("tool", r); // split multi-result messages
+            if (results.length > 0 && texts.length > 0 && role === "user") pushTextTurn("user", texts.join(""));
+            else if (results.length === 0 && texts.length > 0) pushTextTurn(role, texts.join(""));
+            else if (results.length === 0 && texts.length === 0 && role === "user" && foreign) pushTextTurn("user", canon(m.content));
+            return;
         }
 
         // openai assistant with tool_calls and non-array content
@@ -372,18 +388,52 @@ export function neutralTurns(messages: unknown[]): NeutralTurn[] {
                 const calls = m.tool_calls
                     .filter((tc): tc is { function?: { name?: unknown; arguments?: unknown } } => !!tc && typeof tc === "object")
                     .map((tc) => `${String(tc.function?.name ?? "")}\u0000${canonicalCallArgs(tc.function?.arguments)}`);
-                asst.calls = [...(asst.calls ?? []), ...calls];
-                asstFrags.push(fragmentHash("assistant", "", calls));
-                continue;
+                if (calls.length > 0) (asst.calls ??= []).push(...calls);
+                addAssistantFragment("", calls);
+                return;
             }
         }
 
         // unrecognized shape — canonical JSON keeps same-wire replays stable
         flushAssistant();
-        turns.push({ kind: role, text: canon(m), frags: [fragmentHash(role, canon(m), [])] });
+        const text = canon(m);
+        pushTurn({ kind: role, text }, () => [fragmentHash(role, text, [])]);
+    };
+
+    const finish = (): NeutralTurn[] => {
+        flushAssistant();
+        if (tailFragments) turns[turns.length - 1]!.frags = tailFragments();
+        return turns;
+    };
+
+    return { feed, finish };
+}
+
+/** Project a protocol message list onto wire-neutral turns. Pure: the same
+ *  list always yields the same turn list (same-wire stability), and the
+ *  same logical conversation yields the same list across wires. */
+export function neutralTurns(messages: unknown[], fragmentScope: "all" | "tail" = "all"): NeutralTurn[] {
+    const list = stripLeadingSystemRun(messages);
+    const acc = createNeutralTurnAccumulator(fragmentScope);
+    for (const message of list) acc.feed(message);
+    return acc.finish();
+}
+
+export async function neutralTurnsAsync(
+    messages: unknown[],
+    fragmentScope: "all" | "tail" = "all",
+    chunkSize = 512,
+): Promise<NeutralTurn[]> {
+    const list = stripLeadingSystemRun(messages);
+    const acc = createNeutralTurnAccumulator(fragmentScope);
+    const step = Math.max(1, chunkSize);
+    for (let i = 0; i < list.length; i++) {
+        if (i > 0 && i % step === 0) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        acc.feed(list[i]);
     }
-    flushAssistant();
-    return turns;
+    return acc.finish();
 }
 
 /** Canonical string of a neutral turn — the single hashing input for the
@@ -400,7 +450,7 @@ export function neutralTurnCanonical(turn: NeutralTurn): string {
     // string is still wire-neutral \u2014 it is built from the extracted turn,
     // never from the raw message \u2014 so openai and anthropic renders of the
     // same conversation canonicalize identically (#2791).
-    if (turn.calls !== undefined) return canon({ calls: turn.calls, role: turn.kind });
-    return canon({ content: turn.text ?? "", role: turn.kind });
+    if (turn.calls !== undefined) return JSON.stringify({ calls: turn.calls, role: turn.kind });
+    return JSON.stringify({ content: turn.text ?? "", role: turn.kind });
 
 }

@@ -2,7 +2,8 @@ import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refTo
 import { remintCoveredLiveIds } from "./instance-reid.js";
 import { prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
-import { advanceSurvival, activeBlocks, blockById } from "./state.js";
+import { advanceSurvival, activeBlocks, blockById, coveredMessageIds } from "./state.js";
+import { buildIntegrityPre } from "./turn-integrity.js";
 import { allocateBlockId, allocateRunId, createInitialState } from "./state.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
 import { validateConfig } from "./config.js";
@@ -1379,14 +1380,20 @@ const assignRefsNode: PipelineNode = {
           ],
         }
       : { ...io.state, messageRefs: refResult.map };
-    return { ...io, state };
+    return {
+      ...io,
+      state,
+      effects: { ...io.effects, freshMessageRefs: refResult.map },
+    };
   },
 };
 
 const syncBlocksNode: PipelineNode = {
   name: "sync-blocks",
   run(io, ctx) {
-    const synced = syncBlocks(io.messages, io.state);
+    const synced = syncBlocks(io.messages, io.state, {
+      reuseMessageRefs: io.effects.freshMessageRefs === io.state.messageRefs,
+    });
     advanceSurvival(synced.state, ctx.config.promotionThreshold);
     return { ...io, state: synced.state };
   },
@@ -1479,17 +1486,20 @@ const hideCompressCallsNode: PipelineNode = {
 const createRecommendNode = (warn: WarnSink): PipelineNode => ({
   name: "recommend",
   run(io, ctx) {
+    const covered = coveredMessageIds(io.state);
     const protectedRefs = computeProtectedRefs(
       io.messages,
       io.state,
       ctx.config,
       ctx.countTokens,
+      covered,
     );
     // #3236: screening must judge on the exact array class applyCompression
     // runs on — the host's applyView when provided, else the pre-prune
     // original (#2663 integritySource), else the view itself.
     const screenArray =
       io.effects.applyView ?? io.effects.originalMessages ?? io.messages;
+    const integrityPre = buildIntegrityPre(screenArray);
     const contextRanges = buildCompressibleRanges(
       io.messages,
       io.state,
@@ -1497,6 +1507,8 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       protectedRefs,
       ctx.countTokens,
       screenArray,
+      covered,
+      integrityPre,
     );
     const nothingToCompress = contextRanges.compressible.length === 0;
     // #3236: re-screen each merged unit through the SAME judgment
@@ -1510,15 +1522,26 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       contextRanges.compressible,
       ctx.config.compress.minCompressRange,
     );
-    const recommendedRanges = screenRecommendedUnits(
-      mergedUnits,
-      screenArray,
-      io.state,
-      ctx.config,
-      computeProtectedRefs(screenArray, io.state, ctx.config, ctx.countTokens),
-      warn,
-      ctx.countTokens,
-    );
+    const recommendedRanges =
+      mergedUnits.length > 0
+        ? screenRecommendedUnits(
+            mergedUnits,
+            screenArray,
+            io.state,
+            ctx.config,
+            computeProtectedRefs(
+              screenArray,
+              io.state,
+              ctx.config,
+              ctx.countTokens,
+              covered,
+            ),
+            warn,
+            ctx.countTokens,
+            covered,
+            integrityPre,
+          )
+        : mergedUnits;
     // Production 2026-11-09 mega-turn incident: the funnel can zero out BELOW
     // the "nothing compressible" level — segments exist and hold messages, but
     // every island dies at the merge gate or the screen, and the host only

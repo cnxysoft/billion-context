@@ -9,6 +9,12 @@ import { rmrf } from "./tmp-rm.ts";
 
 process.env.NODE_ENV = "test";
 
+// KDD #24/#25 hermeticity: this suite asserts the LEGACY 19-table persistence
+// shape (#4316 aligned refs round-trip through the refs table). Pin the egress
+// plane OFF — the 2026-12-09 default-ON flip (#8452) otherwise rebuilds
+// messageRefs from the LIVE flow view and folded ids legitimately drop.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 import { createCore, defaultConfig } from "acp-kernel";
 import { responsesToCoreWithToolImages as responsesToCore } from "../src/responses-tool-output.js";
 import { startServer } from "../src/server.ts";

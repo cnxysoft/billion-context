@@ -5581,16 +5581,17 @@ const OWNER_HEARTBEAT_WORKER_SOURCE = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { origin, pid, intervalMs, timeoutMs } = workerData;
 let stopped = false;
+let currentIntervalMs = intervalMs;
 parentPort.on("message", (m) => { if (m === "stop") stopped = true; });
 const beat = async () => {
     let acked = false;
     while (!stopped) {
-        await new Promise((r) => { const t = setTimeout(r, intervalMs); t.unref?.(); });
+        await new Promise((r) => { const t = setTimeout(r, currentIntervalMs); t.unref?.(); });
         if (stopped) return;
         try {
             const res = await fetch(origin + "/__bili/watcher", {
                 method: "POST",
-                headers: { "content-type": "application/json" },
+                headers: { "content-type": "application/json", connection: "close" },
                 body: JSON.stringify({ pid, hb: true }),
                 signal: AbortSignal.timeout(timeoutMs),
             });
@@ -5598,7 +5599,17 @@ const beat = async () => {
             // server-side) so a pending registration failure can flip to
             // recovered. Once only — no per-heartbeat traffic or log spam.
             // 409/5xx never count: only res.ok does.
-            if (res.ok && !acked) { acked = true; parentPort.postMessage("ack"); }
+            if (res.ok) {
+                const data = await res.json().catch(() => null);
+                if (data && typeof data.heartbeatGraceMs === "number" && Number.isFinite(data.heartbeatGraceMs) && data.heartbeatGraceMs >= 15_000) {
+                    currentIntervalMs = Math.max(intervalMs, Math.min(60_000, Math.floor(data.heartbeatGraceMs / 3)));
+                } else {
+                    currentIntervalMs = intervalMs;
+                }
+                if (!acked) { acked = true; parentPort.postMessage("ack"); }
+            } else {
+                await res.text().catch(() => "");
+            }
         } catch {
             // transient — the next beat retries; the server-side grace window
             // absorbs single misses

@@ -7,6 +7,9 @@ import {
   canonicalToolArgs,
   deriveCanonicalMessageId,
   imageMediaFingerprint,
+  matchCanonicalHint,
+  recordCanonicalHint,
+  type CanonicalBaseHint,
 } from "./identity.js";
 import type { ConversationIdentity } from "./util.js";
 import { hashId } from "./util.js";
@@ -223,9 +226,22 @@ function reasoningText(item: ResponseInputItem): string {
   );
 }
 
+export interface ResponsesToCoreOptions {
+  /** Prior turn's lightweight canonical-base-id hints. Used purely as a
+   *  positional hint to reuse canonical base ids when all seed fields match
+   *  verbatim — never alters output. */
+  prevHints?: readonly (CanonicalBaseHint | undefined)[];
+  /** Optional output array populated with this turn's canonical-base-id hints
+   *  (no wire sidecars retained). */
+  nextHints?: (CanonicalBaseHint | undefined)[];
+}
+
 export function responsesToCore(
   body: ResponsesRequestBody,
+  opts?: ResponsesToCoreOptions,
 ): ResponsesProjection {
+  const prevHints = opts?.prevHints;
+  const nextHints = opts?.nextHints;
   const msgs: BiliMessage[] = [];
   const systemParts: string[] = [];
   const preamble: ResponseInputItem[] = [];
@@ -279,9 +295,28 @@ export function responsesToCore(
         // same bytes ⇒ same id in every future pass.
         const text = reasoningText(item);
         const rid = text.length > 0 ? text : canonicalOpaqueSeed(item);
-        coreId = clusters.next(
-          deriveCanonicalMessageId("assistant", "reasoning", rid),
-        );
+        const slotIndex = msgs.length;
+        const base =
+          text.length > 0
+            ? (matchCanonicalHint(
+                prevHints,
+                slotIndex,
+                "assistant",
+                "reasoning",
+                text,
+              ) ?? deriveCanonicalMessageId("assistant", "reasoning", text))
+            : deriveCanonicalMessageId("assistant", "reasoning", rid);
+        coreId = clusters.next(base);
+        if (text.length > 0) {
+          recordCanonicalHint(
+            nextHints,
+            slotIndex,
+            "assistant",
+            "reasoning",
+            text,
+            base,
+          );
+        }
         msgs.push({
           id: coreId,
           role: "assistant",
@@ -361,10 +396,22 @@ export function responsesToCore(
                 typeof part.text === "string" &&
                 part.text.length > 0
               ) {
-                const base = deriveCanonicalMessageId(
+                const slotIndex = msgs.length;
+                const base =
+                  matchCanonicalHint(
+                    prevHints,
+                    slotIndex,
+                    "user",
+                    "text",
+                    part.text,
+                  ) ?? deriveCanonicalMessageId("user", "text", part.text);
+                recordCanonicalHint(
+                  nextHints,
+                  slotIndex,
                   "user",
                   "text",
                   part.text,
+                  base,
                 );
                 msgs.push({
                   id: clusters.next(base),
@@ -472,11 +519,20 @@ export function responsesToCore(
                   })
                   .join(",") || undefined
               : undefined;
-            coreId = clusters.next(
-              deriveCanonicalMessageId(role, "text", displayText, {
-                mediaFingerprint,
-              }),
-            );
+            const slotIndex = msgs.length;
+            const base =
+              mediaFingerprint === undefined
+                ? (matchCanonicalHint(
+                    prevHints,
+                    slotIndex,
+                    role,
+                    "text",
+                    displayText,
+                  ) ?? deriveCanonicalMessageId(role, "text", displayText))
+                : deriveCanonicalMessageId(role, "text", displayText, {
+                    mediaFingerprint,
+                  });
+            coreId = clusters.next(base);
             const imageUrl = Array.isArray(message.content)
               ? message.content.find(
                   (part) =>
@@ -486,6 +542,16 @@ export function responsesToCore(
               : undefined;
             const image =
               typeof imageUrl === "string" ? parseDataUrl(imageUrl) : undefined;
+            if (mediaFingerprint === undefined) {
+              recordCanonicalHint(
+                nextHints,
+                slotIndex,
+                role,
+                "text",
+                displayText,
+                base,
+              );
+            }
             msgs.push({
               id: coreId,
               role,
@@ -505,13 +571,32 @@ export function responsesToCore(
         // #3642: canonical args in the seed (key-sorted, compact — same
         // normalization as the other codecs); the wire call_id stays on the
         // toolCallId FIELD (pairing) but is out of the seed.
-        coreId = clusters.next(
+        const rawArgs = call.arguments ?? "";
+        const slotIndex = msgs.length;
+        const base =
+          matchCanonicalHint(
+            prevHints,
+            slotIndex,
+            "assistant",
+            "tool-call",
+            rawArgs,
+            call.name,
+          ) ??
           deriveCanonicalMessageId(
             "assistant",
             "tool-call",
-            canonicalToolArgs(call.arguments ?? ""),
+            canonicalToolArgs(rawArgs),
             { toolName: call.name },
-          ),
+          );
+        coreId = clusters.next(base);
+        recordCanonicalHint(
+          nextHints,
+          slotIndex,
+          "assistant",
+          "tool-call",
+          rawArgs,
+          base,
+          call.name,
         );
         msgs.push({
           id: coreId,
@@ -519,7 +604,7 @@ export function responsesToCore(
           contentType: "tool-call",
           toolName: call.name,
           toolCallId: call.call_id,
-          text: call.arguments ?? "",
+          text: rawArgs,
           rawResponsesItem: item,
         });
         toolNames.set(call.call_id, call.name);
@@ -527,19 +612,42 @@ export function responsesToCore(
       }
       case "function_call_output": {
         const output = item as ResponseFunctionCallOutput;
+        const isStringOut = typeof output.output === "string";
+        const text = isStringOut
+          ? output.output
+          : JSON.stringify(output.output);
         const name =
           output.call_id === undefined
             ? undefined
             : toolNames.get(output.call_id);
-        const text =
-          typeof output.output === "string"
-            ? output.output
-            : JSON.stringify(output.output);
-        coreId = clusters.next(
-          deriveCanonicalMessageId("tool", "tool-result", text, {
-            toolName: name,
-          }),
-        );
+        const slotIndex = msgs.length;
+        const base = isStringOut
+          ? (matchCanonicalHint(
+              prevHints,
+              slotIndex,
+              "tool",
+              "tool-result",
+              text,
+              name,
+            ) ??
+            deriveCanonicalMessageId("tool", "tool-result", text, {
+              toolName: name,
+            }))
+          : deriveCanonicalMessageId("tool", "tool-result", text, {
+              toolName: name,
+            });
+        coreId = clusters.next(base);
+        if (isStringOut) {
+          recordCanonicalHint(
+            nextHints,
+            slotIndex,
+            "tool",
+            "tool-result",
+            text,
+            base,
+            name,
+          );
+        }
         msgs.push({
           id: coreId,
           role: "tool",
@@ -583,37 +691,80 @@ export function responsesToCore(
         const callId = ctc.call_id ?? `call_${idx}`;
         customToolCallIds.add(callId);
         const argText = ctc.input ?? ctc.arguments ?? "";
-        coreId = clusters.next(
+        const ctcName = ctc.name ?? "custom";
+        const slotIndex = msgs.length;
+        const base =
+          matchCanonicalHint(
+            prevHints,
+            slotIndex,
+            "assistant",
+            "tool-call",
+            argText,
+            ctcName,
+          ) ??
           deriveCanonicalMessageId("assistant", "tool-call", argText, {
-            toolName: ctc.name ?? "custom",
-          }),
+            toolName: ctcName,
+          });
+        coreId = clusters.next(base);
+        recordCanonicalHint(
+          nextHints,
+          slotIndex,
+          "assistant",
+          "tool-call",
+          argText,
+          base,
+          ctcName,
         );
         msgs.push({
           id: coreId,
           role: "assistant",
           contentType: "tool-call",
-          toolName: ctc.name ?? "custom",
+          toolName: ctcName,
           toolCallId: callId,
           text: argText,
           rawResponsesItem: item,
         });
-        toolNames.set(callId, ctc.name ?? "custom");
+        toolNames.set(callId, ctcName);
         break;
       }
       case "custom_tool_call_output": {
         const ctco = item as { call_id?: string; output?: string };
         const callId = ctco.call_id ?? `call_${idx}`;
         customToolCallIds.add(callId);
-        const outText =
+        const isStringOut = typeof ctco.output === "string";
+        const outText: string =
           typeof ctco.output === "string"
             ? ctco.output
             : JSON.stringify(ctco.output ?? "");
-        coreId = clusters.next(
-          deriveCanonicalMessageId("tool", "tool-result", outText, {
-            toolName: toolNames.get(callId),
-          }),
-        );
         const name = toolNames.get(callId);
+        const slotIndex = msgs.length;
+        const base = isStringOut
+          ? (matchCanonicalHint(
+              prevHints,
+              slotIndex,
+              "tool",
+              "tool-result",
+              outText,
+              name,
+            ) ??
+            deriveCanonicalMessageId("tool", "tool-result", outText, {
+              toolName: name,
+            }))
+          : deriveCanonicalMessageId("tool", "tool-result", outText, {
+              toolName: name,
+            });
+        coreId = clusters.next(base);
+        if (isStringOut) {
+          recordCanonicalHint(
+            nextHints,
+            slotIndex,
+            "tool",
+            "tool-result",
+            outText,
+            base,
+            name,
+          );
+        }
         msgs.push({
           id: coreId,
           role: "tool",

@@ -258,9 +258,15 @@ export function applyForkAdoption(session: Session, plan: ForkAdoptionPlan, pare
         // protected messages) — reserve byRaw only; mirrors planForkAdoption above.
         if (ref !== BLOCKED_REF && !(ref in session.state.messageRefs.byRef)) session.state.messageRefs.byRef[ref] = raw;
     }
+    let snapCopied = false;
+    let nextSnap = session.state.tokenSnapshot;
     for (const [ref, tokens] of Object.entries(plan.tokenSnapshot)) {
-        if (!(ref in session.state.tokenSnapshot)) session.state.tokenSnapshot[ref] = tokens;
+        if (!(ref in nextSnap)) {
+            if (!snapCopied) { nextSnap = { ...nextSnap }; snapCopied = true; }
+            nextSnap[ref] = tokens;
+        }
     }
+    if (snapCopied) session.state.tokenSnapshot = nextSnap;
     session.state.nextBlockId = Math.max(session.state.nextBlockId, plan.nextBlockId);
     session.state.nextRunId = Math.max(session.state.nextRunId, plan.nextRunId);
     // Seeded refs only cover messages present in the child, so the cursor

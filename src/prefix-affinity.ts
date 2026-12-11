@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { hammingHex, sketchForCanonical } from "./affinity-simhash.js";
-import { MAX_TURN_FRAGS, neutralTurnCanonical, neutralTurns, type NeutralTurn } from "./affinity-neutral.js";
+import { MAX_TURN_FRAGS, neutralTurnCanonical, neutralTurns, neutralTurnsAsync, type NeutralTurn } from "./affinity-neutral.js";
 import { USER_IMAGE_PLACEHOLDER, normalizeMessageText } from "./fold-reconcile.js";
 
 /**
@@ -994,13 +994,59 @@ export class PrefixAffinityResolver {
         //  #2824: sketchCap 0 — identified entries never carry sketches
         //  (note() below stores none), so computing them was pure waste on
         //  every request of a long session.
-        const turns = neutralTurns(messages);
-        const fingerprints = neutralFingerprints(turns, 0);
-        if (fingerprints.hashes.length === 0) return null;
+        const turns = neutralTurns(messages, "tail");
+        const itemHashes: string[] = [];
+        const itemStart = Math.max(0, turns.length - MAX_STORED_ITEMS);
+        let tailHash = "v2";
+        let bytes = 0;
+        for (const [i, turn] of turns.entries()) {
+            const canonical = neutralTurnCanonical(turn);
+            bytes += canonical.length;
+            tailHash = sha256(`${tailHash}\u0000${canonical}`);
+            if (i >= itemStart) itemHashes.push(sha256(`v2i\u0000${canonical}`));
+        }
+        if (bytes < MIN_CANONICAL_BYTES) return null;
         return {
             depth: turns.length,
-            tailHash: fingerprints.hashes[fingerprints.hashes.length - 1]!,
-            itemHashes: fingerprints.itemHashes.slice(-MAX_STORED_ITEMS),
+            tailHash,
+            itemHashes,
+            normTailHash: neutralTailHashOf(turns),
+            ...(turns[turns.length - 1]?.frags ? { tailFrags: turns[turns.length - 1]!.frags } : {}),
+        };
+    }
+
+    async chainFingerprintAsync(
+        messages: unknown[],
+        chunkSize = 512,
+    ): Promise<{ depth: number; tailHash: string; itemHashes: string[]; normTailHash?: string; tailFrags?: string[] } | null> {
+        if (!hasUserMessage(normalizeAffinityMessages(messages))) return null;
+        const turns = await neutralTurnsAsync(messages, "tail", chunkSize);
+        return PrefixAffinityResolver.hashNeutralTurnsAsync(turns, chunkSize);
+    }
+
+    private static async hashNeutralTurnsAsync(
+        turns: NeutralTurn[],
+        chunkSize: number,
+    ): Promise<{ depth: number; tailHash: string; itemHashes: string[]; normTailHash?: string; tailFrags?: string[] } | null> {
+        const itemHashes: string[] = [];
+        const itemStart = Math.max(0, turns.length - MAX_STORED_ITEMS);
+        let tailHash = "v2";
+        let bytes = 0;
+        const step = Math.max(1, chunkSize);
+        for (let i = 0; i < turns.length; i++) {
+            if (i > 0 && i % step === 0) {
+                await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+            const canonical = neutralTurnCanonical(turns[i]!);
+            bytes += canonical.length;
+            tailHash = sha256(`${tailHash}\u0000${canonical}`);
+            if (i >= itemStart) itemHashes.push(sha256(`v2i\u0000${canonical}`));
+        }
+        if (bytes < MIN_CANONICAL_BYTES) return null;
+        return {
+            depth: turns.length,
+            tailHash,
+            itemHashes,
             normTailHash: neutralTailHashOf(turns),
             ...(turns[turns.length - 1]?.frags ? { tailFrags: turns[turns.length - 1]!.frags } : {}),
         };

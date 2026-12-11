@@ -23,6 +23,7 @@ billion-context/
 │   │   ├── handle.ts             #   Proxy request pipeline (route triage, compat relay, compress orchestration) (#1440 P2 cut 3)
 │   │   ├── handoff-response.ts   #   Retains parsed assistant output for handoff export without changing request snapshots; turn-final reply stashed in metadata.handoffReply for durable DB persistence (never lastMessages/messages table — the view is the ref-ledger's territory, #6947)
 │   │   ├── headers.ts            #   Client-provided id sanitization for dump filenames (#286)
+│   │   ├── id-domain-churn.ts    #   Observe-only claim-ladder probe: id re-mint churn vs genuine dsh native compaction (#8362)
 │   │   ├── inject.ts             #   Per-wire tool-injection wrappers + FORCE_TEXT_PROTOCOL switch (#1440)
 │   │   ├── observability.ts      #   Body dumps (dumps/req-*.json, raw/*), unrecognized-path stats
 │   │   ├── prepare-anthropic.ts  #   Anthropic request preparation (fold → rebuild → system/nudge injection) (#1440)
@@ -34,6 +35,7 @@ billion-context/
 │   │   ├── rejection-diagnostics.ts #   Bounded terminal-cause diagnostic for a relayed upstream rejection: one nested attempts[].details.error.message, scrubbed + bounded, appended to the relay log line (#4452)
 │   │   ├── request-cost.ts       #   Per-request local-cost line (outbound measured at the real wire body) + #5408 heartbeat + wall-clock slow-session advisory, facts only (#903/#4528/#5744)
 │   │   ├── responses-ordering.ts #   #564 Responses assistant-run ordering repair + producer-owned turn-separator provenance (#2627)
+│   │   ├── responses-prefix-cache.ts #   Byte-exact SHA-256 Responses input[] prefix fastpath (skips full JSON.parse + responsesToCore on warm resends)
 │   │   ├── responses-separator.ts #   Canonical Responses turn-separator literal and carrier predicates (#2627)
 │   │   ├── session-lane.ts       #   Wire-lane switch recorder: one loud line per session wire-lane switch (bounded cross-wire loss list), previous lane persisted in session metadata (#7439 C5 / #7684)
 │   │   ├── side-request.ts       #   Tool-surface check for auxiliary side requests
@@ -259,6 +261,7 @@ billion-context/
 │   │   ├── incremental-client.ts #   Host-process incremental-turn client: diff, ack, resync (#3248)
 │   │   ├── inline-engine-ref.ts  #   Lazy runtime loader for dist/inline-engine.js (opaque specifier; host entries never pull the engine graph at import, #8074/KDD#26)
 │   │   ├── inline-origin.ts      #   Single definition of the INLINE_ORIGIN marker URL (shared by fetch chain + engine loader, #8074)
+│   │   ├── responses-incremental.ts #   Native Responses incremental transport: Phase B beforeStringify deep-snapshot + Phase A zero-parse string slicing, streaming SHA-256, and content-bound restore
 │   │   ├── opencode-msgids.ts    #   Opencode msgid harvest + wire alignment (#4491)
 │   │   ├── opencode-v2-msgids.ts #   Opencode V2 per-turn msgid extraction + header stamp (#5825)
 │   │   ├── pf-channel.ts         #   Watermark channel client state machine: learn, capture, emit (#5403)

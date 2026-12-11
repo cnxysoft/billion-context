@@ -6,6 +6,7 @@ import {
 } from "./state.js";
 import {
   buildIndexByMessageId,
+  earliestIndexOfIds,
   resolveBoundaries,
   blockVisibleInRange,
 } from "./boundaries.js";
@@ -33,6 +34,7 @@ import {
   buildToolPairExtremes,
 } from "./tool-pairs.js";
 import type {
+  CompressionBlock,
   CompressionState,
   CompressionTier,
   Config,
@@ -157,6 +159,8 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     messages: input.messages,
     state: input.state,
     indexByMessageId: byId,
+    activeBlocksList: shared?.activeBlocksList,
+    blockEarliestIndex: shared?.blockEarliestIndex,
   });
 
   // Host checkpoint carriers (#335): a host that renders its own compression
@@ -232,10 +236,18 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
           resolved.endIndex)
         : resolved.endIndex;
     const nestedSeen = new Set(resolved.nestedBlockIds);
-    for (const block of activeBlocks(input.state)) {
+    const blocksToScan = shared?.activeBlocksList ?? activeBlocks(input.state);
+    const blockEarliestIndex = shared?.blockEarliestIndex;
+    for (const block of blocksToScan) {
       if (nestedSeen.has(block.blockId)) continue;
       if (
-        blockVisibleInRange(block, indexByMessageId, adjustedStart, adjustedEnd)
+        blockVisibleInRange(
+          block,
+          indexByMessageId,
+          adjustedStart,
+          adjustedEnd,
+          blockEarliestIndex?.get(block.blockId),
+        )
       ) {
         nestedSeen.add(block.blockId);
         resolved.nestedBlockIds.push(block.blockId);
@@ -506,7 +518,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     let survivingCoverage = new Set<string>();
     if (isMerge) {
       const consumedSet = new Set(consumedBlockIds);
-      for (const block of activeBlocks(input.state)) {
+      for (const block of shared?.activeBlocksList ?? activeBlocks(input.state)) {
         const target = consumedSet.has(block.blockId)
           ? consumedCoverage
           : survivingCoverage;
@@ -931,6 +943,10 @@ export interface ProjectionShared {
   turnSteers?: ReadonlySet<string>;
   /** Per-message inputs of computeIntegrityWithdrawals (#684 gate). */
   integrityPre: IntegrityPre;
+  /** Precomputed active blocks list for `state`. */
+  activeBlocksList: CompressionBlock[];
+  /** Precomputed earliest visible raw index per active blockId over `byId`. */
+  blockEarliestIndex: Map<string, number | null>;
   /** Index spans [start..end] of every active block's effectiveMessageIds
    *  over `messages`, sorted by start — the clampAdjustmentAtCoverage
    *  refold-vs-drag discriminator. Rebuilding per unit is the #5337
@@ -944,8 +960,23 @@ export function buildProjectionShared(
   messages: CoreMessage[],
   state: CompressionState,
   config: Config,
+  /** #8434: the production token estimator, threaded into the shared
+   *  projection so the turn-aligned protection cap is judged with the same
+   *  estimator apply will use. Omitted = tokenize.ts default. */
   countTokens: (text: string) => number = defaultCountTokens,
+  precomputedCovered?: Set<string>,
+  precomputedIntegrityPre?: IntegrityPre,
 ): ProjectionShared {
+  const byId = buildIndexByMessageId(messages);
+  const covered = precomputedCovered ?? coveredMessageIds(state);
+  const activeBlocksList = activeBlocks(state);
+  const blockEarliestIndex = new Map<string, number | null>();
+  for (const block of activeBlocksList) {
+    blockEarliestIndex.set(
+      block.blockId,
+      earliestIndexOfIds(block.effectiveMessageIds, byId),
+    );
+  }
   const liveCarrierIds = new Set<string>();
   for (const message of messages) {
     if (isLiveCheckpointCarrier(message, state)) liveCarrierIds.add(message.id);
@@ -965,8 +996,6 @@ export function buildProjectionShared(
       baseProtectedCallIds.add(msg.toolCallId);
     }
   }
-  const byId = buildIndexByMessageId(messages);
-  const covered = coveredMessageIds(state);
   return {
     byId,
     liveCarrierIds,
@@ -977,7 +1006,9 @@ export function buildProjectionShared(
     pairByCallId: buildPairMap(messages),
     toolPairExtremes: buildToolPairExtremes(messages),
     anchorMessage: lastUserAnchor(messages, covered, config),
-    integrityPre: buildIntegrityPre(messages),
+    integrityPre: precomputedIntegrityPre ?? buildIntegrityPre(messages),
+    activeBlocksList,
+    blockEarliestIndex,
     blockSpans: buildBlockIndexSpans(state, byId),
     // #8432: one classification per projection pass. Screen, report AND
     // apply all build it here from the same real covered set + production

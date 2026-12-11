@@ -39,6 +39,7 @@ import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
 import { restampRefsToLedger, restampContentStore } from "acp-kernel";
 import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
+import { cacheLedgerFingerprint } from "./cache-ledger.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
@@ -563,6 +564,7 @@ export class SessionStore {
      *  synchronously on EVERY call; a microtask-batched run per turn keeps
      *  the immediate-ish semantics while coalescing same-tick calls. */
     private readonly writerOffPending = new Map<string, () => void>();
+    private readonly foldedRawTailBridge = new WeakMap<Session, { foldedRef: CoreMessage[]; rawRef: CoreMessage[] }>();
     /** #6780 P0: armed proof that a pre-forward durability ingest (#6326,
      *  ingestRowsNow) already made THIS session's current state durable in
      *  this tick. The writer-off coalesced build (armed by prepare's
@@ -573,7 +575,16 @@ export class SessionStore {
      *  (~1.3s of #6780's pre-forward cost on a 23k-message session). Any
      *  mismatch falls through to the full build; the arm is a hint, never a
      *  commitment. */
-    private readonly durabilityArms = new Map<string, { epoch: number; messagesRef: CoreMessage[] | undefined; metadata: Record<string, unknown>; metadataFp: string }>();
+    private readonly durabilityArms = new Map<string, {
+        epoch: number;
+        messagesRef: CoreMessage[] | undefined;
+        metadata: Record<string, unknown>;
+        metadataRef: Record<string, unknown>;
+        pinnedRefs: Map<string, unknown>;
+        cacheLedgerRef?: unknown;
+        cacheLedgerFp?: string;
+        restFp: string;
+    }>();
     /** #5408: per-session cooldown for the frozen-skip ERROR log (epoch ms of
      *  the last notice) — a live session saves every turn, so without it the
      *  line would spam; one notice per cooldown still makes the freeze loud. */
@@ -1028,6 +1039,32 @@ export class SessionStore {
         const rows = await shadow.sessionSummariesAsync();
         rows.sort((a, b) => b.updatedAt - a.updatedAt);
         return rows.map((r) => r.sessionId);
+    }
+
+    /** True when the unified SQLite/network shadow backend is active and ready
+     *  to receive `ingestRowsNow` writes (false in legacy JSON-file-only mode). */
+    get hasShadow(): boolean {
+        return this.shadow != null && !this.shadow.stats.disabled;
+    }
+
+    /** Return the single most-recently-updated persisted session id from the
+     *  unified store (ordered by updatedAt desc). Used by post-listen background
+     *  warming so an active mega-session that exceeded the synchronous boot byte
+     *  cap is ready in RAM before Turn 1 arrives without delaying server listen. */
+    async mostRecentSessionId(): Promise<string | undefined> {
+        const shadow = this.shadow;
+        if (!shadow || shadow.stats.disabled) return undefined;
+        try {
+            const rows = await shadow.sessionSummariesAsync();
+            if (rows.length === 0) return undefined;
+            let best = rows[0]!;
+            for (let i = 1; i < rows.length; i++) {
+                if (rows[i]!.updatedAt > best.updatedAt) best = rows[i]!;
+            }
+            return best.sessionId;
+        } catch {
+            return undefined;
+        }
     }
 
     private async bootBounded(limits: { maxSessions: number; maxBytes: number }): Promise<Map<string, Session>> {
@@ -2129,8 +2166,10 @@ export class SessionStore {
                     moves.push([oldRef, newRef, count]);
                 }
                 if (moves.length > 0) {
-                    for (const [oldRef] of moves) delete snap[oldRef];
-                    for (const [, newRef, count] of moves) snap[newRef] = count;
+                    const nextSnap: Record<string, number> = { ...snap };
+                    for (const [oldRef] of moves) delete nextSnap[oldRef];
+                    for (const [, newRef, count] of moves) nextSnap[newRef] = count;
+                    (state as { tokenSnapshot?: Record<string, number> }).tokenSnapshot = nextSnap;
                     this.log("info", `[persist] remapped ${moves.length} token-snapshot entries onto ledger-aligned refs for ${session.id} (#4599)`);
                 }
             }
@@ -2257,15 +2296,15 @@ export class SessionStore {
         }
     }
 
-    /** #3301: stored message decompositions (+ seq±1 neighbors) for
+    /** #3301: stored message decompositions (+ optional seq±1 neighbors) for
      *  fold-anchor backfill after a wire-shape flip (consumed by
      *  fold-decomposition-lookup → reconcileFoldCoverage.storedMessages).
      *  Full mode only (same gate as the other unified reads); null when
      *  unavailable — callers fall back to wire-side backfill. Never throws. */
-    unifiedMessageRows(sessionId: string, msgIds: readonly string[]): { seq: number; msgId: string; content: string }[] | null {
+    unifiedMessageRows(sessionId: string, msgIds: readonly string[], includeNeighbors = true): { seq: number; msgId: string; content: string }[] | null {
         if (!this.shadow?.readsUnified || msgIds.length === 0) return null;
         try {
-            return this.shadow.messagesForIds(sessionId, msgIds, true);
+            return this.shadow.messagesForIds(sessionId, msgIds, includeNeighbors);
         } catch {
             return null;
         }
@@ -2757,6 +2796,24 @@ export class SessionStore {
             return this.shadow.messageContentByMsgIds(sessionId, msgIds);
         } catch {
             return null; // sidecar degraded mid-call: treat as unavailable
+        }
+    }
+
+    unifiedRecoveredMessageContent(sessionId: string, msgId: string, contentHash: string, identity: string): string | null {
+        if (!this.enabled) return null;
+        try {
+            return this.shadow?.recoveredMessageContent(sessionId, msgId, contentHash, identity) ?? null;
+        } catch {
+            return null;
+        }
+    }
+
+    unifiedUniqueLiveMessageContent(sessionId: string, msgId: string): string | null {
+        if (!this.enabled) return null;
+        try {
+            return this.shadow?.uniqueLiveMessageContent(sessionId, msgId) ?? null;
+        } catch {
+            return null;
         }
     }
 
@@ -3381,12 +3438,15 @@ export class SessionStore {
                 // The raw rows stay interned from the saves that saw them;
                 // folded saves present the envelope render (no override),
                 // which the delta path already routes to the full ingest.
-                const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
+                const tail = this.rawTailForUnifiedSave(session);
                 if (!this.egressProjectionFrozen(session)) {
+                    const startEpoch = session.revisionEpoch ?? 0;
+                    const startReqs = session.stats.requests;
+                    const isStale = (): boolean => (session.revisionEpoch ?? 0) !== startEpoch || session.stats.requests !== startReqs;
                     this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                         tail && tail.length > 0
-                            ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                            : undefined, session.contentStore ?? undefined);
+                            ? { lastMessages: tail, lastMessagesFolded: false }
+                            : undefined, session.contentStore ?? undefined, { asyncVerify: true, isStale });
                 }
                 this.noteOwnCommit(session.id, record);
                 return record;
@@ -3407,7 +3467,7 @@ export class SessionStore {
             // to the live session so serving converges on the same newest-wins
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
-            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk);
+            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk, undefined, undefined, { asyncVerify: true });
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
             this.noteOwnCommit(session.id, disk);
@@ -3475,6 +3535,7 @@ export class SessionStore {
      *  where it matters). */
     private convergeToDisk(session: Session, disk: PersistedSession): void {
         const fresh = buildSession(disk);
+        this.foldedRawTailBridge.delete(session);
         const droppedRetrievals = session.pendingRetrievals.length;
         session.state = fresh.state;
         session.blockContents = fresh.blockContents;
@@ -3575,23 +3636,90 @@ export class SessionStore {
                     );
                 }
                 this.convergeToDisk(session, disk);
-                this.shadow.record(disk);
+                this.shadow.record(disk, undefined, undefined, { deferVerify: true });
                 this.noteOwnCommit(session.id, disk);
                 this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
                 return;
             }
             const payload = session.decompositionLog;
             if (payload !== undefined) session.decompositionLog = undefined;
-            const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
+            const tail = this.rawTailForUnifiedSave(session);
             this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                 tail && tail.length > 0
-                    ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                    : undefined, session.contentStore ?? undefined);
+                    ? { lastMessages: tail, lastMessagesFolded: false }
+                    : undefined, session.contentStore ?? undefined, { deferVerify: true });
             this.noteOwnCommit(session.id, record);
             this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
         } catch (err) {
             this.log("warn", `[persist] ingestRowsNow failed for ${session.id}: ${String(err)} — the debounced save retries the full path`);
         }
+    }
+
+    private static readonly RECONCILE_SNAPSHOT_KEYS = new Set([
+        "foldAnchors",
+        "foldAnchorOrder",
+        "foldPositions",
+        "foldEpisodeOrder",
+        "foldCoverageByBlock",
+    ]);
+
+    private static durabilityMetadataSnapshot(metadata: Record<string, unknown>): {
+        pinnedRefs: Map<string, unknown>;
+        cacheLedgerRef?: unknown;
+        cacheLedgerFp?: string;
+        restFp: string;
+    } {
+        const pinnedRefs = new Map<string, unknown>();
+        let cacheLedgerRef: unknown;
+        let cacheLedgerFp: string | undefined;
+        const rest: Record<string, unknown> = {};
+        for (const key of Object.keys(metadata)) {
+            if (SessionStore.RECONCILE_SNAPSHOT_KEYS.has(key)) {
+                pinnedRefs.set(key, metadata[key]);
+            } else if (key === "cacheLedger") {
+                const fp = cacheLedgerFingerprint(metadata[key]);
+                if (fp !== null) {
+                    cacheLedgerRef = metadata[key];
+                    cacheLedgerFp = fp;
+                } else {
+                    rest[key] = metadata[key];
+                }
+            } else {
+                rest[key] = metadata[key];
+            }
+        }
+        return { pinnedRefs, cacheLedgerRef, cacheLedgerFp, restFp: JSON.stringify(rest) };
+    }
+
+    private static durabilityMetadataUnchanged(
+        metadata: Record<string, unknown>,
+        armed: {
+            metadataRef: Record<string, unknown>;
+            pinnedRefs: Map<string, unknown>;
+            cacheLedgerRef?: unknown;
+            cacheLedgerFp?: string;
+            restFp: string;
+        },
+    ): boolean {
+        if (metadata !== armed.metadataRef || isDroppedMetadata(metadata)) return false;
+        let seenPinned = 0;
+        let seenCacheLedger = false;
+        const rest: Record<string, unknown> = {};
+        for (const key of Object.keys(metadata)) {
+            if (SessionStore.RECONCILE_SNAPSHOT_KEYS.has(key)) {
+                if (!armed.pinnedRefs.has(key) || armed.pinnedRefs.get(key) !== metadata[key]) return false;
+                seenPinned += 1;
+            } else if (key === "cacheLedger" && armed.cacheLedgerFp !== undefined) {
+                if (metadata[key] !== armed.cacheLedgerRef) return false;
+                if (cacheLedgerFingerprint(metadata[key]) !== armed.cacheLedgerFp) return false;
+                seenCacheLedger = true;
+            } else {
+                rest[key] = metadata[key];
+            }
+        }
+        if (seenPinned !== armed.pinnedRefs.size) return false;
+        if (armed.cacheLedgerFp !== undefined && !seenCacheLedger) return false;
+        return JSON.stringify(rest) === armed.restFp;
     }
 
     /** #6780 P0: record that `record` (just ingested by ingestRowsNow) is
@@ -3600,15 +3728,20 @@ export class SessionStore {
      *  heavy legs. Validated against LIVE state at run time — see
      *  scheduleSave's writerOff branch for the gate. */
     private armDurabilitySkip(session: Session, record: PersistedSession): void {
+        if (isDroppedMetadata(session.metadata)) {
+            this.durabilityArms.delete(session.id);
+            return;
+        }
+        const { pinnedRefs, cacheLedgerRef, cacheLedgerFp, restFp } = SessionStore.durabilityMetadataSnapshot(session.metadata);
         this.durabilityArms.set(session.id, {
             epoch: session.revisionEpoch ?? 0,
             messagesRef: session.lastMessages,
             metadata: record.metadata ?? {},
-            // buildRecordForSave already ran above (its
-            // publicSnapshotStoredRefs mutation is idempotent), so this
-            // fingerprint is stable as long as nothing else touches the
-            // metadata before the coalesced build runs.
-            metadataFp: JSON.stringify(session.metadata),
+            metadataRef: session.metadata,
+            pinnedRefs,
+            cacheLedgerRef,
+            cacheLedgerFp,
+            restFp,
         });
     }
 
@@ -3664,7 +3797,7 @@ export class SessionStore {
                     session.decompositionLog === undefined &&
                     !session.contentStoreDirty &&
                     session.pendingLedgerAlign === undefined &&
-                    JSON.stringify(session.metadata) === armed.metadataFp;
+                    SessionStore.durabilityMetadataUnchanged(session.metadata, armed);
                 // #6780 P0 (review F2): single-shot arm — this run made the
                 // decision; the arm must not survive to justify a skip for a
                 // LATER save (a stale arm could match any later epoch exactly
@@ -4044,12 +4177,47 @@ export class SessionStore {
      *  restart restores (buildSession stamps lastMessagesFolded). Mid-turn
      *  saves (inFlight > 0) keep the raw tail: the live turn may still read
      *  it, and snapshotMessages re-arms the raw copy on the next request. */
+    /** Returns the raw message tail for unified SQLite ingest. When
+     *  foldResidentTail already folded session.lastMessages between turns while
+     *  session.transient.pluginMessages.original STILL holds the exact same raw
+     *  array reference that was folded, bridge it back so between-turn plugin
+     *  tool saves (e.g. compress) stay on the O(delta) path and do not overwrite
+     *  the stored raw tailSeqs watermark with a truncated folded envelope. */
+    private rawTailForUnifiedSave(session: Session): CoreMessage[] | undefined {
+        if (session.lastMessagesFolded !== true) return session.lastMessages;
+        const bridge = this.foldedRawTailBridge.get(session);
+        if (
+            bridge !== undefined &&
+            session.lastMessages === bridge.foldedRef &&
+            session.transient?.pluginMessages?.original === bridge.rawRef &&
+            bridge.rawRef.length > 0
+        ) {
+            return bridge.rawRef;
+        }
+        return undefined;
+    }
+
     private foldResidentTail(session: Session): void {
         if (session.inFlight > 0) return;
         const raw = session.lastMessages;
         if (!raw || raw.length === 0) return;
-        session.lastMessages = boundedFoldedSnapshot(session);
+        const wasUnfolded = session.lastMessagesFolded !== true;
+        const prevBridge = wasUnfolded ? undefined : this.foldedRawTailBridge.get(session);
+        const folded = boundedFoldedSnapshot(session);
+        session.lastMessages = folded;
         session.lastMessagesFolded = true;
+        if (wasUnfolded && folded !== undefined && session.transient?.pluginMessages?.original === raw) {
+            this.foldedRawTailBridge.set(session, { foldedRef: folded, rawRef: raw });
+        } else if (
+            prevBridge !== undefined &&
+            prevBridge.foldedRef === raw &&
+            folded !== undefined &&
+            session.transient?.pluginMessages?.original === prevBridge.rawRef
+        ) {
+            this.foldedRawTailBridge.set(session, { foldedRef: folded, rawRef: prevBridge.rawRef });
+        } else {
+            this.foldedRawTailBridge.delete(session);
+        }
     }
 
     /** #5506: the EXACT metadata shape buildRecord persists ({...live,
@@ -4427,6 +4595,22 @@ export class SessionStore {
         await this.ready();
         this.cancelAll();
         await this.shadow?.closeAsync();
+    }
+
+    /** O(1) probe: does the unified store already hold recorded model traffic
+     *  for `id` (requests > 0)? Used by handlePluginSnapshot to reject stale
+     *  post-restart fork-adoption probes for an already-live child WITHOUT
+     *  cold-loading the parent session (or the child). Returns false when the
+     *  unified store is unavailable or the session has 0 requests (so fresh
+     *  fork receipts remain replayable). */
+    async hasPersistedTrafficAsync(id: string): Promise<boolean> {
+        if (!this.enabled || !this.shadow) return false;
+        try {
+            const counters = await this.shadow.sessionCountersAsync(id);
+            return counters !== null && counters.requests > 0;
+        } catch {
+            return false;
+        }
     }
 
     /** Whether a write is currently pending (debounce timer armed) for a id. */

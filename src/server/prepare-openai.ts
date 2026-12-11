@@ -22,9 +22,10 @@ import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, registerPendingDurability, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
+import { assessIdDomainChurn } from "./id-domain-churn.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING, isCodexHost } from "../codex-compact.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, RULE_TOOL_OPENAI, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
@@ -119,6 +120,7 @@ export async function prepareOpenai(
     bodyText?: string,
     bodyParseDeferred = false,
     isReprepare = false,
+    deferDurabilityIngest?: boolean,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -598,6 +600,9 @@ export async function prepareOpenai(
         // lane does (#2373 commit note). Either signal alone stays on the
         // existing paths: framing paste with intact history has no gap; a gap
         // without framing falls through to detectUnannouncedHistoryRewrite.
+        // #8362: resolved before the dsh detection so the churn probe only runs
+        // when the repair pass will actually re-anchor the blocks.
+        const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         let dshRebased = false;
         if (!isTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks);
@@ -607,7 +612,16 @@ export async function prepareOpenai(
             // historical quote/replay of the marker string hits an old id.
             if (dshGap && (carriesDshLocalCompactionSummary(msgs, knownRefsBefore) || carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore))) {
                 const missing = dshGap.expected - dshGap.matched;
-                if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
+                const idChurn = foldMode === "repair" && missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected
+                    ? assessIdDomainChurn(session, msgs, dshGap, sessionId, inboundMessageCount)
+                    : null;
+                if (idChurn !== null) {
+                    // #8362: adjudicated id churn — keep the generic rewrite gates
+                    // below closed exactly like an announced rebase would.
+                    dshRebased = true;
+                    session.metadata.dshIdDomainChurnRescues = ((session.metadata.dshIdDomainChurnRescues as number | undefined) ?? 0) + 1;
+                    log("info", `[${sessionId}] dsh checkpoint framing + id-domain churn only (${idChurn.matched} retained + ${idChurn.claims}/${idChurn.expected} covered id(s) re-anchor onto unchanged content) — keeping ACP compression state, no rebase (#8362)`);
+                } else if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
                     // #3733: a checkpoint carrying our <bili-snapshot v1 …/> tag is one
                     // WE authored (answered locally at the #1729 guard) — same rebase
                     // as a foreign one, but recorded + logged as the intended event.
@@ -658,7 +672,6 @@ export async function prepareOpenai(
         // #8082: repair legacy plugin fold carriers on this lane too — same
         // placement and conditions as the Responses lane (#3587).
         if (pluginMode && !isTitleGen) reconcilePluginFoldCallIds(session, msgs);
-        const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
         if (!isTitleGen) noteSystemPromptFingerprint(session, systemText, { sessionId, log });
         // #1195: pre-turn snapshot of the fold's covered ids — syncBlocks inside
@@ -747,7 +760,9 @@ export async function prepareOpenai(
             // (complete authoritative set — the sweep retires nothing).
             if (wpHit !== undefined) session.lastMessagesFolded = true;
         }
-        snapFlush = await SessionStore.flushOrSkip(session);
+        if (deferDurabilityIngest !== true || !getStore().hasShadow || egressPlaneGateOn() || judgeBaseline !== undefined) {
+            snapFlush = await SessionStore.flushOrSkip(session);
+        }
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
         await yieldToEventLoop();
@@ -1158,12 +1173,26 @@ export async function prepareOpenai(
     // #5403/#5418: on a watermark hit pin only this turn's window — the
     // stashed prefix lives OUTSIDE the Session by design; the fold machinery
     // applies to the pin exactly as it already does for folded sessions.
-    // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
-    getStore().ingestRowsNow(session);
-    // #5874 P2-final: the in-request snapshot flush above already persisted
-    // this revision; re-arm the debounce only if the session mutated since
-    // (stats probes land at the next flush) or the flush never landed.
-    if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    // #3397 durability-before-render (see prepare-anthropic.ts).
+    const commitDurability = () => {
+        getStore().ingestRowsNow(session);
+        // #5874 P2-final: the in-request snapshot flush above already persisted
+        // this revision; re-arm the debounce only if the session mutated since
+        // (stats probes land at the next flush) or the flush never landed.
+        if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    };
+    let deferredDurabilityCommit: (() => void) | undefined;
+    if (deferDurabilityIngest === true) {
+        let committed = false;
+        deferredDurabilityCommit = () => {
+            if (committed) return;
+            committed = true;
+            commitDurability();
+        };
+        registerPendingDurability(session, deferredDurabilityCommit);
+    } else {
+        commitDurability();
+    }
     let wpResponseHeaders: Record<string, string> | undefined;
     if (wpFullText !== undefined && wpOutcome !== null && wpTurnStrip !== undefined) {
         wpResponseHeaders = finalizeWatermarkTurn(session, wpOutcome, {
@@ -1265,7 +1294,7 @@ export async function prepareOpenai(
         const ack = buildAck(sessionId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId), ...(deferredDurabilityCommit !== undefined ? { deferredDurabilityCommit } : {}) } as Prepared;
 }
 
 /** Append the ephemeral nudge to a Gemini `contents` array. Gemini is

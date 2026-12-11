@@ -101,6 +101,65 @@ export function deriveCanonicalMessageId(
   return "h_" + hashId(seed);
 }
 
+export interface CanonicalBaseHint {
+  role: string;
+  contentType: string;
+  toolName: string;
+  rawText: string;
+  baseId: string;
+}
+
+const MAX_HINT_TEXT_LEN = 32_768;
+
+/** Record a lightweight canonical-base-id hint at slot `index` (without holding
+ *  wire sidecars) so full-resend follow-up turns can verify exact seed field
+ *  equality and reuse the base id without re-running canonicalToolArgs or
+ *  SHA-256. Skips huge payloads (>32 KiB) and test-salted calls. */
+export function recordCanonicalHint(
+  hints: (CanonicalBaseHint | undefined)[] | undefined,
+  index: number,
+  role: string,
+  contentType: string,
+  rawText: string,
+  baseId: string,
+  toolName?: string,
+): void {
+  if (hints === undefined || idSalt !== null) return;
+  if (rawText.length > MAX_HINT_TEXT_LEN) return;
+  hints[index] = {
+    role,
+    contentType,
+    toolName: toolName ?? "",
+    rawText,
+    baseId,
+  };
+}
+
+/** Reuse the cached canonical base id from `prevHints[index]` when every
+ *  hash-seed input matches verbatim (role, contentType, toolName, rawText)
+ *  and no test salt is active. Returns null on any mismatch or absence. */
+export function matchCanonicalHint(
+  prevHints: readonly (CanonicalBaseHint | undefined)[] | undefined,
+  index: number,
+  role: string,
+  contentType: string,
+  rawText: string,
+  toolName?: string,
+): string | null {
+  if (prevHints === undefined || idSalt !== null) return null;
+  const cached = prevHints[index];
+  if (
+    cached !== undefined &&
+    cached.role === role &&
+    cached.contentType === contentType &&
+    cached.toolName === (toolName ?? "") &&
+    cached.rawText === rawText
+  ) {
+    return cached.baseId;
+  }
+  return null;
+}
+
 /** #3751 — media fingerprint for image-bearing cores.
  *
  * Pre-#3751 every image core shared the same canonical text ("[image]"), so

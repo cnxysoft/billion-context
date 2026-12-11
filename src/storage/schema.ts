@@ -473,6 +473,35 @@ CREATE TABLE IF NOT EXISTS state_fields (
 );
 `;
 
+/** Row-backed large session metadata fields (foldAnchors, foldPositions,
+ *  foldAnchorOrder, foldEpisodeOrder, recoveredMessageRefAliases,
+ *  foldExpectedRebase) off sessions.metadata_json so steady-state saves do not
+ *  copy multi-MB overflow pages into WAL on every turn. Probe-first, no version
+ *  bump. */
+const METADATA_FIELDS_DDL = `-- Row-backed large session metadata fields off sessions.metadata_json.
+CREATE TABLE IF NOT EXISTS metadata_fields (
+    session_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, field)
+);
+`;
+
+/** Append-only cacheLedger.lines rows off sessions.metadata_json — long
+ *  sessions accumulate tens of thousands of lines (~9 MB+), whereas each turn
+ *  appends only 1 line (~500 B). Keeping lines in their own table turns an
+ *  O(history) rewrite into an O(1) append while leaving cacheLedger.agg/folds
+ *  in sessions.metadata_json for fast listWebSummaries(). Probe-first, no
+ *  version bump. */
+const CACHE_LEDGER_LINES_DDL = `-- Append-only cacheLedger.lines rows off sessions.metadata_json.
+CREATE TABLE IF NOT EXISTS cache_ledger_lines (
+    session_id TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    line_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, ord)
+);
+`;
+
 /** #6785 perf (proposal discussions/7398 + revised design discussions/7439,
  *  owner design 2026-11-20/21, MATERIALIZED form discussions/7773 owner
  *  ruling 2026-11-26): the EGRESS STATE LOG — the op-log view of the
@@ -712,6 +741,21 @@ export function migrateSchema(db: {
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'state_fields'")
         .get();
     if (legacy && !hasStateFields) db.exec(STATE_FIELDS_DDL);
+    // Row-backed large metadata fields + append-only cacheLedger.lines — own probes (same discipline, no bump).
+    // Create whenever legacyTables is true OR an existing legacy DB (already carrying `messages`)
+    // is upgraded with egressPlane enabled (legacyTables: false), while keeping fresh 8-table
+    // egress DBs untouched.
+    const hasLegacyGroup = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'messages'")
+        .get() !== undefined;
+    const hasMetadataFields = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'metadata_fields'")
+        .get();
+    if ((legacy || hasLegacyGroup) && !hasMetadataFields) db.exec(METADATA_FIELDS_DDL);
+    const hasCacheLedgerLines = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cache_ledger_lines'")
+        .get();
+    if ((legacy || hasLegacyGroup) && !hasCacheLedgerLines) db.exec(CACHE_LEDGER_LINES_DDL);
     // egress-mode convergence (KDD #25, discussions/7735): an eg-mode fresh
     // DB skipped the legacy group at v1 time (and never takes the versioned
     // steps again once user_version reached the current one), so a flag-off

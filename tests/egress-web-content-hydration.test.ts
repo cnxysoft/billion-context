@@ -36,6 +36,8 @@ import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import type { EgressBlockOp, EgressBlockSnapshot } from "../src/storage/egress-block.ts";
 import { buildBlockContent, buildMessageContent, buildSessionDetail } from "../src/web/sessions-data.ts";
+import { identityOfStoredContent } from "../src/storage/identity.ts";
+import { sha256Hex } from "../src/storage/store.ts";
 
 type Db = SqliteDatabase;
 
@@ -132,6 +134,17 @@ test("#8378: egress sessions hydrate web message + block content from the op log
         assert.equal(byId.get("u4")!.role, "user");
         assert.equal((JSON.parse(byId.get("u4")!.content) as { id?: string }).id, "u4", "the bytes ARE the stored message");
         assert.deepEqual(store.unifiedMessageContentByIds(sid, ["nope"]), [], "unknown ids come back absent");
+
+        // #8378 follow-up: the image-restore fallback (recoveredMessageContent /
+        // uniqueLiveMessageContent) must serve 7-table egress sessions from the
+        // op log too — the legacy messages query throws "no such table" here.
+        const u4Bytes = byId.get("u4")!.content;
+        const u4Identity = identityOfStoredContent(u4Bytes);
+        assert.equal(store.unifiedRecoveredMessageContent(sid, "u4", sha256Hex(u4Bytes), u4Identity), u4Bytes, "recovered getter serves the flow bytes");
+        assert.equal(store.unifiedRecoveredMessageContent(sid, "u4", "0".repeat(64), u4Identity), null, "a hash mismatch still rejects");
+        assert.equal(store.unifiedRecoveredMessageContent(sid, "u4", sha256Hex(u4Bytes), "sha256:deadbeef"), null, "an identity mismatch still rejects");
+        assert.equal(store.unifiedUniqueLiveMessageContent(sid, "u4"), u4Bytes, "the unique live getter serves the flow bytes");
+        assert.equal(store.unifiedUniqueLiveMessageContent(sid, "nope"), null, "unknown ids stay absent");
 
         // Part-suffixed wire ids decode (#8098): x#p2 → (msgid x, part_num 2);
         // the bare element id has NO head row and stays absent.

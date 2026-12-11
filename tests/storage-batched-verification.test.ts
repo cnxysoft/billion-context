@@ -113,11 +113,41 @@ for (const asyncLane of [false, true]) {
     });
 }
 
+test("read-back header detects reference and metadata drift while preserving canonical equality", (t) => {
+    for (const change of ["canonical-equal", "metadata", "missing", "null-metadata", "ref"] as const) {
+        const { store, shadow, dbPath, view } = fixture(t);
+        view.metadata.foldPositions = ["first", "second"];
+        view.metadata.cacheLedger = { runs: [{ n: 2, at: 1_700_000_000_000 }] };
+        changeBeforeRead(t, store, dbPath, (db) => {
+            if (change === "ref") {
+                db.prepare("UPDATE refs SET ref = ?, ref_num = ? WHERE session_id = ? AND raw_id = ?")
+                    .run("m00002", 2, view.id, "ghost");
+                return;
+            }
+            const metadata: Record<string, unknown> = {
+                cacheLedger: { runs: [{ at: 1_700_000_000_001, n: 2 }] },
+                foldPositions: change === "metadata" ? ["second", "first"] : ["first", "second"],
+            };
+            if (change === "missing") {
+                delete metadata.foldPositions;
+                db.prepare("DELETE FROM metadata_fields WHERE session_id = ? AND field = ?").run(view.id, "foldPositions");
+            }
+            db.prepare("UPDATE sessions SET metadata_json = ? WHERE session_id = ?")
+                .run(JSON.stringify(change === "null-metadata" ? null : metadata), view.id);
+        });
+        shadow.record(view);
+        const matched = change === "canonical-equal";
+        assert.equal(shadow.stats.verifyOk, Number(matched), change);
+        assert.equal(shadow.stats.verifyDrift, Number(!matched), change);
+        assert.equal(store.ingestWatermark(view.id) !== null, matched, change);
+    }
+});
+
 test("a changed message beyond the first batch trips drift and clears the watermark", (t) => {
     const { store, shadow, dbPath, view } = fixture(t);
     changeBeforeRead(t, store, dbPath, (db) => {
         const row = db.prepare("SELECT content_hash FROM messages WHERE session_id = ? AND msg_id = ?").get(view.id, "raw-70") as { content_hash: string };
-        db.prepare("UPDATE content SET bytes = ? WHERE hash = ?").run(Buffer.from(JSON.stringify({ ...message(70), text: "changed" })), row.content_hash);
+        db.prepare("UPDATE content SET bytes = ? WHERE hash = ?").run(Buffer.from(JSON.stringify({ ...message(70), text: "altered 70" })), row.content_hash);
     });
     shadow.record(view);
     assert.equal(shadow.stats.verifyDrift, 1, shadow.stats.lastError ?? "changed content must drift");
@@ -163,4 +193,31 @@ test("missing and retired tail rows remain visible as drift", (t) => {
         assert.equal(shadow.stats.verifyDrift, 1, shadow.stats.lastError ?? "missing referenced message must drift");
         assert.equal(store.ingestWatermark(view.id), null);
     }
+});
+
+test("asyncVerify slices verification off the record() tick for large sessions and aborts cleanly on superseding saves", async (t) => {
+    const { shadow, view } = fixture(t);
+    const largeMessages = Array.from({ length: 320 }, (_, i) => message(i));
+    const largeView: LegacySessionLike = { ...view, lastMessages: largeMessages, pluginSnapshot: undefined };
+
+    shadow.record(largeView, undefined, undefined, { asyncVerify: true });
+    assert.equal(shadow.stats.verifySamples, 0, "large asyncVerify must not block synchronously inside record()");
+
+    // A superseding deferVerify save (next turn's pre-forward durability ingest)
+    // aborts the in-flight background verify and keeps verification pending.
+    const nextView: LegacySessionLike = { ...largeView, lastMessages: [...largeMessages, message(320)] };
+    shadow.record(nextView, undefined, undefined, { deferVerify: true });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(shadow.stats.verifySamples, 0, "aborted asyncVerify must not complete stale work after a superseding deferVerify save");
+
+    // The subsequent non-deferred asyncVerify save runs to completion across ticks.
+    const finalView: LegacySessionLike = { ...nextView, lastMessages: [...nextView.lastMessages!, message(321)] };
+    shadow.record(finalView, undefined, undefined, { asyncVerify: true });
+    const deadline = Date.now() + 2000;
+    while (shadow.stats.verifySamples < 1 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(shadow.stats.verifySamples, 1, "background sliced verify completes across ticks");
+    assert.equal(shadow.stats.verifyOk, 1, shadow.stats.lastError ?? "asyncVerify must pass cleanly");
+    assert.equal(shadow.stats.verifyDrift, 0);
 });

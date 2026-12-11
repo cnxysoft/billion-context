@@ -4,8 +4,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore } from "../src/persist.ts";
+import { getCacheLedger } from "../src/cache-ledger.ts";
+import { buildRefRows, planIngest, serializeSessionMetadata, type LegacySessionLike } from "../src/storage/ingest.ts";
+import { slimCcrEnvelope } from "../src/storage/slim.ts";
 import { snapshotMessages, type Session } from "../src/session.ts";
 import type { CoreMessage } from "acp-kernel";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 /**
  * #6780 P0: with the pure-SQLite default (#6480, JSON writer off) the prepare
@@ -72,6 +76,7 @@ interface Harness {
     /** Arm the sidecar record() spy (call right after the first
      *  ingestRowsNow). Returns the ingest counter. */
     spy: () => Count;
+    shadowStats: () => { ingests: number; verifySamples: number; verifyOk: number; verifyDrift: number };
     /** Bump the epoch exactly like session.ts markDirty does and schedule the
      *  save (calling session.markDirty would hit the module-singleton store,
      *  not the harness store). */
@@ -95,7 +100,10 @@ async function withHarness(run: (h: Harness) => Promise<void>): Promise<void> {
     try {
         const store = new SessionStore({ dir, debounceMs: 60_000, enabled: true });
         const anyStore = store as unknown as {
-            shadow: { record: (...args: unknown[]) => unknown };
+            shadow: {
+                record: (...args: unknown[]) => unknown;
+                stats: { ingests: number; verifySamples: number; verifyOk: number; verifyDrift: number };
+            };
             scheduleSave: (s: Session) => void;
             lastSaveLanded: Map<string, boolean>;
             ingestRowsNow: (s: Session) => void;
@@ -109,6 +117,7 @@ async function withHarness(run: (h: Harness) => Promise<void>): Promise<void> {
                 anyStore.shadow.record = (...args: unknown[]) => { ingests++; return real(...args); };
                 return () => ingests;
             },
+            shadowStats: () => ({ ...anyStore.shadow.stats }),
             markDirty: () => {
                 session.revisionEpoch = (session.revisionEpoch ?? 0) + 1;
                 anyStore.scheduleSave(session);
@@ -205,4 +214,161 @@ test("#6780 P0 (F2): the arm is single-shot — a later standalone markDirty can
         await settle();
         assert.equal(ingests(), 2, "a stale arm must not justify skipping a save it never covered");
     });
+});
+
+test("ingestRowsNow defers sampled read-back verification to the next non-deferred save", async () => {
+    await withHarness(async ({ session, ingestRowsNow, shadowStats, markDirty, settle }) => {
+        ingestRowsNow();
+        assert.equal(shadowStats().ingests, 1, "durability ingest committed synchronously");
+        assert.equal(shadowStats().verifySamples, 0, "pre-send ingestRowsNow must defer sampled read-back verify off TTFT");
+
+        // Same-tick prepare markDirty skips via durability arm (still deferred).
+        markDirty();
+        await settle();
+        assert.equal(shadowStats().verifySamples, 0, "skipped coalesced build keeps verify deferred until a real post-turn save");
+
+        // Post-turn save runs the deferred sampled verify.
+        session.stats.outputTokens += 1;
+        markDirty();
+        await settle();
+        assert.equal(shadowStats().verifySamples, 1, "next non-deferred save runs the deferred verify sample");
+        assert.equal(shadowStats().verifyOk, 1, "deferred verify sample must pass");
+        assert.equal(shadowStats().verifyDrift, 0, "no drift");
+    });
+});
+
+test("#6780 P0: durability skip detects both regular metadata mutations and replaced reconcile snapshot keys", async () => {
+    await withHarness(async ({ session, ingestRowsNow, spy, markDirty, settle }) => {
+        session.metadata.foldAnchors = { a: { n: "h1" } };
+        ingestRowsNow();
+        const ingests = spy();
+
+        // Replacing a pinned reconcile key defeats the skip.
+        session.metadata.foldAnchors = { a: { n: "h2" } };
+        markDirty();
+        await settle();
+        assert.equal(ingests(), 1, "replacing foldAnchors must defeat the durability skip");
+
+        // Re-arm and mutate a non-pinned metadata key (e.g. probeFlag).
+        ingestRowsNow();
+        const before = ingests();
+        session.metadata.probeFlag = 1;
+        markDirty();
+        await settle();
+        assert.equal(ingests(), before + 1, "mutating a regular metadata key must defeat the durability skip");
+
+        // Re-arm with a live cacheLedger, verify unchanged skips, and mutating via getCacheLedger defeats the skip.
+        const led = getCacheLedger(session);
+        ingestRowsNow();
+        const beforeUnchanged = ingests();
+        markDirty();
+        await settle();
+        assert.equal(ingests(), beforeUnchanged, "unchanged cacheLedger keeps the durability skip active");
+
+        ingestRowsNow();
+        const beforeMutated = ingests();
+        getCacheLedger(session).sampleSeq += 1;
+        markDirty();
+        await settle();
+        assert.equal(ingests(), beforeMutated + 1, "mutating cacheLedger via getCacheLedger must defeat the durability skip");
+        assert.equal(led.sampleSeq, 1);
+    });
+});
+
+test("serializeSessionMetadata and buildRefRows match uncached serialization across mutations", () => {
+    const fakeSession = { id: "s1", metadata: {}, state: { blocks: [] } } as unknown as Parameters<typeof getCacheLedger>[0];
+    const led = getCacheLedger(fakeSession);
+    const anchors = { a: { n: "h1", c: "text" } };
+    const order = ["a", "b"];
+    const positions = { ids: ["a", "b"], canon: ["c1", "c2"] };
+    const meta: Record<string, unknown> = {
+        cacheLedger: led,
+        foldAnchors: anchors,
+        foldAnchorOrder: order,
+        foldPositions: positions,
+        small: "v1",
+        omitted: undefined,
+    };
+    assert.equal(serializeSessionMetadata(meta), JSON.stringify(meta), "cold serialization matches JSON.stringify byte-for-byte");
+    assert.equal(serializeSessionMetadata(meta), JSON.stringify(meta), "warm cache hit matches JSON.stringify byte-for-byte");
+
+    // Mutate cacheLedger via getCacheLedger and directly; both must invalidate.
+    getCacheLedger(fakeSession).sampleSeq += 1;
+    assert.equal(serializeSessionMetadata(meta), JSON.stringify(meta), "getCacheLedger mutation invalidates cached JSON");
+    led.lines.push({ seq: 1, at: 100, input: 10, cached: 5, output: 2, hitPct: 50, tr: 0, cr: 0, nc: 5 } as never);
+    assert.equal(serializeSessionMetadata(meta), JSON.stringify(meta), "direct structural cacheLedger mutation invalidates cached JSON");
+
+    // Replace foldAnchors / extend foldAnchorOrder / mutate small key.
+    meta.foldAnchors = { a: { n: "h2", c: "text" } };
+    order.push("c");
+    meta.small = "v2";
+    assert.equal(serializeSessionMetadata(meta), JSON.stringify(meta), "fold snapshot replacement and array append stay byte-identical");
+
+    // buildRefRows: cold, warm identical, append, edit, delete.
+    const byRaw: Record<string, string> = { r1: "m00001", r2: "m00002" };
+    const expected = () => Object.entries(byRaw).map(([rawId, ref], ord) => ({ ord, rawId, ref, refNum: Number(ref.slice(1)) }));
+    assert.deepEqual(buildRefRows(byRaw), expected());
+    assert.deepEqual(buildRefRows(byRaw), expected());
+    byRaw.r3 = "m00003";
+    assert.deepEqual(buildRefRows(byRaw), expected());
+    byRaw.r2 = "m00099";
+    assert.deepEqual(buildRefRows(byRaw), expected());
+    delete byRaw.r1;
+    assert.deepEqual(buildRefRows(byRaw), expected());
+});
+
+test("planIngest cached contentStore (ccrJson/ccrEntries) and orphansJson stay exact across mutations", () => {
+    const contentStore: NonNullable<LegacySessionLike["contentStore"]> = {
+        version: 1,
+        byHash: { h1: "r1" },
+        byRef: { r1: { text: "payload-1" } },
+    };
+    const blockContents = new Map<string, { one: { text: string; count: number } | null; full: { text: string; count: number } }>([
+        ["orphan_1", { one: { text: "one-1", count: 1 }, full: { text: "full-1", count: 1 } }],
+    ]);
+    const legacy: LegacySessionLike = {
+        id: "ccr-orphan-cache-test",
+        createdAt: 1,
+        lastSeen: 2,
+        meta: {},
+        stats: {},
+        metadata: {},
+        state: {
+            nextBlockId: 1,
+            nextRunId: 1,
+            blocks: [],
+            deadRefs: [],
+            messageRefs: { byRaw: {}, byRef: {} },
+        },
+        blockContents: blockContents as unknown as LegacySessionLike["blockContents"],
+        contentStore,
+    };
+
+    const p1 = planIngest(legacy);
+    assert.equal(p1.session.ccrJson, JSON.stringify(slimCcrEnvelope(contentStore)));
+    assert.equal(p1.ccrEntries.length, 1);
+    assert.equal(p1.session.orphansJson, JSON.stringify({ orphan_1: { one: { text: "one-1", count: 1 }, full: { text: "full-1", count: 1 } } }));
+
+    // Warm cache hit
+    const p2 = planIngest(legacy);
+    assert.equal(p2.session.ccrJson, p1.session.ccrJson);
+    assert.deepEqual(p2.ccrEntries, p1.ccrEntries);
+    assert.equal(p2.session.orphansJson, p1.session.orphansJson);
+
+    // In-place mutations must invalidate both caches immediately
+    contentStore.byRef.r2 = { text: "payload-2" };
+    contentStore.byHash.h2 = "r2";
+    blockContents.set("orphan_2", { one: null, full: { text: "full-2", count: 2 } });
+    const p3 = planIngest(legacy);
+    assert.equal(p3.session.ccrJson, JSON.stringify(slimCcrEnvelope(contentStore)));
+    assert.equal(p3.ccrEntries.length, 2);
+    assert.equal(p3.session.orphansJson, JSON.stringify({
+        orphan_1: { one: { text: "one-1", count: 1 }, full: { text: "full-1", count: 1 } },
+        orphan_2: { one: null, full: { text: "full-2", count: 2 } },
+    }));
+
+    // Deletion must clear orphansJson cleanly
+    blockContents.clear();
+    const p4 = planIngest(legacy);
+    assert.equal(p4.session.orphansJson, null);
 });

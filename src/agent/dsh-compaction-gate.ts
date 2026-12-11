@@ -22,8 +22,8 @@ import { logHostEvent } from "./host-log.js";
  *  publishes). */
 export type LoaderFace = { loader?: { entries?: () => Iterable<unknown> } };
 
-type GateContext = CompactionDisableHost & {
-    inject?: (deps: string[], callback: (inner: LoaderFace) => void) => unknown;
+type GateContext = Omit<CompactionDisableHost, "inject"> & {
+    inject?: (deps: string[], callback: (inner: CompactionDisableHost & LoaderFace) => void) => unknown;
 };
 
 export const name = "bili-compaction-gate";

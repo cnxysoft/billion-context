@@ -752,3 +752,301 @@ test("watermark: completeLog sweep skips lane-owned sessions (#3248/#3285)", () 
         rmBestEffort(dir);
     }
 });
+
+for (const size of [2, 4096]) test(`full replay skips refcount writes only for already stored messages (${size} rows)`, (t) => {
+    const dir = tmpdir("bili-wm-replay-noop-");
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    try {
+        const db = (store as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
+        const id = "replay-noop";
+        const history = Array.from({ length: size }, (_, i) => msg(i));
+        const save = (tail: CoreMessage[]) => store.ingestSession(planIngest(mkLegacy(id, tail)), undefined, { completeLog: true });
+        const cas = () => db.prepare("SELECT hash, refcount FROM content ORDER BY hash").all();
+        assert.equal(save(history), true);
+        const rows = store.getMessages(id);
+        const before = cas();
+        const prepare = db.prepare.bind(db);
+        const writes: string[] = [];
+        let batchQueries = 0;
+        t.mock.method(db, "prepare", (sql: string) => {
+            const statement = prepare(sql);
+            if (sql.includes("FROM json_each(?) AS j")) {
+                const all = statement.all.bind(statement);
+                t.mock.method(statement, "all", (...args: unknown[]) => {
+                    batchQueries++;
+                    return all(...args);
+                });
+            }
+            if (/^(?:INSERT INTO content|UPDATE content SET refcount|INSERT OR IGNORE INTO messages)/.test(sql)) {
+                const run = statement.run.bind(statement);
+                t.mock.method(statement, "run", (...args: unknown[]) => {
+                    writes.push(sql);
+                    return run(...args);
+                });
+            }
+            return statement;
+        });
+        assert.equal(save(history), true);
+        assert.equal(writes.length, 0);
+        assert.equal(batchQueries, size === 4096 ? 8 : 0);
+        assert.deepEqual(store.getMessages(id), rows);
+        assert.deepEqual(cas(), before);
+
+        assert.equal(save([...history, msg(size)]), true);
+        assert.equal(writes.filter(sql => sql.startsWith("INSERT OR IGNORE INTO messages")).length, 1);
+        assert.equal(store.getMessages(id).length, size + 1);
+        assert.equal(cas().length, before.length + 1);
+    } finally {
+        store.close();
+        rmBestEffort(dir);
+    }
+});
+
+test("bounded remaps restore retired media at its old seq and append past omitted history", (t) => {
+    const dir = tmpdir("bili-wm-bounded-remap-");
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    try {
+        const id = "wm-bounded-remap";
+        const photo = { ...msg(1), imageBase64: "QUJD".repeat(700) };
+        const initial = Array.from({ length: 180 }, (_, i) => i === 1 ? photo : msg(i));
+        const save = (messages: CoreMessage[], completeLog: boolean) => {
+            assert.equal(store.ingestSession(planIngest(mkLegacy(id, messages)), undefined, { completeLog }), true);
+        };
+        save(initial, true);
+        const before = store.getMessages(id);
+        assert.match(before[1].content, /QUJD/);
+
+        const db = (store as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
+        const prepare = db.prepare.bind(db);
+        const queries: string[] = [];
+        t.mock.method(db, "prepare", (sql: string) => {
+            queries.push(sql);
+            return prepare(sql);
+        });
+        const latest = initial.at(-1)!;
+        save([latest], true);
+        assert.equal(queries.some((sql) => sql.includes("INDEXED BY idx_messages_msg_id")), false);
+        assert.ok(queries.some((sql) => sql.includes("FROM messages WHERE session_id = ? ORDER BY seq")));
+        assert.deepEqual(store.getMessages(id).map(({ seq }) => seq), [179]);
+
+        queries.length = 0;
+        const appended = msg(180);
+        save([photo, appended], false);
+        assert.ok(queries.some((sql) => sql.includes("INDEXED BY idx_messages_msg_id")));
+        assert.equal(queries.some((sql) => sql.includes("FROM messages WHERE session_id = ? ORDER BY seq")), false);
+        const after = store.getMessages(id);
+        assert.deepEqual(after.map(({ seq }) => seq), [1, 179, 180]);
+        assert.equal(after[0].content, before[1].content);
+        assert.equal(after[0].contentHash, before[1].contentHash);
+        assert.deepEqual(store.ingestWatermark(id), { seq: 180, tailSeqs: [1, 180] });
+        assert.equal(store.getMessages(id, { includeRetired: true }).length, 181);
+    } finally {
+        store.close();
+        rmBestEffort(dir);
+    }
+});
+
+test("large ref ledgers compare the whole stored prefix and fall back for edits and pruning", (t) => {
+    const dir = tmpdir("bili-wm-ref-prefix-");
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    try {
+        const db = (store as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
+        const prepare = db.prepare.bind(db);
+        const queries: string[] = [];
+        t.mock.method(db, "prepare", (sql: string) => {
+            queries.push(sql);
+            return prepare(sql);
+        });
+        const legacy = mkLegacy("large-ref-ledger", [msg(0)]);
+        const byRaw = legacy.state.messageRefs.byRaw;
+        for (let i = 1; i <= 8200; i++) byRaw[`ref-${i}`] = `m${String(i).padStart(5, "0")}`;
+        byRaw['special "\\😀'] = "BLOCKED";
+        const save = (expectFallback: boolean) => {
+            const plan = planIngest(legacy);
+            queries.length = 0;
+            assert.equal(store.ingestSession(plan), true);
+            assert.ok(queries.some((sql) => sql.includes("json_group_array(json_array(ord")));
+            assert.equal(queries.some((sql) => sql.includes("SELECT raw_id, ord, ref, ref_num FROM refs")), expectFallback);
+            assert.deepEqual(store.getRefs(legacy.id), plan.refs);
+        };
+
+        save(true);
+        save(false);
+        byRaw.appended = "m08201";
+        save(false);
+        prepare("UPDATE refs SET ref = ?, ref_num = NULL WHERE session_id = ? AND raw_id = ?").run("BLOCKED", legacy.id, "ref-4100");
+        save(true);
+        delete byRaw["ref-3000"];
+        save(true);
+        save(false);
+    } finally {
+        store.close();
+        rmBestEffort(dir);
+    }
+});
+
+test("delta saves reuse unchanged block coverage bounds and committed ref prefixes, falling back on edits or newly covered messages", (t) => {
+    const dir = tmpdir("bili-wm-delta-reuse-");
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    try {
+        const db = (store as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
+        const prepare = db.prepare.bind(db);
+        const queries: string[] = [];
+        t.mock.method(db, "prepare", (sql: string) => {
+            queries.push(sql);
+            return prepare(sql);
+        });
+        const msgs = [msg(0), msg(1), msg(2)];
+        const legacy = mkLegacy("delta-reuse-session", msgs);
+        const byRaw = legacy.state.messageRefs.byRaw;
+        for (let i = 1; i <= 8200; i++) byRaw[`ref-${i}`] = `m${String(i).padStart(5, "0")}`;
+        legacy.state.blocks = [{
+            blockId: "b1",
+            summary: "summary 1",
+            effectiveMessageIds: [msgs[0]!.id, msgs[1]!.id],
+            directMessageIds: [msgs[0]!.id, msgs[1]!.id],
+            startRef: "m00001",
+            endRef: "m00002",
+            tier: 1,
+            active: true,
+            createdAt: 1000,
+        } as unknown as (typeof legacy.state.blocks)[number]];
+        legacy.blockContents.set("b1", { one: { text: "one", count: 2 }, full: { text: "full", count: 2 } });
+
+        // Initial full ingest establishes bounds [0, 1] and committed ref prefix.
+        assert.equal(store.ingestSession(planIngest(legacy), undefined, { completeLog: true }), true);
+        const b1Initial = store.getBlocks(legacy.id);
+        assert.equal(b1Initial[0]!.startSeq, 0);
+        assert.equal(b1Initial[0]!.endSeq, 1);
+
+        // Delta save appending 1 uncovered message + 1 ref skips block span scan AND ref json_group_array.
+        const m3 = msg(3);
+        legacy.lastMessages = [...msgs, m3];
+        byRaw[m3.id] = "m08201";
+        const mark1 = store.ingestWatermark(legacy.id)!;
+        const boundary1 = store.probeIngestBoundary(legacy.id, mark1.seq)!;
+        const deltaPlan1 = planIngestDelta(legacy, mark1.seq, mark1.tailSeqs, { msgId: boundary1.msgId, contentHash: boundary1.contentHash }, true)!;
+        queries.length = 0;
+        assert.equal(store.ingestSession(deltaPlan1, {
+            trustedSeq: mark1.seq,
+            boundaryMsgId: boundary1.msgId,
+            boundaryHash: boundary1.contentHash,
+            trustedTailSeqs: mark1.tailSeqs,
+        }), true);
+        assert.equal(queries.some((sql) => sql.includes("json_group_array(json_array(ord")), false, "delta append skips full ref prefix JSON aggregation");
+        assert.equal(queries.some((sql) => sql.includes("FROM messages WHERE session_id = ? AND msg_id IN")), false, "unchanged block skips covered-seq query");
+        assert.equal(queries.some((sql) => sql.includes("SELECT msg_id, seq, retired_at FROM messages")), false, "unchanged block skips full messages scan");
+        assert.deepEqual(store.getRefs(legacy.id), deltaPlan1.refs);
+
+        // Counterfactual 1: adding a new block on a delta save resolves its seq bounds accurately.
+        const m4 = msg(4);
+        legacy.lastMessages = [...legacy.lastMessages, m4];
+        byRaw[m4.id] = "m08202";
+        legacy.state.blocks.push({
+            blockId: "b2",
+            summary: "summary 2",
+            effectiveMessageIds: [msgs[2]!.id, m3.id],
+            directMessageIds: [msgs[2]!.id, m3.id],
+            startRef: "m00003",
+            endRef: "m08201",
+            tier: 1,
+            active: true,
+            createdAt: 2000,
+        } as unknown as (typeof legacy.state.blocks)[number]);
+        legacy.blockContents.set("b2", { one: { text: "one2", count: 2 }, full: { text: "full2", count: 2 } });
+        const mark2 = store.ingestWatermark(legacy.id)!;
+        const boundary2 = store.probeIngestBoundary(legacy.id, mark2.seq)!;
+        const deltaPlan2 = planIngestDelta(legacy, mark2.seq, mark2.tailSeqs, { msgId: boundary2.msgId, contentHash: boundary2.contentHash }, true)!;
+        assert.equal(store.ingestSession(deltaPlan2, {
+            trustedSeq: mark2.seq,
+            boundaryMsgId: boundary2.msgId,
+            boundaryHash: boundary2.contentHash,
+            trustedTailSeqs: mark2.tailSeqs,
+        }), true);
+        const blocksAfter2 = store.getBlocks(legacy.id);
+        assert.equal(blocksAfter2[1]!.blockId, "b2");
+        assert.equal(blocksAfter2[1]!.startSeq, 2);
+        assert.equal(blocksAfter2[1]!.endSeq, 3);
+
+        // Counterfactual 2: pruning a ref on a delta save falls back and removes the deleted ref.
+        delete byRaw["ref-100"];
+        const m5 = msg(5);
+        legacy.lastMessages = [...legacy.lastMessages, m5];
+        byRaw[m5.id] = "m08203";
+        const mark3 = store.ingestWatermark(legacy.id)!;
+        const boundary3 = store.probeIngestBoundary(legacy.id, mark3.seq)!;
+        const deltaPlan3 = planIngestDelta(legacy, mark3.seq, mark3.tailSeqs, { msgId: boundary3.msgId, contentHash: boundary3.contentHash }, true)!;
+        assert.equal(store.ingestSession(deltaPlan3, {
+            trustedSeq: mark3.seq,
+            boundaryMsgId: boundary3.msgId,
+            boundaryHash: boundary3.contentHash,
+            trustedTailSeqs: mark3.tailSeqs,
+        }), true);
+        assert.deepEqual(store.getRefs(legacy.id), deltaPlan3.refs);
+
+        // Full completeLog ingest reuses remapPlanToAbsolute's full-table rows
+        // for both the stale-row sweep and covered-seq span resolution, avoiding
+        // two redundant full scans of messages while retiring/reactivating accurately.
+        const m6 = msg(6);
+        // Drop m5 (should retire) and append m6 (should insert live + cover in b3).
+        legacy.lastMessages = [...legacy.lastMessages.slice(0, -1), m6];
+        byRaw[m6.id] = "m08204";
+        legacy.state.blocks.push({
+            blockId: "b3",
+            summary: "summary 3",
+            effectiveMessageIds: [m4.id, m6.id],
+            directMessageIds: [m4.id, m6.id],
+            startRef: "m08202",
+            endRef: "m08204",
+            tier: 1,
+            active: true,
+            createdAt: 3000,
+        } as unknown as (typeof legacy.state.blocks)[number]);
+        legacy.blockContents.set("b3", { one: { text: "one3", count: 2 }, full: { text: "full3", count: 2 } });
+        queries.length = 0;
+        store.ingestSession(planIngest(legacy), undefined, { completeLog: true });
+        assert.equal(queries.some((sql) => sql.includes("SELECT seq, msg_id, identity, retired_at FROM messages WHERE session_id = ?")), false, "completeLog sweep reuses remap rows");
+        assert.equal(queries.some((sql) => sql.includes("SELECT msg_id, seq, retired_at FROM messages WHERE session_id = ?")), false, "full ingest covered-seq bounds reuse remap + inserted rows");
+        assert.equal(queries.some((sql) => sql.includes("SELECT msg_id, seq FROM messages WHERE session_id = ? AND msg_id IN")), false, "full ingest covered-seq bounds skip batched IN queries");
+        const liveAfterFull = store.getMessages(legacy.id).map((row) => row.msgId);
+        assert.equal(liveAfterFull.includes(m5.id), false, "dropped m5 retired by reused sweep");
+        assert.equal(liveAfterFull.includes(m6.id), true, "new m6 inserted live");
+        const b3 = store.getBlocks(legacy.id).find((b) => b.blockId === "b3");
+        assert.ok(b3);
+        const m4Seq = store.getMessages(legacy.id).find((row) => row.msgId === m4.id)!.seq;
+        const m6Seq = store.getMessages(legacy.id).find((row) => row.msgId === m6.id)!.seq;
+        assert.equal(b3.startSeq, m4Seq);
+        assert.equal(b3.endSeq, m6Seq);
+
+        // Reactivate m5 via a second full completeLog ingest and verify bounds include it again.
+        legacy.lastMessages = [...legacy.lastMessages, m5];
+        queries.length = 0;
+        store.ingestSession(planIngest(legacy), undefined, { completeLog: true });
+        assert.equal(queries.some((sql) => sql.includes("SELECT seq, msg_id, identity, retired_at FROM messages WHERE session_id = ?")), false);
+        assert.equal(store.getMessages(legacy.id).some((row) => row.msgId === m5.id), true, "m5 reactivated cleanly");
+
+        // Steady-state delta after a full ingest uses the committed block
+        // snapshot and skips reading payload_json from blocks altogether.
+        const m7 = msg(7);
+        legacy.lastMessages = [...legacy.lastMessages, m7];
+        byRaw[m7.id] = "m08205";
+        const mark4 = store.ingestWatermark(legacy.id)!;
+        const boundary4 = store.probeIngestBoundary(legacy.id, mark4.seq)!;
+        const deltaPlan4 = planIngestDelta(legacy, mark4.seq, mark4.tailSeqs, { msgId: boundary4.msgId, contentHash: boundary4.contentHash }, true)!;
+        queries.length = 0;
+        assert.equal(store.ingestSession(deltaPlan4, {
+            trustedSeq: mark4.seq,
+            boundaryMsgId: boundary4.msgId,
+            boundaryHash: boundary4.contentHash,
+            trustedTailSeqs: mark4.tailSeqs,
+        }), true);
+        assert.equal(
+            queries.some((sql) => sql.includes("payload_json FROM blocks WHERE session_id = ?")),
+            false,
+            "steady-state delta save must skip full blocks payload_json read via committed block snapshot",
+        );
+    } finally {
+        store.close();
+        rmBestEffort(dir);
+    }
+});

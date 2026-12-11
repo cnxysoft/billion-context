@@ -1,13 +1,15 @@
 import http from "node:http";
 import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts, RenderStrategy } from "acp-kernel";
 import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
+import { bodyMightCarryImages, collectIncomingImageCandidates, type IncomingImageCandidate } from "../image-restore.js";
+import { countImagesInParsedBody, imageTokensInParsedBody } from "../image-tokens.js";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { resolveAbsorbSettings } from "../compress-settings.js";
 import { effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions } from "../config.js";
 import { currentCalibrationFactor, strippedResponseIdWarning } from "../util.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
+import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageReserveFromTotals, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot } from "./responses-ordering.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -15,19 +17,21 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
+import type { CanonicalBaseHint } from "acp-kernel/wire";
 import { dropWhitespaceResponsesMessageIndices, normalizeResponsesMessageItems, sanitizeResponsesInputIds, shrinkParallelMsgIds } from "../loop/adapter-responses.js";
-import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { hasCleanFoldReconcileWitness, METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
-import { runStage0 } from "../snapshot/stage0.js";
+import { runStage0, type Stage0PrefixPinCache } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
 import { extractResponsesWireIds } from "../identity-codex.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, registerPendingDurability, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
+import { assessIdDomainChurn } from "./id-domain-churn.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
@@ -40,26 +44,42 @@ import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
-import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js";
+import { estimateCoreMessages, estimateCoreMessagesUpper, estimateResponsesInputArrayTokens } from "../preflight.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
-import { reconcilePluginFoldCallIds } from "../plugin.js";
-import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
+import { isComparableWireHistory, pluginAgentHeader, pluginConversationHeader, reconcilePluginFoldCallIds } from "../plugin.js";
+import { logRawStripCounts, markerArtifactCount, stripRawStage, type RawStripCounts } from "../marker/engine.js";
 import { egressPlaneGateOn, imageRescaleMaxDim, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore, getStore } from "../persist.js";
 import { applyImageRescaleItems } from "../image-rescale.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { pluginAgentHeader } from "../plugin.js";
+import { addRawStripCounts, buildIncrementalResponsesProjection, commitIncrementalResponsesPrefixEntry, evictResponsesPrefixEntry, isLiveResponsesPrefixEntry, ResponsesIncResyncError, seedResponsesPrefixCache, type ResponsesPrefixEntry, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
+import { RESPONSES_INC_ACK_BYTES_HEADER, RESPONSES_INC_ACK_COUNT_HEADER, RESPONSES_INC_ACK_HASH_HEADER, RESPONSES_INC_CAP_HEADER, isResponsesIncrementalEnabled, responsesCacheTtlMs } from "../agent/responses-incremental.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+
+let activeResponsesHints: {
+    sessionId: string;
+    hints: (CanonicalBaseHint | undefined)[];
+    timer: ReturnType<typeof setTimeout>;
+} | null = null;
+
+function setActiveResponsesHints(sessionId: string, hints: (CanonicalBaseHint | undefined)[]): void {
+    if (activeResponsesHints !== null) clearTimeout(activeResponsesHints.timer);
+    const timer = setTimeout(() => {
+        if (activeResponsesHints?.hints === hints) activeResponsesHints = null;
+    }, responsesCacheTtlMs());
+    timer.unref?.();
+    activeResponsesHints = { sessionId, hints, timer };
+}
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -80,9 +100,22 @@ export async function prepareResponses(
     billingUpstream?: string,
     decide?: DecideConfig,
     isReprepare = false,
+    onIncomingImages?: (images: IncomingImageCandidate[]) => void,
+    deferDurabilityIngest?: boolean,
+    prefixCache?: { hit?: ResponsesPrefixFastpathHit; seed?: ResponsesPrefixSeedContext; chainClean?: boolean },
 ): Promise<Prepared> {
+    const tPrep0 = performance.now();
     const sessionId = session.id;
-    const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
+    let fastpathHit = prefixCache?.hit;
+    if (fastpathHit !== undefined && !isLiveResponsesPrefixEntry(fastpathHit.entry)) {
+        if (fastpathHit.fromDelta) {
+            throw new ResponsesIncResyncError("concurrent-entry-superseded");
+        }
+        fastpathHit = undefined;
+    }
+    const inboundMessageCount = fastpathHit !== undefined
+        ? fastpathHit.entry.prefixRawWireCount + fastpathHit.tailItems.length
+        : (Array.isArray(parsed.input) ? parsed.input.length : 1);
     const stream = parsed.stream === true;
     // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
     // UNCONDITIONALLY (upstream must never see them) + the same gate-off
@@ -111,24 +144,104 @@ export async function prepareResponses(
     // codex's own user-message rule) instead of a foreign opaque blob. Real
     // OpenAI blobs carry no bili marker and pass through untouched.
     let echoReplaced = false;
-    if (Array.isArray(parsed.input)) {
-        const { items, replaced, dropped } = replaceBiliCompactionItems(parsed.input);
+    let compactionDropped = 0;
+    let tailPostStrip: ResponseInputItem[] | undefined;
+    let tailMarkerCarriers = 0;
+    let typedItems = 0;
+    let droppedEmpty = 0;
+    let markerCounts: RawStripCounts;
+    let preDropLen = -1;
+    let droppedIdxAbs: number[] = [];
+
+    if (fastpathHit !== undefined && Array.isArray(parsed.input)) {
+        // Byte-exact prefix fastpath: the verified prefix is ALREADY normalized,
+        // id-sanitized, whitespace-pruned, and raw-stripped. Run those passes
+        // ONLY on the appended tail items (O(tail) instead of O(history)).
+        const rawTail = fastpathHit.tailItems.slice();
+        const { items: tailAfterCompact, replaced, dropped } = replaceBiliCompactionItems(rawTail);
+        compactionDropped = dropped;
         if (replaced + dropped > 0) {
-            // Only a real replacement carries a summary into the history; a
-            // drop-only echo removed a marker blob without inserting one, so the
-            // forge-time captured summaries must still be re-injected (#1064).
             if (replaced > 0) echoReplaced = true;
             log("info", `[${sessionId}] replaced ${replaced} echoed bili compaction item(s) with summary handoff message(s)${dropped > 0 ? `, dropped ${dropped} legacy marker item(s)` : ""}`);
-            parsed.input = items as typeof parsed.input;
         }
+        const tailWork = replaced + dropped > 0 ? tailAfterCompact : rawTail;
+        const tailTyped = normalizeResponsesMessageItems(tailWork);
+        sanitizeResponsesInputIds(tailWork);
+        const tailPreDropLen = tailWork.length;
+        const tailDroppedIdx = dropWhitespaceResponsesMessageIndices(tailWork);
+        for (let i = tailDroppedIdx.length - 1; i >= 0; i--) tailWork.splice(tailDroppedIdx[i], 1);
+        const tailDropped = tailDroppedIdx.length;
+        if (tailDroppedIdx.length > 0 && tailPreDropLen === fastpathHit.tailItems.length) {
+            preDropLen = fastpathHit.entry.prefixRawWireCount + tailPreDropLen;
+            droppedIdxAbs = tailDroppedIdx.map((i) => fastpathHit.entry.prefixRawWireCount + i);
+        }
+        const tailMarkers = stripRawStage({ input: tailWork }, "responses");
+        tailMarkerCarriers = tailMarkers.carriers;
+
+        typedItems = fastpathHit.entry.prefixTypedItems + tailTyped;
+        droppedEmpty = fastpathHit.entry.prefixDroppedEmpty + tailDropped;
+        markerCounts = addRawStripCounts(fastpathHit.entry.prefixMarkerCounts, tailMarkers);
+        tailPostStrip = tailWork as ResponseInputItem[];
+        parsed.input = fastpathHit.entry.prefixPostStripInput.concat(tailPostStrip);
+    } else {
+        if (Array.isArray(parsed.input)) {
+            const { items, replaced, dropped } = replaceBiliCompactionItems(parsed.input);
+            compactionDropped = dropped;
+            if (replaced + dropped > 0) {
+                // Only a real replacement carries a summary into the history; a
+                // drop-only echo removed a marker blob without inserting one, so the
+                // forge-time captured summaries must still be re-injected (#1064).
+                if (replaced > 0) echoReplaced = true;
+                log("info", `[${sessionId}] replaced ${replaced} echoed bili compaction item(s) with summary handoff message(s)${dropped > 0 ? `, dropped ${dropped} legacy marker item(s)` : ""}`);
+                parsed.input = items as typeof parsed.input;
+            }
+        }
+        // #242: over-long input item ids (poisoned rollouts) 400 upstream on every
+        // request; rewrite them to short deterministic ids before anything reads
+        // or replays the input.
+        // omp-style type-less user items must be typed before the projection
+        // drops them (see normalizeResponsesMessageItems) — before id sanitize and
+        // whitespace drop so those see the canonical form.
+        typedItems = normalizeResponsesMessageItems(parsed.input);
+        sanitizeResponsesInputIds(parsed.input);
+        const preDropLenFull = Array.isArray(parsed.input) ? parsed.input.length : -1;
+        const droppedIdxFull = dropWhitespaceResponsesMessageIndices(parsed.input);
+        if (Array.isArray(parsed.input)) {
+            for (let i = droppedIdxFull.length - 1; i >= 0; i--) parsed.input.splice(droppedIdxFull[i], 1);
+        }
+        droppedEmpty = droppedIdxFull.length;
+        preDropLen = preDropLenFull;
+        droppedIdxAbs = droppedIdxFull;
+        markerCounts = stripRawStage(parsed, "responses");
     }
 
+    let tStripEnd = performance.now();
+    let tProjEnd = tStripEnd;
+    let tStage0End = tStripEnd;
+    let tImgInEnd = tStripEnd;
+    let tReconcileEnd = tStripEnd;
+    let tTurnEnd = tStripEnd;
+    let tFlushEnd = tStripEnd;
+    let tRebuildEnd = tStripEnd;
+    let seedMode: "hit" | "deferred" | "sync" | "none" = fastpathHit !== undefined ? "hit" : "none";
     let processedMessages: CoreMessage[] = [];
     // #6181 2×2: the msgid + ledger-seq dual-channel the plugin host rides
     // on the body (src/msgid-pin.ts) — read and STRIPPED before any
     // projection so the real upstream never sees a field it does not know.
     // (Same discipline as the openai twin.)
     let incomingMsgIds = (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    // The msgid envelope is POSITIONAL — a dropped item must drop its id
+    // too, or the id array desyncs from the wire items and runStage0's
+    // FULL-form check (declaredIds.length === msgs.length) misreads the
+    // request as a TAIL delta: every id after the hole mis-pins and the
+    // fold anchor row loses its identity downstream (the summary carrier
+    // then retires — gate 2026-12-07, wire lane t4: 0 of 12 markers in
+    // the outbound body). Only shrink when the array was parallel to
+    // begin with; a genuine TAIL/full array is left to the stage-0
+    // validator, which knows both forms.
+    if (droppedIdxAbs.length > 0 && Array.isArray(incomingMsgIds) && incomingMsgIds.length === preDropLen) {
+        incomingMsgIds = shrinkParallelMsgIds(incomingMsgIds, droppedIdxAbs);
+    }
     // envelope append hands the short [anchor,…tail] id list via
     // handoff.incomingTailIds (NOT incomingMsgIds). Keep it in a separate
     // variable so the shared stage-0 incremental-pin branch
@@ -161,40 +274,12 @@ export async function prepareResponses(
     // projection.systemParts, so every projection-built estimator must add them
     // back explicitly (same extraction + chars/4 method as estimateWireOverhead).
 
-    // #242: over-long input item ids (poisoned rollouts) 400 upstream on every
-    // request; rewrite them to short deterministic ids before anything reads
-    // or replays the input.
-    // omp-style type-less user items must be typed before the projection
-    // drops them (see normalizeResponsesMessageItems) — before id sanitize and
-    // whitespace drop so those see the canonical form.
-    const typedItems = normalizeResponsesMessageItems(parsed.input);
     if (typedItems > 0) {
         log("info", `[${sessionId}] stamped type:"message" on ${typedItems} type-less input item(s) before projection (omp wire form)`);
     }
-    sanitizeResponsesInputIds(parsed.input);
-
-    const preDropLen = Array.isArray(parsed.input) ? parsed.input.length : -1;
-    const droppedEmptyIdx = dropWhitespaceResponsesMessageIndices(parsed.input);
-    if (droppedEmptyIdx.length > 0) {
-        if (Array.isArray(parsed.input)) {
-            for (let i = droppedEmptyIdx.length - 1; i >= 0; i--) parsed.input.splice(droppedEmptyIdx[i], 1);
-        }
-        log("info", `[${sessionId}] dropped ${droppedEmptyIdx.length} whitespace-only message item(s) before projection (flattened-turn artifact)`);
-        // The msgid envelope is POSITIONAL — a dropped item must drop its id
-        // too, or the id array desyncs from the wire items and runStage0's
-        // FULL-form check (declaredIds.length === msgs.length) misreads the
-        // request as a TAIL delta: every id after the hole mis-pins and the
-        // fold anchor row loses its identity downstream (the summary carrier
-        // then retires — gate 2026-12-07, wire lane t4: 0 of 12 markers in
-        // the outbound body). Only shrink when the array was parallel to
-        // begin with; a genuine TAIL/full array is left to the stage-0
-        // validator, which knows both forms.
-        if (Array.isArray(incomingMsgIds) && incomingMsgIds.length === preDropLen) {
-            incomingMsgIds = shrinkParallelMsgIds(incomingMsgIds, droppedEmptyIdx);
-        }
+    if (droppedEmpty > 0) {
+        log("info", `[${sessionId}] dropped ${droppedEmpty} whitespace-only message item(s) before projection (flattened-turn artifact)`);
     }
-
-    const markerCounts = stripRawStage(parsed, "responses");
     logRawStripCounts(markerCounts, log, sessionId);
 
     // zed cloud wire: the response is NDJSON byte-passthrough, so an in-stream
@@ -237,11 +322,23 @@ export async function prepareResponses(
     // documented in the acpTags prompt.
     const renderTags: RenderStrategy = knobRenderNone() || isCompactionTrigger ? "none" : "text-plus-tool-result";
 
+    let incomingImages: IncomingImageCandidate[] | undefined;
+    let incomingImagesReported = false;
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    // Cold-turn responses prefix cache SEED callback: deferred into the upstream
+    // RTT overlap window when deferDurabilityIngest=true (next turn cannot arrive
+    // until after upstream responds, so cold-turn TTFT pays 0ms for seeding).
+    let pendingPrefixSeed: (() => void) | undefined;
+    let pendingStage0Cursor: (() => void) | undefined;
+    let pendingPinCache: Stage0PrefixPinCache | undefined;
+    let pendingImageTotals: { key: string; prior: number; nImages: number } | undefined;
+    let pendingUpperChars: number | undefined;
+    let pendingImageCandidates: IncomingImageCandidate[] | undefined;
+    let committedPrefixEntry: ResponsesPrefixEntry | null = null;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
-    let msgidModeHeaders: Record<string, string> | undefined;
+    const responseExtraHeaders: Record<string, string> = {};
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
     try {
         // [#1638] Position-preserve mid-history system/developer items for
@@ -265,7 +362,6 @@ export async function prepareResponses(
         // what the host SENT; the ledger pairs it with the forwarded-projection
         // fingerprint so a self-heal mode switch stops masquerading as a host
         // rewrite (#2867).
-        const canonicalSysDev = canonicalResponsesSystem(parsed);
         const curMode: "plugin" | "proxy" = pluginMode ? "plugin" : "proxy";
         const prevMode = session.metadata[METADATA_LAST_RESPONSES_MODE] as "plugin" | "proxy" | undefined;
         session.metadata[METADATA_LAST_RESPONSES_MODE] = curMode;
@@ -320,7 +416,151 @@ export async function prepareResponses(
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
-        const projection = responsesToCore(parsed);
+        const convHintForRespInc = pluginConversationHeader(req.headers);
+        const respIncCapOn = isResponsesIncrementalEnabled()
+            && !egressPlaneGateOn()
+            && env === undefined
+            && incomingMsgIds === undefined
+            && req.headers[RESPONSES_INC_CAP_HEADER] === "1"
+            && convHintForRespInc !== undefined
+            && convHintForRespInc === sessionId;
+        const stampRespIncAck = (entry: ResponsesPrefixEntry): void => {
+            if (!respIncCapOn) return;
+            responseExtraHeaders[RESPONSES_INC_ACK_COUNT_HEADER] = String(entry.prefixRawWireCount);
+            responseExtraHeaders[RESPONSES_INC_ACK_HASH_HEADER] = entry.deltaChainHash;
+            responseExtraHeaders[RESPONSES_INC_ACK_BYTES_HEADER] = String(entry.prefixByteLen);
+        };
+        let canonicalSysDev: Array<{ role: string; text: string }>;
+        let projection: ResponsesProjection;
+        const inc = env === undefined && fastpathHit !== undefined && tailPostStrip !== undefined
+            ? buildIncrementalResponsesProjection(fastpathHit.entry, parsed, tailPostStrip)
+            : null;
+        if (inc !== null && fastpathHit !== undefined) {
+            projection = inc.projection;
+            canonicalSysDev = [
+                ...(typeof parsed.instructions === "string" && parsed.instructions.trim()
+                    ? [{ role: "instructions", text: parsed.instructions }]
+                    : []),
+                ...fastpathHit.entry.prefixCanonicalSysDev,
+                ...inc.tailCanonicalSysDev,
+            ];
+            log("info", `[${sessionId}] [responses-prefix-cache] HIT${fastpathHit.fromDelta ? " (delta)" : ""} prefix=${fastpathHit.entry.prefixRawWireCount} tail=${fastpathHit.tailItems.length} sha256=${fastpathHit.sha256Ms}ms parse=${fastpathHit.parseMs}ms proj=${inc.projMs}ms`);
+            if (Array.isArray(parsed.input) && !echoReplaced && compactionDropped === 0 && tailMarkerCarriers === 0 && !isCompactionTrigger && compactForm === undefined) {
+                committedPrefixEntry = commitIncrementalResponsesPrefixEntry({
+                    sessionId,
+                    hit: fastpathHit,
+                    nextPostStripInput: parsed.input,
+                    nextProjection: projection,
+                    tailMsgs: inc.tailMsgs,
+                    tailToolNames: inc.tailToolNames,
+                    tailCanonicalSysDev: inc.tailCanonicalSysDev,
+                    nextTypedItems: typedItems,
+                    nextDroppedEmpty: droppedEmpty,
+                    nextMarkerCounts: markerCounts,
+                    nextRawTextComparable: fastpathHit.entry.prefixRawTextComparable && isComparableWireHistory(fastpathHit.tailItems),
+                    nextMayCarryImages: fastpathHit.entry.prefixMayCarryImages || bodyMightCarryImages(fastpathHit.tailJsonText, "responses"),
+                    nextChainClean: fastpathHit.entry.prefixChainClean === true && prefixCache?.chainClean === true,
+                    tailRawInputTokens: tailPostStrip !== undefined ? estimateResponsesInputArrayTokens(tailPostStrip) : undefined,
+                });
+                if (committedPrefixEntry !== null) {
+                    stampRespIncAck(committedPrefixEntry);
+                } else if (fastpathHit.fromDelta) {
+                    evictResponsesPrefixEntry(sessionId);
+                }
+            } else if (fastpathHit.fromDelta) {
+                evictResponsesPrefixEntry(sessionId);
+            }
+        } else {
+            // Evict any stale entry for this session on a cold miss (or
+            // incremental fallback) so an unseeded edit/rewind can never leave
+            // a stale entry resident to be poisoned or falsely hit later (C1).
+            evictResponsesPrefixEntry(sessionId);
+            if (fastpathHit !== undefined && fastpathHit.entry.sessionId !== sessionId) {
+                evictResponsesPrefixEntry(fastpathHit.entry.sessionId);
+            }
+            canonicalSysDev = canonicalResponsesSystem(parsed);
+            const prevHints = activeResponsesHints?.sessionId === sessionId ? activeResponsesHints.hints : undefined;
+            const nextHints: (CanonicalBaseHint | undefined)[] = [];
+            projection = responsesToCore(parsed, { prevHints, nextHints });
+            if (nextHints.length > 0) setActiveResponsesHints(sessionId, nextHints);
+            if (env === undefined && prefixCache?.seed !== undefined && Array.isArray(parsed.input) && !echoReplaced && compactionDropped === 0 && markerCounts.carriers === 0 && !isCompactionTrigger && compactForm === undefined) {
+                // Snapshot fields that later steps (e.g. reconcileSystemAnchor)
+                // may mutate so deferred RTT seeding observes the exact pre-anchor
+                // projection, and drop the closure reference immediately after
+                // running so bodyBuffer is released promptly.
+                let seedArgs: Parameters<typeof seedResponsesPrefixCache>[0] | undefined = {
+                    sessionId,
+                    seed: prefixCache.seed,
+                    parsed: { instructions: parsed.instructions, input: parsed.input },
+                    postStripInput: parsed.input,
+                    projection: {
+                        ...projection,
+                        systemParts: projection.systemParts.slice(),
+                        preamble: projection.preamble.slice(),
+                        customToolCallIds: new Set(projection.customToolCallIds),
+                    },
+                    typedItems,
+                    droppedEmpty,
+                    markerCounts: { ...markerCounts },
+                };
+                const runSeed = (): void => {
+                    const args = seedArgs;
+                    if (!args) return;
+                    seedArgs = undefined;
+                    const seeded = seedResponsesPrefixCache(args);
+                    if (seeded.seeded && seeded.entry !== undefined) {
+                        if (pendingPinCache !== undefined) {
+                            pendingPinCache.prefixHash = seeded.entry.deltaChainHash;
+                            seeded.entry.prefixPinCache = pendingPinCache;
+                            pendingPinCache = undefined;
+                        }
+                        if (pendingImageTotals !== undefined) {
+                            seeded.entry.prefixImageTotals = pendingImageTotals;
+                            pendingImageTotals = undefined;
+                        }
+                        if (pendingUpperChars !== undefined) {
+                            seeded.entry.prefixUpperChars = pendingUpperChars;
+                            pendingUpperChars = undefined;
+                        }
+                        if (pendingImageCandidates !== undefined) {
+                            seeded.entry.prefixImageCandidates = pendingImageCandidates;
+                            pendingImageCandidates = undefined;
+                        }
+                        stampRespIncAck(seeded.entry);
+                        log("info", `[${sessionId}] [responses-prefix-cache] SEED items=${args.seed.rawWireCount} bytes=${seeded.bytes} took=${seeded.tookMs}ms${deferDurabilityIngest === true ? " (deferred)" : ""}`);
+                    }
+                };
+                if (deferDurabilityIngest === true) {
+                    seedMode = "deferred";
+                    pendingPrefixSeed = runSeed;
+                } else {
+                    seedMode = "sync";
+                    runSeed();
+                }
+            }
+        }
+        tProjEnd = performance.now();
+        if (onIncomingImages) {
+            if (inc !== null && fastpathHit !== undefined && fastpathHit.entry.prefixImageCandidates !== undefined) {
+                const tailCandidates = collectIncomingImageCandidates(inc.tailMsgs);
+                incomingImages = tailCandidates.length > 0
+                    ? fastpathHit.entry.prefixImageCandidates.concat(tailCandidates)
+                    : fastpathHit.entry.prefixImageCandidates;
+            } else {
+                incomingImages = collectIncomingImageCandidates(projection.msgs);
+            }
+            if (committedPrefixEntry !== null) {
+                committedPrefixEntry.prefixImageCandidates = incomingImages;
+            } else if (pendingPrefixSeed !== undefined) {
+                pendingImageCandidates = incomingImages;
+            }
+        } else {
+            if (committedPrefixEntry !== null) {
+                committedPrefixEntry.prefixImageCandidates = [];
+            } else if (pendingPrefixSeed !== undefined) {
+                pendingImageCandidates = [];
+            }
+        }
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
             const covered = coveredRealHistoryIds(session.state.blocks);
             const gap = foldCoverage(covered, projection.msgs.map(message => message.id));
@@ -401,6 +641,10 @@ export async function prepareResponses(
         // SUBSUMED by runStage0 (same validateMsgIds+applyMsgIdPin under the
         // pluginLaneServerHistory gate); the pinned `msgs` flows through the
         // render below to the kernel/store. No double-pin.
+        const pureAppendTail = inc !== null ? inc.tailMsgs.length : undefined;
+        const hitPinCache = fastpathHit !== undefined && fastpathHit.entry.sessionId === sessionId
+            ? fastpathHit.entry.prefixPinCache
+            : undefined;
         const s0 = runStage0({
             sessionId,
             lane: "responses",
@@ -417,8 +661,22 @@ export async function prepareResponses(
             // the pluginAgent when a non-empty string, else "proxy") so the
             // two cannot drift apart.
             convBound: session.metadata["egressAuthority"] === true ? (typeof session.metadata["pluginAgent"] === "string" && session.metadata["pluginAgent"] !== "") : undefined,
+            pureAppendTail,
+            expectedPrefixHash: fastpathHit?.entry.deltaChainHash,
+            nextPrefixHash: committedPrefixEntry?.deltaChainHash ?? (pendingPrefixSeed !== undefined ? "__pending_seed__" : undefined),
+            prefixPinCache: hitPinCache,
+            canTakePinCacheOwnership: committedPrefixEntry !== null && fastpathHit?.entry.sessionId === sessionId,
+            deferCursor: deferDurabilityIngest === true && !egressPlaneGateOn(),
             log,
         });
+        if (s0.nextPinCache !== undefined) {
+            if (committedPrefixEntry !== null) {
+                committedPrefixEntry.prefixPinCache = s0.nextPinCache;
+            } else if (pendingPrefixSeed !== undefined) {
+                pendingPinCache = s0.nextPinCache;
+            }
+        }
+        if (s0.deferredCursor !== undefined) pendingStage0Cursor = s0.deferredCursor;
         if (s0.pinned !== null) {
             msgs = s0.pinned;
             originalMessages = msgs;
@@ -438,7 +696,7 @@ export async function prepareResponses(
         // when the flag is off — the rollback self-heal (an already
         // upgraded client must be told to send the full form again).
         if (s0.pinMode === "full" || (featureEnabled("pluginMsgIdIncremental") && s0.pinMode !== null)) {
-            msgidModeHeaders = { [MSGID_MODE_HEADER]: s0.pinMode };
+            responseExtraHeaders[MSGID_MODE_HEADER] = s0.pinMode;
         }
         // #3756 snapshot render: outbound prefix from the unified transcript
         // (fold-time ids, immune to identity re-mints); live tail keeps the
@@ -500,10 +758,63 @@ export async function prepareResponses(
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
+        tStage0End = performance.now();
         if (opts.debug) {
             log("info", `[${sessionId}] input items: ${Array.isArray(parsed.input) ? parsed.input.map((i: ResponseInputItem) => i.type).join(",") : "(string)"}`);
         }
-        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, "responses", parsed, opts, billingUpstream ?? upstreamOrigin));
+        const imgOrigin = billingUpstream ?? upstreamOrigin;
+        const billing = imageBillingFor(opts, imgOrigin);
+        const cap = imageTokenCapFor(opts, imgOrigin);
+        const imgKey = `${billing}:${cap ?? ""}`;
+        let inboundImageReserve: number;
+        if (inc !== null && fastpathHit !== undefined && tailPostStrip !== undefined) {
+            // Always run imageTokensInParsedBody on the tiny O(tail) slice (never
+            // gate on data-URL-only bodyMightCarryImages, so remote HTTP image
+            // URLs and #3398 opaque user parts are always priced identically — M1).
+            let prefixTotals = fastpathHit.entry.prefixImageTotals;
+            if (!prefixTotals || prefixTotals.key !== imgKey) {
+                const prefixBody = { input: fastpathHit.entry.prefixPostStripInput };
+                const pPrior = imageTokensInParsedBody("responses", prefixBody, billing, cap);
+                const pCount = pPrior > 0 ? countImagesInParsedBody("responses", prefixBody) : 0;
+                prefixTotals = { key: imgKey, prior: pPrior, nImages: pCount };
+                fastpathHit.entry.prefixImageTotals = prefixTotals;
+            }
+            const tailBody = { input: tailPostStrip };
+            const tPrior = imageTokensInParsedBody("responses", tailBody, billing, cap);
+            const tCount = tPrior > 0 ? countImagesInParsedBody("responses", tailBody) : 0;
+            const totalPrior = prefixTotals.prior + tPrior;
+            const totalCount = prefixTotals.nImages + tCount;
+            if (committedPrefixEntry !== null) {
+                committedPrefixEntry.prefixImageTotals = { key: imgKey, prior: totalPrior, nImages: totalCount };
+            }
+            inboundImageReserve = imageReserveFromTotals(session, opts, imgOrigin, totalPrior, totalCount);
+        } else {
+            const pPrior = imageTokensInParsedBody("responses", parsed, billing, cap);
+            const pCount = pPrior > 0 ? countImagesInParsedBody("responses", parsed) : 0;
+            if (pendingPrefixSeed !== undefined) {
+                pendingImageTotals = { key: imgKey, prior: pPrior, nImages: pCount };
+            }
+            inboundImageReserve = imageReserveFromTotals(session, opts, imgOrigin, pPrior, pCount);
+        }
+        tImgInEnd = performance.now();
+        let precomputedUpperChars: number | undefined;
+        if (inc !== null && fastpathHit !== undefined && renderMsgs === msgs) {
+            let prefixChars = fastpathHit.entry.prefixUpperChars;
+            if (prefixChars === undefined) {
+                prefixChars = estimateCoreMessagesUpper(fastpathHit.entry.prefixMsgs);
+                fastpathHit.entry.prefixUpperChars = prefixChars;
+            }
+            let tailChars = 0;
+            for (const m of inc.tailMsgs) tailChars += (m.text ?? "").length;
+            precomputedUpperChars = prefixChars + tailChars;
+            if (committedPrefixEntry !== null) {
+                committedPrefixEntry.prefixUpperChars = precomputedUpperChars;
+            }
+        } else if (pendingPrefixSeed !== undefined && renderMsgs === msgs) {
+            precomputedUpperChars = estimateCoreMessagesUpper(renderMsgs);
+            pendingUpperChars = precomputedUpperChars;
+        }
+        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, inboundImageReserve, precomputedUpperChars);
         // Absorb markers ride in the kernel's processTurn output (gated by
         // config.absorb). The marker/text protocol has no native tool channel,
         // so strip absorb from the loop config there (both modes).
@@ -537,30 +848,66 @@ export async function prepareResponses(
         // #3686: host policy — a declared plugin host with a codex-shaped UA is not codex.
         const codexLane = !isCompactionTrigger && isCodexHost(req.headers);
         const dshLane = !isCompactionTrigger && laneDecisions.profile.compactsClientSide; // #3417 registry property (dsh native compaction, #2432)
-        if ((codexLane || dshLane) && session.state.blocks.some((b) => b.active)) {
+        const pureAppendPrevLen = pureAppendTail !== undefined ? msgs.length - pureAppendTail : 0;
+        const pureAppendStrictClean = pureAppendTail !== undefined && hasCleanFoldReconcileWitness(
+            session,
+            pureAppendPrevLen,
+            msgs[pureAppendPrevLen - 1]?.id,
+            msgs[0]?.id,
+            true,
+        );
+        // On a settled steady-state residual witness (0 claims, >0 permanently
+        // missing historical ids), the prefix already had zero local compaction
+        // checkpoints on the prior turn — scan only the appended O(tail) slice
+        // so a newly appended compaction summary is never missed (H1) while
+        // avoiding a 49K-message foldCoverage scan on every steady turn.
+        const pureAppendResidualSafe = !pureAppendStrictClean
+            && pureAppendTail !== undefined
+            && hasCleanFoldReconcileWitness(session, pureAppendPrevLen, msgs[pureAppendPrevLen - 1]?.id, msgs[0]?.id, false)
+            && (() => {
+                const tailSlice = msgs.slice(pureAppendPrevLen);
+                if (codexLane && carriesCodexLocalCompactionSummary(tailSlice)) return false;
+                if (dshLane && (carriesBiliSnapshotCheckpoint(tailSlice) || carriesDshLocalCompactionSummary(tailSlice))) return false;
+                return true;
+            })();
+        const pureAppendPrefixClean = pureAppendStrictClean || pureAppendResidualSafe;
+        // #8362: resolved before the local-compaction detection so the churn probe
+        // only runs when the repair pass will actually re-anchor the blocks.
+        const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
+        if ((codexLane || dshLane) && !pureAppendPrefixClean && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
             const localGap = foldCoverage(coveredBeforeLocalCompact, msgs.map((m) => m.id));
-            // #2621: pre-turn ref map for the dsh novelty gate — a freshly-landed
-            // checkpoint is a NEW id; historical quotes/replays hit old ids.
-            const knownIdsBeforeLocalCompact = new Set(Object.keys(session.state.messageRefs.byRaw));
-            const codexHit = codexLane && carriesCodexLocalCompactionSummary(msgs);
-            const dshHit = dshLane && (carriesDshLocalCompactionSummary(msgs, knownIdsBeforeLocalCompact) || carriesBiliSnapshotCheckpoint(msgs, knownIdsBeforeLocalCompact));
-            const dshAuthored = dshLane && carriesBiliSnapshotCheckpoint(msgs, knownIdsBeforeLocalCompact);
-            if (localGap && (codexHit || dshHit)) {
-                const missing = localGap.expected - localGap.matched;
-                const minMissing = dshHit ? DSH_LOCAL_COMPACTION_MIN_MISSING : CODEX_LOCAL_COMPACTION_MIN_MISSING;
-                if (missing >= minMissing && missing * 2 >= localGap.expected) {
-                    if (dshHit) {
-                        // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
-                        if (dshAuthored) session.metadata.dshAuthoredCheckpointLanded = true;
-                        recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
-                        log(dshAuthored ? "info" : "warn", `[${sessionId}] dsh ${dshAuthored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${localGap.matched}/${localGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${dshAuthored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
-                    } else {
-                        recordConflict(session, "native-compaction", `codex local auto-compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; rebasing ACP state (#2372)`);
-                        log("warn", `[${sessionId}] codex local auto-compaction detected (${localGap.matched}/${localGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372)`);
+            if (localGap) {
+                // #2621: pre-turn ref map for the dsh novelty gate — a freshly-landed
+                // checkpoint is a NEW id; historical quotes/replays hit old ids.
+                // Guarded behind `if (localGap)` so clean steady-state turns never
+                // allocate a 47K-key Set or scan all 38K messages for nothing.
+                const knownIdsBeforeLocalCompact = new Set(Object.keys(session.state.messageRefs.byRaw));
+                const codexHit = codexLane && carriesCodexLocalCompactionSummary(msgs);
+                const dshAuthored = dshLane && carriesBiliSnapshotCheckpoint(msgs, knownIdsBeforeLocalCompact);
+                const dshHit = dshAuthored || (dshLane && carriesDshLocalCompactionSummary(msgs, knownIdsBeforeLocalCompact));
+                if (codexHit || dshHit) {
+                    const missing = localGap.expected - localGap.matched;
+                    const minMissing = dshHit ? DSH_LOCAL_COMPACTION_MIN_MISSING : CODEX_LOCAL_COMPACTION_MIN_MISSING;
+                    const idChurn = dshHit && foldMode === "repair" && missing >= minMissing && missing * 2 >= localGap.expected
+                        ? assessIdDomainChurn(session, msgs, localGap, sessionId, inboundMessageCount)
+                        : null;
+                    if (idChurn !== null) {
+                        session.metadata.dshIdDomainChurnRescues = ((session.metadata.dshIdDomainChurnRescues as number | undefined) ?? 0) + 1;
+                        log("info", `[${sessionId}] dsh checkpoint framing + id-domain churn only (${idChurn.matched} retained + ${idChurn.claims}/${idChurn.expected} covered id(s) re-anchor onto unchanged content) — keeping ACP compression state, no rebase (#8362)`);
+                    } else if (missing >= minMissing && missing * 2 >= localGap.expected) {
+                        if (dshHit) {
+                            // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
+                            if (dshAuthored) session.metadata.dshAuthoredCheckpointLanded = true;
+                            recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
+                            log(dshAuthored ? "info" : "warn", `[${sessionId}] dsh ${dshAuthored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${localGap.matched}/${localGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${dshAuthored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
+                        } else {
+                            recordConflict(session, "native-compaction", `codex local auto-compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; rebasing ACP state (#2372)`);
+                            log("warn", `[${sessionId}] codex local auto-compaction detected (${localGap.matched}/${localGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372)`);
+                        }
+                        markNativeCompactionBoundary(session);
+                        reconcileNativeCompactionBoundary(session);
                     }
-                    markNativeCompactionBoundary(session);
-                    reconcileNativeCompactionBoundary(session);
                 }
             }
         }
@@ -576,8 +923,8 @@ export async function prepareResponses(
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts).
-const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
-reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
+        reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessagesLazy: foldMode === "off" ? undefined : () => storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId), pureAppendTail: isCompactionTrigger ? undefined : pureAppendTail, suppressWitness: isCompactionTrigger });
+        tReconcileEnd = performance.now();
         if (!isCompactionTrigger) {
             noteSystemPromptFingerprint(session, responsesClientSystem, { sessionId, log });
             // #2867: the mode-independent twin — lets the ledger classify a
@@ -604,6 +951,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
+        tTurnEnd = performance.now();
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
@@ -615,7 +963,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // — and it stays the RAW client resend (never the D-lane view: its
         // synthetic acp_summary anchor is not a transcript message).
         snapshotMessages(session, originalMessages);
-        snapFlush = await SessionStore.flushOrSkip(session);
+        if (deferDurabilityIngest !== true || !getStore().hasShadow || egressPlaneGateOn() || judgeBaseline !== undefined) {
+            snapFlush = await SessionStore.flushOrSkip(session);
+        }
+        tFlushEnd = performance.now();
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
         await yieldToEventLoop();
@@ -707,7 +1058,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // already consumed. Skipped on a compaction-generation request (trigger/prompt
         // form) so that turn cannot eat an unrelated pending marker.
         if (compactForm === undefined) {
-            applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
+            const pendingBoundary = session.metadata.compactionBoundary;
+            if (pendingBoundary && typeof pendingBoundary === "object" && (pendingBoundary as Record<string, unknown>).pending) {
+                applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
+            }
         }
         reapOrphansLogged(session, msgs, log, sessionId);
         // #7398 all-lanes (ruling 7439-4): serve this turn's outbound core
@@ -758,6 +1112,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         }
         rebuiltInput = patchResponsesInput(projection, laneCore);
         if (Array.isArray(rebuiltInput)) rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
+        if (onIncomingImages && incomingImages && !incomingImagesReported) {
+            incomingImagesReported = true;
+            onIncomingImages(incomingImages);
+        }
         // #3400: the Responses steady path rebuilds items from the RAW parsed
         // input (patchOriginalItem), so BiliMessage-level modifications never
         // reach it — rescale at item level instead. Outbound copies only.
@@ -896,6 +1254,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         }
         transformOk = true;
     } catch (err) {
+        if (onIncomingImages && incomingImages && !incomingImagesReported) {
+            incomingImagesReported = true;
+            onIncomingImages(incomingImages);
+        }
         // #6181 B1: the R3 identity fault is a HARD reject, not a degrade —
         // rethrow it to the server funnel (400 + x-bili-snapshot:identity)
         // BEFORE the generic 503; zero kernel side effects by construction
@@ -959,9 +1321,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
     // sentinel sees the array (a normalized body must not fire its own canary).
     if (Array.isArray(rebuiltInput)) rebuiltInput = normalizeStrictEchoResponsesInput(rebuiltInput, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
     const rebuilt: ResponsesRequestBody = { ...parsed, input: rebuiltInput, tools: toolsOut };
+    tRebuildEnd = performance.now();
     warnResponsesReasoningPairs(Array.isArray(rebuiltInput) ? rebuiltInput : [], log, sessionId);
+    const outboundImageReserve = !isCompactionTrigger
+        ? imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin)
+        : 0;
     if (!isCompactionTrigger) {
-        clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_output_tokens", { systemText: (responsesProjection?.systemParts ?? []).join("\n"), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+        clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_output_tokens", { systemText: (responsesProjection?.systemParts ?? []).join("\n"), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: outboundImageReserve, kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     }
     // Route with the upstream THIS request goes to — session.meta.upstreamOrigin
     // is first-wins and would keep injecting pck toward a relay we switched
@@ -1017,8 +1383,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
     // outside the fold space; #4166 made mid-history sys/dev items real cores,
     // so the message estimators below classify them like every other message.
     const loadedToolTokens = countLoadedToolTokens(rebuilt);
+    const sysToolsTokens = (transformOk || !isCompactionTrigger)
+        ? countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut)
+        : 0;
     if (transformOk) {
-        session.metadata.systemPromptTokens = countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut) + loadedToolTokens;
+        session.metadata.systemPromptTokens = sysToolsTokens + loadedToolTokens;
         const catalogTokens = defaultCountTokens(JSON.stringify(toolsOut ?? []));
         const visibleTokens = defaultCountTokens(JSON.stringify(modelVisibleTools(toolsOut)));
         if (catalogTokens >= 50_000 || catalogTokens !== visibleTokens || loadedToolTokens > 0) {
@@ -1031,28 +1400,56 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
     // incremental decision hangs off them, so don't leave a stale reading.
     if (!isCompactionTrigger) {
         // One tree walk shared by both calibers (see the anthropic lane).
-        const imageReserve = imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin);
         session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut)
+            + sysToolsTokens
             + loadedToolTokens
-            + imageReserve;
+            + outboundImageReserve;
         // #1933 F1: billed-caliber twin (chars/4) for the k̂ learning pair —
         // see the anthropic-lane counterpart above. #4166: mid-history sys/dev
         // items are cores now, so both estimators see the same wire set the
         // preflight base measures.
         session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut)
+            + sysToolsTokens
             + loadedToolTokens
-            + imageReserve;
+            + outboundImageReserve;
         const responsesPairOrigin = billingUpstream ?? upstreamOrigin;
         if (responsesPairOrigin) session.stats.lastLocalTextEstimateOrigin = responsesPairOrigin;
     }
-    // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
-    getStore().ingestRowsNow(session);
-    // #5874 P2-final: the in-request snapshot flush above already persisted
-    // this revision; re-arm the debounce only if the session mutated since
-    // (stats probes land at the next flush) or the flush never landed.
-    if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    // #3397 durability-before-render (see prepare-anthropic.ts): rows durable
+    // before the model response is delivered. When handle.ts passes
+    // deferDurabilityIngest=true, forward() overlaps this synchronous SQLite
+    // ingest with the upstream network RTT (and still completes it before any
+    // response header/byte reaches the client).
+    const commitDurability = () => {
+        const seedFn = pendingPrefixSeed;
+        pendingPrefixSeed = undefined;
+        const cursorFn = pendingStage0Cursor;
+        pendingStage0Cursor = undefined;
+        if (cursorFn) cursorFn();
+        getStore().ingestRowsNow(session);
+        // #5874 P2-final: the in-request snapshot flush above already persisted
+        // this revision; re-arm the debounce only if the session mutated since
+        // (stats probes land at the next flush) or the flush never landed.
+        if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+        if (seedFn) seedFn();
+        // Clear any unconsumed seed metadata if seeding was skipped or returned false.
+        pendingPinCache = undefined;
+        pendingImageTotals = undefined;
+        pendingUpperChars = undefined;
+        pendingImageCandidates = undefined;
+    };
+    let deferredDurabilityCommit: (() => void) | undefined;
+    if (deferDurabilityIngest === true) {
+        let committed = false;
+        deferredDurabilityCommit = () => {
+            if (committed) return;
+            committed = true;
+            commitDurability();
+        };
+        registerPendingDurability(session, deferredDurabilityCommit);
+    } else {
+        commitDurability();
+    }
     // #564/#2627: ONE serialization of the outbound body. The same string is
     // both what we send and what the separator manifest binds to, so the claims
     // can never be attributed to a body that differs by even one byte.
@@ -1063,6 +1460,8 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         sentBodyStr,
     );
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
+    const tPostEnd = performance.now();
+    const phaseTimingSummary = `strip=${Math.round(tStripEnd - tPrep0)} proj=${Math.round(tProjEnd - tStripEnd)} s0=${Math.round(tStage0End - tProjEnd)} imgIn=${Math.round(tImgInEnd - tStage0End)} rec=${Math.round(tReconcileEnd - tImgInEnd)} turn=${Math.round(tTurnEnd - tReconcileEnd)} flush=${Math.round(tFlushEnd - tTurnEnd)} reb=${Math.round(tRebuildEnd - tFlushEnd)} post=${Math.round(tPostEnd - tRebuildEnd)} seed=${seedMode}`;
     return {
         body: sentBodyStr,
         parsedBody: rebuilt,
@@ -1076,7 +1475,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // this ack (op_seq + element count) — unparseable/absent → re-create.
         responseExtraHeaders: (() => {
             const ack = envRaw !== undefined ? buildAck(sessionId) : undefined;
-            return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
+            if (ack !== undefined) responseExtraHeaders[ENV_ACK_HEADER] = ack;
+            return Object.keys(responseExtraHeaders).length > 0 || pendingPrefixSeed !== undefined
+                ? responseExtraHeaders
+                : undefined;
         })(),
         envDebug,
         systemNotes: sysNotes,
@@ -1095,6 +1497,8 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         resetAfterSuccess: isCompactionTrigger,
         codexForge,
         dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId),
+        ...(deferredDurabilityCommit !== undefined ? { deferredDurabilityCommit } : {}),
+        phaseTimingSummary,
     };
 }
 

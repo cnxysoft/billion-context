@@ -1521,6 +1521,66 @@ export async function initSessions(): Promise<void> {
     for (const [id, s] of loaded) sessions.set(id, s);
 }
 
+/** Post-listen background warm of the single most-recently-updated persisted
+ *  session. Runs AFTER the HTTP listener is already accepting traffic (0ms boot
+ *  delay) so an active mega-session that exceeded the synchronous boot warm byte
+ *  budget is already resident in RAM before Turn 1 arrives. Disable via
+ *  BILI_BOOT_WARM_HOT=0. */
+export function scheduleHotSessionWarm(
+    log: (level: string, msg: string) => void = loggerLog,
+    delayMs = 200,
+): ReturnType<typeof setTimeout> | null {
+    if ((process.env.BILI_BOOT_WARM_HOT ?? "").trim() === "0") return null;
+    const store = getStore();
+    if (!store.enabled) return null;
+    const timer = setTimeout(() => {
+        void warmMostRecentSessionNow(log);
+    }, delayMs);
+    timer.unref?.();
+    return timer;
+}
+
+export async function warmMostRecentSessionNow(
+    log: (level: string, msg: string) => void = loggerLog,
+): Promise<string | null> {
+    if ((process.env.BILI_BOOT_WARM_HOT ?? "").trim() === "0") return null;
+    const store = getStore();
+    if (!store.enabled || totalInFlight() > 0) return null;
+    let topId: string | undefined;
+    try {
+        topId = await store.mostRecentSessionId();
+    } catch {
+        return null;
+    }
+    if (!topId || sessions.has(topId) || pendingSessionLoads.has(topId) || publishingForks.has(topId)) return null;
+    const t0 = performance.now();
+    // Single-flight via pendingSessionLoads so a concurrent getSessionAsync(topId)
+    // joins this in-flight load instead of constructing a duplicate Session (#5044).
+    const loadPromise = (async (): Promise<Session> => {
+        const reloaded = await store.loadAsync(topId);
+        if (!reloaded || sessions.has(topId) || publishingForks.has(topId)) {
+            return sessions.get(topId) ?? getSession(topId);
+        }
+        reloaded.restored = true;
+        reloaded.persisted = true;
+        reloaded.coldLoadedAt = Date.now();
+        makeResidentRoom(sessionWeight(reloaded));
+        sessions.set(topId, reloaded);
+        const tookMs = Math.round(performance.now() - t0);
+        log("info", `[persist] background-warmed hot session ${topId} in ${tookMs}ms`);
+        return reloaded;
+    })();
+    pendingSessionLoads.set(topId, loadPromise);
+    try {
+        await loadPromise;
+        return sessions.has(topId) ? topId : null;
+    } catch {
+        return null;
+    } finally {
+        if (pendingSessionLoads.get(topId) === loadPromise) pendingSessionLoads.delete(topId);
+    }
+}
+
 /** Zero-valued stats for a fresh session (#1991) — exported so test fixtures
  *  can build sessions without retyping every field. */
 export function zeroStats(): Session["stats"] {
@@ -1597,7 +1657,7 @@ export function getSession(id: string, meta?: SessionMeta): Session {
  *  of silently starting a fresh session and losing every folded block at each
  *  restart. On sqlite this is loadSync plus a microtask: identical behavior.
  *  Concurrent first-touches of the same id share ONE load (single-flight). */
-export async function getSessionAsync(id: string, meta?: SessionMeta): Promise<Session> {
+export async function getSessionAsync(id: string, meta?: SessionMeta, preloaded?: Session): Promise<Session> {
     // #5044 publication race ported to the async seam: a request landing on a
     // child id while its fork is mid-publication must fail loudly instead of
     // adopting a fresh empty session that would wedge the publication.
@@ -1611,7 +1671,7 @@ export async function getSessionAsync(id: string, meta?: SessionMeta): Promise<S
     makeResidentRoom();
     let pending = pendingSessionLoads.get(id);
     if (!pending) {
-        pending = (async () => adoptOrCreate(id, meta, await store.loadAsync(id, meta)))()
+        pending = (async () => adoptOrCreate(id, meta, preloaded ?? await store.loadAsync(id, meta)))()
             .finally(() => { pendingSessionLoads.delete(id); });
         pendingSessionLoads.set(id, pending);
     }
@@ -1684,6 +1744,37 @@ export function totalInFlight(): number {
  *
  *  For single-agent workflows (the common case) there is no contention and
  *  the chain resolves immediately. The cost is one Promise allocation. */
+const pendingDurabilityBySession = new WeakMap<Session, () => void>();
+
+/** Register a turn's RTT-overlapped durability commit on `session`. Calling
+ *  `flushPendingDurability(session)` (automatically invoked at the start of
+ *  every `withSessionLock(session, ...)` entry) drains it synchronously before
+ *  any subsequent turn, fork, compress, or snapshot can observe or mutate the
+ *  session — eliminating unlocked timer races. */
+export function registerPendingDurability(session: Session, commit: () => void): void {
+    const prev = pendingDurabilityBySession.get(session);
+    if (prev !== undefined) {
+        pendingDurabilityBySession.delete(session);
+        prev();
+    }
+    const wrapped = (): void => {
+        if (pendingDurabilityBySession.get(session) === wrapped) {
+            pendingDurabilityBySession.delete(session);
+        }
+        commit();
+    };
+    pendingDurabilityBySession.set(session, wrapped);
+}
+
+/** Synchronously drain any pending RTT-overlapped durability commit registered
+ *  on `session`. Idempotent and O(1) when nothing is pending. */
+function flushPendingDurability(session: Session): void {
+    const fn = pendingDurabilityBySession.get(session);
+    if (fn === undefined) return;
+    pendingDurabilityBySession.delete(session);
+    fn();
+}
+
 export async function withSessionLock<T>(session: Session, fn: () => T | Promise<T>): Promise<T> {
     const prev = session.lockChain ?? Promise.resolve();
     let release!: () => void;
@@ -1691,6 +1782,7 @@ export async function withSessionLock<T>(session: Session, fn: () => T | Promise
     session.lockChain = prev.then(() => done);
     await prev;
     try {
+        flushPendingDurability(session);
         return await fn();
     } finally {
         release();
@@ -1995,6 +2087,22 @@ export function reserveRefsThrough(session: Session, index: number): boolean {
     if (index <= highestUsedIndex(session.state.messageRefs)) return false;
     session.state.messageRefs.byRaw[REF_FLOOR_RAW_ID] = indexToRef(index);
     return true;
+}
+
+export function recoveredMessageRef(session: Session, ref: string): { rawId: string; contentHash: string; identity: string } | undefined {
+    if (!/^m[0-9]{5,7}$/.test(ref)) return undefined;
+    const { byRaw, byRef } = session.state.messageRefs;
+    if (Object.hasOwn(byRef, ref)) return undefined;
+    const aliases = session.metadata?.recoveredMessageRefAliases;
+    if (aliases === null || typeof aliases !== "object" || Array.isArray(aliases) || !Object.hasOwn(aliases, ref)) return undefined;
+    const alias = (aliases as Record<string, unknown>)[ref];
+    if (!alias || typeof alias !== "object" || Array.isArray(alias)) return undefined;
+    const { rawId, contentHash, identity } = alias as Record<string, unknown>;
+    if (typeof rawId !== "string" || !Object.hasOwn(byRaw, rawId)) return undefined;
+    if (typeof contentHash !== "string" || !/^[0-9a-f]{64}$/.test(contentHash)) return undefined;
+    if (typeof identity !== "string" || !/^[0-9a-f]{64}$/.test(identity)) return undefined;
+    const canonical = byRaw[rawId];
+    return canonical && /^m[0-9]{5,7}$/.test(canonical) && byRef[canonical] === rawId ? { rawId, contentHash, identity } : undefined;
 }
 
 export function applyCompactionArchive(

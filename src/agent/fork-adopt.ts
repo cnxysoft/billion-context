@@ -513,14 +513,13 @@ export async function tryForkAdoption(opts: {
     if (wire === "google") {
         return { outcome: "degraded", reason: `wire unsupported (${wire})` };
     }
-    const core = chatBodyToCore(opts.body);
-    if (core === null || core.length === 0) return { outcome: "degraded", reason: "body unmappable" };
-    // #6262 principle 1: the only check this module performs on msgIds is the
-    // core-alignment length lock — host-pinned parents expose the host ids as
-    // snapshot rawIds, so a misaligned array can never match and the byte track
-    // carries the fork (same outcome as absent).
-    const msgIds = opts.msgIds !== undefined && opts.msgIds.length === core.length ? opts.msgIds : undefined;
-    const snapshotUrl = `${opts.base}/__bili/plugin/snapshot?conversationId=${encodeURIComponent(opts.parentConversationId)}`;
+    // Responses projection clones the full replay. Wait until the parent can supply a usable snapshot.
+    const responsesInput = wire === "responses" ? (opts.body as { input: unknown[] }).input : undefined;
+    let core = responsesInput === undefined ? chatBodyToCore(opts.body) : undefined;
+    if (core === null || core?.length === 0 || responsesInput?.length === 0) {
+        return { outcome: "degraded", reason: "body unmappable" };
+    }
+    const snapshotUrl = `${opts.base}/__bili/plugin/snapshot?conversationId=${encodeURIComponent(opts.parentConversationId)}&childConversationId=${encodeURIComponent(opts.childConversationId)}`;
     for (let attempt = 0; attempt < 2; attempt += 1) {
         let snapshot: Awaited<ReturnType<typeof snapshotOf>>;
         try {
@@ -537,6 +536,13 @@ export async function tryForkAdoption(opts: {
             return { outcome: "degraded", reason: `snapshot error ${err instanceof Error ? err.message : String(err)}` };
         }
         if (snapshot === null) return { outcome: "degraded", reason: "snapshot malformed" };
+        core ??= chatBodyToCore(opts.body);
+        if (core === null || core.length === 0) return { outcome: "degraded", reason: "body unmappable" };
+        // #6262 principle 1: the only check this module performs on msgIds is the
+        // core-alignment length lock — host-pinned parents expose the host ids as
+        // snapshot rawIds, so a misaligned array can never match and the byte track
+        // carries the fork (same outcome as absent).
+        const msgIds = opts.msgIds !== undefined && opts.msgIds.length === core.length ? opts.msgIds : undefined;
         // #5509: role+text-first so a folded parent ledger cannot collapse the
         // match to zero; the host-declared boundary caps the count when its
         // message is locatable. Both are pure functions of body+snapshot, so a
@@ -683,7 +689,34 @@ export function sideShapedBody(body: unknown): boolean {
     return budget !== undefined && budget <= 200;
 }
 
-export function createForkAdopter(log: (line: string) => void, opts?: { maxAttempts?: number; fetchImpl?: typeof fetch }): { maybeAdopt(input: ForkAdoptInput | undefined): Promise<void> } {
+/** Lightweight O(1) pre-parse check for large resumed children: asks the
+ *  snapshot endpoint with checkOnly=1 whether the child already has persisted
+ *  traffic (409 CHILD_CONFLICT) so callers can settle without JSON-parsing a
+ *  multi-tens-of-MB request body first (#5792). Fail-open (returns false) on
+ *  any non-CHILD_CONFLICT response or network error. */
+export async function probeChildHasTraffic(opts: {
+    base: string;
+    parent: string;
+    child: string;
+    fetchImpl?: typeof fetch;
+}): Promise<boolean> {
+    if (!opts.base || !opts.parent || !opts.child || opts.parent === opts.child) return false;
+    const doFetch = opts.fetchImpl ?? fetch;
+    const url = `${opts.base}/__bili/plugin/snapshot?conversationId=${encodeURIComponent(opts.parent)}&childConversationId=${encodeURIComponent(opts.child)}&checkOnly=1`;
+    try {
+        const res = await doFetch(url, { signal: AbortSignal.timeout(2_000) });
+        if (res.status !== 409) {
+            void res.body?.cancel?.().catch(() => undefined);
+            return false;
+        }
+        const detail = await readBoundedErrorBody(res);
+        return detail.code === "CHILD_CONFLICT";
+    } catch {
+        return false;
+    }
+}
+
+export function createForkAdopter(log: (line: string) => void, opts?: { maxAttempts?: number; fetchImpl?: typeof fetch }): { isSettled(childId: string): boolean; markSettled(childId: string): void; maybeAdopt(input: ForkAdoptInput | undefined): Promise<void> } {
     const maxAttempts = opts?.maxAttempts ?? 3;
     const done = new Set<string>();
     const attempts = new Map<string, number>();
@@ -731,6 +764,12 @@ export function createForkAdopter(log: (line: string) => void, opts?: { maxAttem
         if (!transient || (attempts.get(input.child) ?? 0) >= maxAttempts) done.add(input.child);
     };
     return {
+        isSettled(childId: string): boolean {
+            return done.has(childId) || (attempts.get(childId) ?? 0) >= maxAttempts;
+        },
+        markSettled(childId: string): void {
+            if (childId) done.add(childId);
+        },
         async maybeAdopt(input): Promise<void> {
             if (input === undefined) return;
             if (input.parent === "" || input.child === "" || input.parent === input.child) return;

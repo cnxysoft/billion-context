@@ -1,4 +1,5 @@
 import { BILI_HOST_RECOVERY_OWNER_HEADER } from "../util.js";
+import { RESPONSES_INC_ALL_HOP_HEADERS } from "../agent/responses-incremental.js";
 
 /** Session ids are client-provided verbatim (#286) — sanitize before using
  *  one in a debug-dump FILENAME so a hostile value cannot escape the dir. */
@@ -54,6 +55,8 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // Pure bili-internal bookkeeping like the pf-* handshake above; the real
     // upstream must never see it.
     "x-bili-zed-lane",
+    // Native Responses incremental transport handshake headers (host↔bili only).
+    ...RESPONSES_INC_ALL_HOP_HEADERS,
     "te",
     "trailer",
     "upgrade",

@@ -29,9 +29,10 @@ import type { CoreMessage, CompressionBlock } from "../../kernel/src/types.js";
 import type { BlockView } from "../session.js";
 import { refToIndex } from "../../kernel/src/refs.js";
 import { sha256Hex, type BlockRow, type CcrEntryRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store.js";
-import { CcrLedgerRow, hydrateSlimCcrStore, isEmptyStateValue, slimCcrEnvelope, splitKstate } from "./slim.js";
+import { serializeAndDescribeCoreMessage, splitMediaContent, identityOfStoredContent } from "./identity.js";
+import { cacheLedgerFingerprint } from "../cache-ledger.js";
+import { CcrLedgerRow, hydrateMetadataJson, hydrateSlimCcrStore, isEmptyStateValue, ROW_BACKED_KSTATE_FIELDS, ROW_BACKED_METADATA_SET, slimCcrEnvelope, type MetadataSplitPayload } from "./slim.js";
 import { log as loggerLog } from "../logger.js";
-import { splitMediaContent, identityOfStoredContent } from "./identity.js";
 
 /**
  * Field order of the hydration merge output — DERIVED from mergeState itself
@@ -163,25 +164,29 @@ export function toLegacyLike(s: {
  *  ts is appended last by its producers (stamper node, row hydration), so
  *  deleting it restores the pre-feature key order exactly. */
 function serializeForStore(m: CoreMessage): string {
-    if (m.ts === undefined) return stringifyForStore(m);
+    if (m.ts === undefined) return stringifyForStore(m, m.id);
     const copy = { ...m };
     delete copy.ts;
-    return stringifyForStore(copy);
+    return stringifyForStore(copy, m.id);
 }
 
-/** #5627: V8's serializer recurses into arbitrarily nested data, so a
- *  pathologically nested message dies as the generic "Maximum call stack
- *  size exceeded" naming nothing. Re-throw naming the OFFENDING MESSAGE so
- *  the failure forensics point at the exact row to remove or flatten. */
-function stringifyForStore(m: CoreMessage): string {
+function stringifyForStore(m: unknown, msgId?: string): string {
     try {
         return JSON.stringify(m);
     } catch (err) {
         if (err instanceof RangeError) {
-            throw new RangeError(`message ${m.id}: nesting too deep for JSON serialization (engine call-stack overflow) — remove or flatten this message to unblock the unified store`);
+            throw new RangeError(`message ${msgId ?? "unknown"}: nesting too deep for JSON serialization (engine call-stack overflow) — remove or flatten this message to unblock the unified store`);
         }
         throw err;
     }
+}
+
+function serializeAndDescribeForStore(m: CoreMessage) {
+    ingestSerializations.count++;
+    return serializeAndDescribeCoreMessage(m, {
+        stripTs: true,
+        stringify: (value) => stringifyForStore(value, m.id),
+    });
 }
 
 /** A persisted turn-final reply row. Stored under the session's
@@ -211,17 +216,14 @@ export interface HandoffReplyStashRow {
  *  against view rows by (msgId, identity) if they ever join. Exported so the
  *  host capture (handoff-response.ts) and this module cannot drift apart. */
 export function planStoredMessageRow(m: CoreMessage): HandoffReplyStashRow {
-    const raw = serializeForStore(m);
-    ingestSerializations.count++;
-    const parsed = JSON.parse(raw) as { role?: unknown; contentType?: unknown };
-    const split = splitMediaContent(raw);
+    const split = serializeAndDescribeForStore(m);
     return {
         msgId: m.id,
         content: split.content,
         hash: split.hash,
-        identity: identityOfStoredContent(split.content),
-        role: typeof parsed.role === "string" ? parsed.role : "assistant",
-        kind: typeof parsed.contentType === "string" ? parsed.contentType : "message",
+        identity: split.identity,
+        role: typeof split.role === "string" ? split.role : "assistant",
+        kind: typeof split.contentType === "string" ? split.contentType : "message",
         ...(split.media.length > 0 ? { media: split.media } : {}),
         ...(typeof m.ts === "number" ? { ts: m.ts } : {}),
     };
@@ -250,21 +252,17 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
     const log: LogEntry[] = [];
     const seqByIdentity = new Map<string, number>();
     const intern = (m: CoreMessage): number => {
-        const raw = serializeForStore(m);
-        ingestSerializations.count++;
-        const parsed = JSON.parse(raw) as { role: string; contentType?: string };
-        const split = splitMediaContent(raw);
-        const entry = { msgId: m.id, content: split.content, hash: split.hash, role: parsed.role, kind: parsed.contentType ?? "message", media: split.media };
+        const entry = serializeAndDescribeForStore(m);
         // #4390: the cross-save JOIN key is the POSITION-INDEPENDENT identity
         // (stored-bytes serialization minus id/wireIndex). content_hash stays
         // the byte-faithful CAS key; only the join moves to identity.
-        const identity = identityOfStoredContent(entry.content);
+        const { identity } = entry;
         const key = `${m.id}\u0000${identity}`;
         const existing = seqByIdentity.get(key);
         if (existing !== undefined) return existing;
         const seq = log.length;
         seqByIdentity.set(key, seq);
-        log.push({ seq, msgId: m.id, content: entry.content, hash: entry.hash, identity, role: entry.role, kind: entry.kind, ref: byRawRef[m.id] ?? null, ...(entry.media.length > 0 ? { media: entry.media } : {}), ...(typeof m.ts === "number" ? { ts: m.ts } : {}) });
+        log.push({ seq, msgId: m.id, content: entry.content, hash: entry.hash, identity, role: entry.role, kind: entry.contentType ?? "message", ref: byRawRef[m.id] ?? null, ...(entry.media.length > 0 ? { media: entry.media } : {}), ...(typeof m.ts === "number" ? { ts: m.ts } : {}) });
         return seq;
     };
     // #3301: import payload first — its rows must sit below the snapshot/tail
@@ -384,10 +382,7 @@ export function planIngestDelta(
     const appended: number[] = [];
     for (let i = trustedLen; i < tail.length; i++) {
         const m = tail[i];
-        const raw = serializeForStore(m);
-        ingestSerializations.count++;
-        const parsed = JSON.parse(raw) as { role: string; contentType?: string };
-        const split = splitMediaContent(raw);
+        const split = serializeAndDescribeForStore(m);
         // Placeholder seqs under the aligned assumption (no rows above the
         // watermark); ingestSession renumbers from max(seq)+1 inside the
         // transaction when a fold left rows above the trusted tip.
@@ -398,9 +393,9 @@ export function planIngestDelta(
             msgId: m.id,
             content: split.content,
             hash: split.hash,
-            identity: identityOfStoredContent(split.content),
-            role: parsed.role,
-            kind: parsed.contentType ?? "message",
+            identity: split.identity,
+            role: split.role,
+            kind: split.contentType ?? "message",
             ref: byRawRef[m.id] ?? null,
             ...(split.media.length > 0 ? { media: split.media } : {}),
             ...(typeof m.ts === "number" ? { ts: m.ts } : {}),
@@ -470,6 +465,610 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
  *  fast path must not change what a full ingest would write. (#4182: the
  *  duplicate-identity case feeds this function DIFFERENT logs by design;
  *  see planIngestDelta's strict-append precondition.) */
+const blockViewJsonMemo = new WeakMap<object, { firstKey: string; text: unknown; count: unknown; json: string; hash: string }>();
+
+function serializeBlockView(view: BlockView): { json: string; hash: string } {
+    const keys = Object.keys(view);
+    const simpleTwoKey =
+        keys.length === 2 &&
+        ((keys[0] === "text" && keys[1] === "count") || (keys[0] === "count" && keys[1] === "text"));
+    if (simpleTwoKey) {
+        const firstKey = keys[0]!;
+        const cached = blockViewJsonMemo.get(view);
+        if (cached !== undefined && cached.firstKey === firstKey && cached.text === view.text && cached.count === view.count) {
+            return { json: cached.json, hash: cached.hash };
+        }
+        const json = JSON.stringify(view);
+        const hash = sha256Hex(json);
+        blockViewJsonMemo.set(view, { firstKey, text: view.text, count: view.count, json, hash });
+        return { json, hash };
+    }
+    const json = JSON.stringify(view);
+    return { json, hash: sha256Hex(json) };
+}
+
+const refRowsCache = new WeakMap<Record<string, string>, RefRow[]>();
+const refRowsBySessionCache = new Map<string, RefRow[]>();
+const MAX_REF_ROWS_SESSIONS = 64;
+
+function rememberRefRows(
+    byRawRef: Record<string, string>,
+    rows: RefRow[],
+    sessionId?: string,
+): void {
+    refRowsCache.set(byRawRef, rows);
+    if (!sessionId) return;
+    if (refRowsBySessionCache.has(sessionId)) refRowsBySessionCache.delete(sessionId);
+    refRowsBySessionCache.set(sessionId, rows);
+    if (refRowsBySessionCache.size > MAX_REF_ROWS_SESSIONS) {
+        const oldest = refRowsBySessionCache.keys().next().value;
+        if (oldest !== undefined) refRowsBySessionCache.delete(oldest);
+    }
+}
+
+export function buildRefRows(byRawRef: Record<string, string>, sessionId?: string): RefRow[] {
+    const keys = Object.keys(byRawRef);
+    const prev = refRowsCache.get(byRawRef) ?? (sessionId ? refRowsBySessionCache.get(sessionId) : undefined);
+    if (prev !== undefined && keys.length >= prev.length) {
+        let prefixOk = true;
+        for (let i = 0; i < prev.length; i++) {
+            const row = prev[i]!;
+            const key = keys[i]!;
+            if (key !== row.rawId || byRawRef[key] !== row.ref) {
+                prefixOk = false;
+                break;
+            }
+        }
+        if (prefixOk) {
+            if (keys.length === prev.length) {
+                rememberRefRows(byRawRef, prev, sessionId);
+                return prev.slice();
+            }
+            const next = prev.slice();
+            for (let ord = prev.length; ord < keys.length; ord++) {
+                const rawId = keys[ord]!;
+                const ref = byRawRef[rawId]!;
+                next.push({ ord, rawId, ref, refNum: refToIndex(ref) });
+            }
+            rememberRefRows(byRawRef, next, sessionId);
+            return next.slice();
+        }
+    }
+    const rows: RefRow[] = new Array<RefRow>(keys.length);
+    for (let ord = 0; ord < keys.length; ord++) {
+        const rawId = keys[ord]!;
+        const ref = byRawRef[rawId]!;
+        rows[ord] = { ord, rawId, ref, refNum: refToIndex(ref) };
+    }
+    rememberRefRows(byRawRef, rows, sessionId);
+    return rows.slice();
+}
+
+const ROW_BACKED_KSTATE_SET: ReadonlySet<string> = new Set(ROW_BACKED_KSTATE_FIELDS);
+const stateArrayJsonCache = new WeakMap<unknown[], { len: number; first: unknown; mid: unknown; last: unknown; json: string; hash: string }>();
+const stateRecordJsonCache = new WeakMap<object, { len: number; firstKey: string; midKey: string; lastKey: string; firstVal: unknown; midVal: unknown; lastVal: unknown; json: string; hash: string }>();
+
+function serializeCachedKstateField(field: string, v: unknown): { json: string; hash?: string } {
+    if (field === "lastPassIds" && Array.isArray(v) && v.length >= 32) {
+        const len = v.length;
+        const midIdx = len >> 1;
+        const first = v[0];
+        const mid = v[midIdx];
+        const last = v[len - 1];
+        const cached = stateArrayJsonCache.get(v);
+        if (cached !== undefined && cached.len === len && cached.first === first && cached.mid === mid && cached.last === last) {
+            return { json: cached.json, hash: cached.hash };
+        }
+        const json = JSON.stringify(v);
+        const hash = sha256Hex(json);
+        stateArrayJsonCache.set(v, { len, first, mid, last, json, hash });
+        return { json, hash };
+    }
+    if ((field === "tsStamps" || field === "tokenSnapshot") && v !== null && typeof v === "object" && !Array.isArray(v) && typeof (v as { toJSON?: unknown }).toJSON !== "function") {
+        const rec = v as Record<string, unknown>;
+        const keys = Object.keys(rec);
+        const len = keys.length;
+        if (len >= 32) {
+            const midIdx = len >> 1;
+            const firstKey = keys[0]!;
+            const midKey = keys[midIdx]!;
+            const lastKey = keys[len - 1]!;
+            const firstVal = rec[firstKey];
+            const midVal = rec[midKey];
+            const lastVal = rec[lastKey];
+            const cached = stateRecordJsonCache.get(v);
+            if (
+                cached !== undefined &&
+                cached.len === len &&
+                cached.firstKey === firstKey &&
+                cached.midKey === midKey &&
+                cached.lastKey === lastKey &&
+                cached.firstVal === firstVal &&
+                cached.midVal === midVal &&
+                cached.lastVal === lastVal
+            ) {
+                return { json: cached.json, hash: cached.hash };
+            }
+            const json = JSON.stringify(v);
+            const hash = sha256Hex(json);
+            stateRecordJsonCache.set(v, { len, firstKey, midKey, lastKey, firstVal, midVal, lastVal, json, hash });
+            return { json, hash };
+        }
+    }
+    return { json: JSON.stringify(v) };
+}
+
+function splitKstateCached(
+    fields: readonly string[],
+    state: Record<string, unknown>,
+): { column: Record<string, unknown>; rows: Record<string, string>; rowHashes: Record<string, string> } {
+    const column: Record<string, unknown> = {};
+    const rows: Record<string, string> = {};
+    const rowHashes: Record<string, string> = {};
+    for (const field of fields) {
+        const v = state[field];
+        if (v === undefined) continue;
+        if (ROW_BACKED_KSTATE_SET.has(field)) {
+            const ser = serializeCachedKstateField(field, v);
+            rows[field] = ser.json;
+            if (ser.hash !== undefined) rowHashes[field] = ser.hash;
+        } else {
+            column[field] = v;
+        }
+    }
+    return { column, rows, rowHashes };
+}
+
+const FOLD_OBJECT_KEYS = new Set(["foldAnchors", "foldCoverageByBlock"]);
+const FOLD_ARRAY_KEYS = new Set(["foldAnchorOrder", "foldEpisodeOrder"]);
+const foldObjectJsonCache = new WeakMap<object, { json: string; hash: string }>();
+const foldArrayJsonCache = new WeakMap<unknown[], { len: number; first: unknown; last: unknown; json: string; hash: string }>();
+const foldPositionsJsonCache = new WeakMap<object, { idsRef: unknown; canonRef: unknown; idsLen: number; canonLen: number; lastId: unknown; json: string; hash: string }>();
+const cacheLedgerJsonCache = new WeakMap<object, { fp: string; json: string }>();
+const cacheLedgerLinesPrefixCache = new WeakMap<unknown[], { prefixLen: number; prefixJson: string; firstObj: unknown; lastPrefixObj: unknown }>();
+
+function serializeCacheLedgerSlim(val: Record<string, unknown>): string {
+    const keys = Object.keys(val);
+    const parts: string[] = [];
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        if (k === "lines") {
+            parts.push(`"lines":[]`);
+            continue;
+        }
+        const v = val[k];
+        if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+        const enc = JSON.stringify(v);
+        if (enc !== undefined) parts.push(`${JSON.stringify(k)}:${enc}`);
+    }
+    return `{${parts.join(",")}}`;
+}
+
+function serializeCacheLedgerIncremental(val: Record<string, unknown>): string {
+    const keys = Object.keys(val);
+    const parts: string[] = [];
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        const v = val[k];
+        if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+        if (k === "lines" && Array.isArray(v) && v.length >= 2) {
+            const len = v.length;
+            const targetPrefixLen = len - 1;
+            const cached = cacheLedgerLinesPrefixCache.get(v);
+            let prefixJson: string;
+            if (
+                cached !== undefined &&
+                cached.prefixLen <= targetPrefixLen &&
+                cached.prefixLen >= 1 &&
+                v[0] === cached.firstObj &&
+                v[cached.prefixLen - 1] === cached.lastPrefixObj
+            ) {
+                prefixJson = cached.prefixJson;
+                if (cached.prefixLen < targetPrefixLen) {
+                    const extra: string[] = [];
+                    for (let j = cached.prefixLen; j < targetPrefixLen; j++) {
+                        extra.push(JSON.stringify(v[j]));
+                    }
+                    prefixJson = `${prefixJson},${extra.join(",")}`;
+                    cacheLedgerLinesPrefixCache.set(v, {
+                        prefixLen: targetPrefixLen,
+                        prefixJson,
+                        firstObj: v[0],
+                        lastPrefixObj: v[targetPrefixLen - 1],
+                    });
+                }
+            } else {
+                const encoded: string[] = new Array<string>(targetPrefixLen);
+                for (let j = 0; j < targetPrefixLen; j++) encoded[j] = JSON.stringify(v[j]);
+                prefixJson = encoded.join(",");
+                cacheLedgerLinesPrefixCache.set(v, {
+                    prefixLen: targetPrefixLen,
+                    prefixJson,
+                    firstObj: v[0],
+                    lastPrefixObj: v[targetPrefixLen - 1],
+                });
+            }
+            parts.push(`"lines":[${prefixJson},${JSON.stringify(v[len - 1])}]`);
+            continue;
+        }
+        const enc = JSON.stringify(v);
+        if (enc !== undefined) parts.push(`${JSON.stringify(k)}:${enc}`);
+    }
+    return `{${parts.join(",")}}`;
+}
+
+function serializeCachedMetadataValueWithHash(key: string, val: unknown): { json: string; hash?: string } | undefined {
+    if (val === null || typeof val !== "object" || typeof (val as { toJSON?: unknown }).toJSON === "function") {
+        const json = JSON.stringify(val);
+        return json === undefined ? undefined : { json };
+    }
+    if (key === "cacheLedger") {
+        const fp = cacheLedgerFingerprint(val);
+        if (fp !== null) {
+            const cached = cacheLedgerJsonCache.get(val);
+            if (cached !== undefined && cached.fp === fp) return { json: cached.json };
+            const json = serializeCacheLedgerIncremental(val as Record<string, unknown>);
+            cacheLedgerJsonCache.set(val, { fp, json });
+            return { json };
+        }
+        const json = JSON.stringify(val);
+        return json === undefined ? undefined : { json };
+    }
+    if (FOLD_OBJECT_KEYS.has(key) && !Array.isArray(val)) {
+        const cached = foldObjectJsonCache.get(val);
+        if (cached !== undefined) return cached;
+        const json = JSON.stringify(val);
+        const entry = { json, hash: sha256Hex(json) };
+        foldObjectJsonCache.set(val, entry);
+        return entry;
+    }
+    if (FOLD_ARRAY_KEYS.has(key) && Array.isArray(val)) {
+        const len = val.length;
+        const first = len > 0 ? val[0] : undefined;
+        const last = len > 0 ? val[len - 1] : undefined;
+        const cached = foldArrayJsonCache.get(val);
+        if (cached !== undefined && cached.len === len && cached.first === first && cached.last === last) {
+            return { json: cached.json, hash: cached.hash };
+        }
+        const json = JSON.stringify(val);
+        const hash = sha256Hex(json);
+        foldArrayJsonCache.set(val, { len, first, last, json, hash });
+        return { json, hash };
+    }
+    if (key === "foldPositions" && !Array.isArray(val)) {
+        const pos = val as { ids?: unknown; canon?: unknown };
+        if (Array.isArray(pos.ids) && Array.isArray(pos.canon)) {
+            const idsLen = pos.ids.length;
+            const canonLen = pos.canon.length;
+            const lastId = idsLen > 0 ? pos.ids[idsLen - 1] : undefined;
+            const cached = foldPositionsJsonCache.get(val);
+            if (
+                cached !== undefined &&
+                cached.idsRef === pos.ids &&
+                cached.canonRef === pos.canon &&
+                cached.idsLen === idsLen &&
+                cached.canonLen === canonLen &&
+                cached.lastId === lastId
+            ) {
+                return { json: cached.json, hash: cached.hash };
+            }
+            const json = JSON.stringify(val);
+            const hash = sha256Hex(json);
+            foldPositionsJsonCache.set(val, { idsRef: pos.ids, canonRef: pos.canon, idsLen, canonLen, lastId, json, hash });
+            return { json, hash };
+        }
+    }
+    const json = JSON.stringify(val);
+    return json === undefined ? undefined : { json };
+}
+
+function serializeCachedMetadataValue(key: string, val: unknown): string | undefined {
+    return serializeCachedMetadataValueWithHash(key, val)?.json;
+}
+
+/** Byte-identical to JSON.stringify(metadata), while caching the serialized
+ *  JSON of multi-MB metadata subtrees (cacheLedger, foldAnchors, foldPositions,
+ *  foldAnchorOrder, foldEpisodeOrder, foldCoverageByBlock) across saves. */
+export function serializeSessionMetadata(metadata: Record<string, unknown>): string {
+    if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata) || typeof (metadata as { toJSON?: unknown }).toJSON === "function") {
+        return JSON.stringify(metadata);
+    }
+    const keys = Object.keys(metadata);
+    const parts: string[] = [];
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]!;
+        const val = metadata[key];
+        if (val === undefined || typeof val === "function" || typeof val === "symbol") continue;
+        const encoded = serializeCachedMetadataValue(key, val);
+        if (encoded !== undefined) parts.push(`${JSON.stringify(key)}:${encoded}`);
+    }
+    return `{${parts.join(",")}}`;
+}
+
+/** Splits large session metadata fields (ROW_BACKED_METADATA_FIELDS) and
+ *  cacheLedger.lines off sessions.metadata_json without materializing the full
+ *  multi-MB metadata JSON string on steady-state SQLite saves. */
+function splitSessionMetadata(metadata: Record<string, unknown>): MetadataSplitPayload | undefined {
+    if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata) || typeof (metadata as { toJSON?: unknown }).toJSON === "function") {
+        return undefined;
+    }
+    const keys = Object.keys(metadata);
+    const slimParts: string[] = [];
+    const fields: Record<string, string> = {};
+    const fieldHashes: Record<string, string> = {};
+    let cacheLedgerSplit = false;
+    let cacheLedgerLines: readonly unknown[] | null = null;
+    let cacheLedgerLinesLen = 0;
+    let cacheLedgerLastLineJson: string | null = null;
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]!;
+        const val = metadata[key];
+        if (val === undefined || typeof val === "function" || typeof val === "symbol") continue;
+        if (ROW_BACKED_METADATA_SET.has(key)) {
+            const encoded = serializeCachedMetadataValueWithHash(key, val);
+            if (encoded !== undefined) {
+                fields[key] = encoded.json;
+                if (encoded.hash !== undefined) fieldHashes[key] = encoded.hash;
+            }
+            continue;
+        }
+        if (
+            key === "cacheLedger" &&
+            val !== null &&
+            typeof val === "object" &&
+            !Array.isArray(val) &&
+            typeof (val as { toJSON?: unknown }).toJSON !== "function" &&
+            Array.isArray((val as Record<string, unknown>)["lines"])
+        ) {
+            const clObj = val as Record<string, unknown>;
+            const liveLines = clObj["lines"] as readonly unknown[];
+            // Shallow snapshot immune to post-plan push/truncate/splice mutations
+            // (async MySQL backend or deferred plan consumers).
+            const lines = liveLines.slice();
+            cacheLedgerSplit = true;
+            cacheLedgerLines = lines;
+            cacheLedgerLinesLen = lines.length;
+            cacheLedgerLastLineJson = lines.length > 0 ? (JSON.stringify(lines[lines.length - 1]) ?? "null") : null;
+            // Serialize cacheLedger header fresh (lines: [] keeps it tiny; avoids
+            // any cacheLedgerFingerprint blind spots on seamEvents/agg/recovery).
+            const slimCl = serializeCacheLedgerSlim(clObj);
+            slimParts.push(`"cacheLedger":${slimCl}`);
+            continue;
+        }
+        const encoded = serializeCachedMetadataValue(key, val);
+        if (encoded !== undefined) slimParts.push(`${JSON.stringify(key)}:${encoded}`);
+    }
+    return {
+        slimMetadataJson: `{${slimParts.join(",")}}`,
+        fields,
+        fieldHashes,
+        cacheLedgerSplit,
+        cacheLedgerLines,
+        cacheLedgerLinesLen,
+        cacheLedgerLastLineJson,
+    };
+}
+
+interface CachedBlockSerialization {
+    eff: readonly string[];
+    dir: readonly string[];
+    coveredIds: readonly string[];
+    coveredHash: string;
+    keys: readonly string[];
+    snapshot: Record<string, unknown>;
+    payloadJson: string;
+}
+
+const blockSerBySessionCache = new Map<string, Map<string, CachedBlockSerialization>>();
+const MAX_BLOCK_SER_SESSIONS = 64;
+
+function stringArraysEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+}
+
+function blockSerializationMapFor(sessionId: string): Map<string, CachedBlockSerialization> {
+    let map = blockSerBySessionCache.get(sessionId);
+    if (map !== undefined) {
+        blockSerBySessionCache.delete(sessionId);
+        blockSerBySessionCache.set(sessionId, map);
+        return map;
+    }
+    map = new Map<string, CachedBlockSerialization>();
+    blockSerBySessionCache.set(sessionId, map);
+    if (blockSerBySessionCache.size > MAX_BLOCK_SER_SESSIONS) {
+        const oldest = blockSerBySessionCache.keys().next().value;
+        if (oldest !== undefined) blockSerBySessionCache.delete(oldest);
+    }
+    return map;
+}
+
+interface CachedContentStoreSerialization {
+    version: unknown;
+    byRefRef: Record<string, unknown>;
+    byHashRef: Record<string, string>;
+    byRefKeys: string[];
+    byRefVals: unknown[];
+    byHashKeys: string[];
+    byHashVals: string[];
+    entries: CcrEntryRow[];
+    json: string;
+}
+
+const contentStoreSerializationCache = new WeakMap<object, CachedContentStoreSerialization>();
+
+function serializeContentStoreCached(
+    cs: NonNullable<LegacySessionLike["contentStore"]>,
+): { entries: CcrEntryRow[]; json: string } {
+    const cached = contentStoreSerializationCache.get(cs);
+    const byRefKeys = Object.keys(cs.byRef);
+    const byHashKeys = Object.keys(cs.byHash);
+    if (
+        cached !== undefined &&
+        cached.version === cs.version &&
+        cached.byRefRef === cs.byRef &&
+        cached.byHashRef === cs.byHash &&
+        cached.byRefKeys.length === byRefKeys.length &&
+        cached.byHashKeys.length === byHashKeys.length
+    ) {
+        let same = true;
+        for (let i = 0; i < byRefKeys.length; i++) {
+            const k = byRefKeys[i]!;
+            if (k !== cached.byRefKeys[i] || cs.byRef[k] !== cached.byRefVals[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            for (let i = 0; i < byHashKeys.length; i++) {
+                const k = byHashKeys[i]!;
+                if (k !== cached.byHashKeys[i] || cs.byHash[k] !== cached.byHashVals[i]) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (same) return { entries: cached.entries, json: cached.json };
+    }
+    const byRefVals = byRefKeys.map((k) => cs.byRef[k]);
+    const byHashVals = byHashKeys.map((k) => cs.byHash[k]!);
+    const entries: CcrEntryRow[] = byRefKeys.map((key, ord) => {
+        const value = byRefVals[ord];
+        const content = JSON.stringify(value);
+        // #6785 step 6: the orig half — the kernel invariant
+        // (content-store.ts storeOriginal) pins byHash[entry.hash]
+        // as the original text behind each entry; the slim column
+        // keeps no bytes, so the CAS row must carry them.
+        const entry = value as { hash?: unknown } | null;
+        const origKey = entry !== null && typeof entry === "object" && typeof entry.hash === "string" ? entry.hash : null;
+        if (origKey === null) {
+            return { ord, key, content, contentHash: sha256Hex(content), origContent: "", origHash: sha256Hex("") };
+        }
+        const stored = cs.byHash[origKey];
+        const orig = stored === undefined ? null : stored;
+        return { ord, key, content, contentHash: sha256Hex(content), origContent: orig, origHash: orig === null ? null : sha256Hex(orig) };
+    });
+    const json = JSON.stringify(slimCcrEnvelope(cs));
+    contentStoreSerializationCache.set(cs, {
+        version: cs.version,
+        byRefRef: cs.byRef,
+        byHashRef: cs.byHash,
+        byRefKeys,
+        byRefVals,
+        byHashKeys,
+        byHashVals,
+        entries,
+        json,
+    });
+    return { entries, json };
+}
+
+interface CachedOrphansSerialization {
+    keys: string[];
+    ones: unknown[];
+    fulls: unknown[];
+    json: string;
+}
+
+const orphansSerializationCache = new WeakMap<object, CachedOrphansSerialization>();
+
+function serializeOrphansCached(
+    blockContents: LegacySessionLike["blockContents"],
+    blocks: ReadonlyArray<{ blockId: string }>,
+): string | null {
+    const knownBlockIds = new Set(blocks.map((b) => b.blockId));
+    const keys: string[] = [];
+    const ones: unknown[] = [];
+    const fulls: unknown[] = [];
+    for (const [blockId, view] of blockContents) {
+        if (!knownBlockIds.has(blockId)) {
+            keys.push(blockId);
+            ones.push(view.one);
+            fulls.push(view.full);
+        }
+    }
+    if (keys.length === 0) return null;
+    const cached = orphansSerializationCache.get(blockContents);
+    if (cached !== undefined && cached.keys.length === keys.length) {
+        let same = true;
+        for (let i = 0; i < keys.length; i++) {
+            if (keys[i] !== cached.keys[i] || ones[i] !== cached.ones[i] || fulls[i] !== cached.fulls[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return cached.json;
+    }
+    const orphanEntries: Record<string, { one: unknown; full: unknown }> = {};
+    for (let i = 0; i < keys.length; i++) {
+        orphanEntries[keys[i]!] = { one: ones[i], full: fulls[i] };
+    }
+    const json = JSON.stringify(orphanEntries);
+    orphansSerializationCache.set(blockContents, { keys, ones, fulls, json });
+    return json;
+}
+
+function serializeBlockMetadata(
+    b: CompressionBlock,
+    sessionCache: Map<string, CachedBlockSerialization>,
+): { coveredHash: string; payloadJson: string; coveredIds: readonly string[] } {
+    const prev = sessionCache.get(b.blockId);
+    const sameCoverage =
+        prev !== undefined &&
+        stringArraysEqual(prev.eff, b.effectiveMessageIds) &&
+        stringArraysEqual(prev.dir, b.directMessageIds);
+    const coveredHash = sameCoverage
+        ? prev!.coveredHash
+        : sha256Hex(JSON.stringify({ effectiveMessageIds: b.effectiveMessageIds, directMessageIds: b.directMessageIds }));
+    const coveredIds = sameCoverage
+        ? prev!.coveredIds
+        : (b.directMessageIds && b.directMessageIds.length > 0
+            ? [...b.effectiveMessageIds, ...b.directMessageIds]
+            : [...b.effectiveMessageIds]);
+
+    const rec = b as unknown as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (sameCoverage && prev !== undefined && keys.length === prev.keys.length) {
+        let samePayload = true;
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i]!;
+            if (k !== prev.keys[i]) { samePayload = false; break; }
+            if (k === "effectiveMessageIds" || k === "directMessageIds") continue;
+            const curVal = rec[k];
+            const prevVal = prev.snapshot[k];
+            if (curVal === prevVal && (curVal === null || typeof curVal !== "object")) continue;
+            if (k === "directBlockIds" && Array.isArray(curVal) && Array.isArray(prevVal) && stringArraysEqual(curVal as string[], prevVal as string[])) {
+                continue;
+            }
+            samePayload = false;
+            break;
+        }
+        if (samePayload) {
+            return { coveredHash, payloadJson: prev.payloadJson, coveredIds };
+        }
+    }
+
+    const payloadJson = JSON.stringify(b);
+    const snapshot: Record<string, unknown> = {};
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        const v = rec[k];
+        snapshot[k] = k === "directBlockIds" && Array.isArray(v) ? [...v] : v;
+    }
+    sessionCache.set(b.blockId, {
+        eff: [...b.effectiveMessageIds],
+        dir: [...b.directMessageIds],
+        coveredIds,
+        coveredHash,
+        keys,
+        snapshot,
+        payloadJson,
+    });
+    return { coveredHash, payloadJson, coveredIds };
+}
+
 function finishPlan(
     session: LegacySessionLike,
     byRawRef: Record<string, string>,
@@ -479,12 +1078,7 @@ function finishPlan(
 ): IngestPlan {
     // Ref ledger: verbatim, ordered by the persisted map's key order.
     // Ghost ids (dead refs) have rows here and nowhere else — by design.
-    const refs: RefRow[] = Object.entries(byRawRef).map(([rawId, ref], ord) => ({
-        ord,
-        rawId,
-        ref,
-        refNum: refToIndex(ref),
-    }));
+    const refs: RefRow[] = buildRefRows(byRawRef, session.id);
 
     const messages: MessageRow[] = log.map((e) => ({
         seq: e.seq,
@@ -509,21 +1103,24 @@ function finishPlan(
     const seqById = new Map<string, number>();
     for (const e of log) if (!seqById.has(e.msgId)) seqById.set(e.msgId, e.seq);
 
-    const completedViews = completeBlockContents(session.blockContents, session.state.blocks);
+    const blockContents = completeBlockContents(session.blockContents, session.state.blocks);
+    const blockSerCache = blockSerializationMapFor(session.id);
     const blocks: BlockRow[] = session.state.blocks.map((b, ord) => {
-        const views = completedViews.get(b.blockId);
+        const views = blockContents.get(b.blockId);
         const full = views?.full ?? { text: b.summary, count: 0 };
         const one = views?.one ?? null;
-        const summaryJson = JSON.stringify(full);
-        const oneJson = one === null ? null : JSON.stringify(one);
-        const covered = { effectiveMessageIds: b.effectiveMessageIds, directMessageIds: b.directMessageIds };
+        const fullSer = serializeBlockView(full);
+        const oneSer = one === null ? null : serializeBlockView(one);
+        const { coveredHash, payloadJson, coveredIds } = serializeBlockMetadata(b, blockSerCache);
         let startSeq = -1;
         let endSeq = -1;
-        for (const id of b.effectiveMessageIds) {
-            const s = seqById.get(id);
-            if (s === undefined) continue;
-            if (startSeq === -1 || s < startSeq) startSeq = s;
-            if (s > endSeq) endSeq = s;
+        if (seqById.size > 0) {
+            for (const id of b.effectiveMessageIds) {
+                const s = seqById.get(id);
+                if (s === undefined) continue;
+                if (startSeq === -1 || s < startSeq) startSeq = s;
+                if (s > endSeq) endSeq = s;
+            }
         }
         // #7439 follow-up (C6): the kernel's OWN attested coverage bounds,
         // carried on their native 1-based display space (CoreMessage.ledgerSeq
@@ -544,18 +1141,19 @@ function finishPlan(
             startRef: b.startRef !== undefined ? refToIndex(b.startRef) : null,
             endRef: b.endRef !== undefined ? refToIndex(b.endRef) : null,
             tier: b.tier,
-            summary: summaryJson,
-            one: oneJson,
+            summary: fullSer.json,
+            one: oneSer === null ? null : oneSer.json,
             // #5744: carry the digests so ingestSession can compare against the
             // stored row BEFORE any CAS op (putContent with a precomputed hash
             // recomputes nothing — same bytes, same utf8, same sha256).
-            summaryHash: sha256Hex(summaryJson),
-            oneHash: oneJson === null ? null : sha256Hex(oneJson),
+            summaryHash: fullSer.hash,
+            oneHash: oneSer === null ? null : oneSer.hash,
             supersedesBlockId: null,
             active: b.active,
             createdAt: b.createdAt,
-            coveredHash: sha256Hex(JSON.stringify(covered)),
-            payloadJson: JSON.stringify(b),
+            coveredHash,
+            payloadJson,
+            coveredIds,
         };
     });
 
@@ -565,12 +1163,7 @@ function finishPlan(
     // same transaction as the rest of the session. This is what makes the
     // reap shape REPRESENTABLE, so record() no longer skips the ingest (the
     // freeze in #4216: sessions stuck at hours-old rows).
-    const knownBlockIds = new Set(session.state.blocks.map((b) => b.blockId));
-    const orphanEntries: Record<string, { one: unknown; full: unknown }> = {};
-    for (const [blockId, view] of session.blockContents) {
-        if (!knownBlockIds.has(blockId)) orphanEntries[blockId] = { one: view.one, full: view.full };
-    }
-    const orphansJson = Object.keys(orphanEntries).length > 0 ? JSON.stringify(orphanEntries) : null;
+    const orphansJson = serializeOrphansCached(session.blockContents, session.state.blocks);
 
     const deadRefs = (session.state.deadRefs ?? []).map((ref, ord) => ({
         ord,
@@ -579,32 +1172,8 @@ function finishPlan(
         recordedAt: session.lastSeen,
     }));
 
-    const ccrEntries: CcrEntryRow[] = session.contentStore
-        ? Object.entries(session.contentStore.byRef).map(([key, value], ord): CcrEntryRow => {
-              const content = JSON.stringify(value);
-              // #6785 step 6: the orig half — the kernel invariant
-              // (content-store.ts storeOriginal) pins byHash[entry.hash]
-              // as the original text behind each entry; the slim column
-              // keeps no bytes, so the CAS row must carry them.
-              const entry = value as { hash?: unknown } | null;
-              const origKey = entry !== null && typeof entry === "object" && typeof entry.hash === "string" ? entry.hash : null;
-              if (origKey === null) {
-                  // Hashless/null entry (fork-receipt stubs): no original
-                  // exists, so the row is complete as-is — "" keeps it
-                  // slim-hydratable (null would mark the WHOLE store
-                  // file-lane-authoritative and drop the orphan byHash half).
-                  return { ord, key, content, contentHash: sha256Hex(content), origContent: "", origHash: sha256Hex("") };
-              }
-              const stored = session.contentStore!.byHash[origKey];
-              // A missing byHash entry (bytes absent from memory/sidecar)
-              // must land as null, not "": "" would look like a legitimate
-              // empty original and the slim store would reconstruct an
-              // empty original instead of degrading to the file lane
-              // (getCcrEntries null contract, store.ts).
-              const orig = stored === undefined ? null : stored;
-              return { ord, key, content, contentHash: sha256Hex(content), origContent: orig, origHash: orig === null ? null : sha256Hex(orig) };
-          })
-        : [];
+    const ccrSerialized = session.contentStore ? serializeContentStoreCached(session.contentStore) : null;
+    const ccrEntries: CcrEntryRow[] = ccrSerialized ? ccrSerialized.entries : [];
 
     // #7577 D4: egress-on sessions do not persist tsStamps/tokenSnapshot/
     // lastPassIds in the kstate column: tsStamps is derived on load from the
@@ -639,9 +1208,11 @@ function finishPlan(
     }
     // #6785 step 8: the kstate slim split — bounded fields stay in the
     // column (order preserved), unbounded record/array fields ride one row
-    // each in state_fields (see splitKstate).
-    const { column: kstateColumn, rows: stateFields } = splitKstate(MERGE_STATE_FIELDS, kstateRaw);
+    // each in state_fields (with WeakMap serialization+hash caching for
+    // multi-MB steady-state fields like tsStamps/lastPassIds).
+    const { column: kstateColumn, rows: stateFields, rowHashes: stateFieldHashes } = splitKstateCached(MERGE_STATE_FIELDS, kstateRaw);
 
+    const metadataSplit = splitSessionMetadata(session.metadata);
     const sessionRow: SessionRow = {
         sessionId: session.id,
         // #4390: fork lineage into the unified row — the envelope's
@@ -670,16 +1241,65 @@ function finishPlan(
         nextRunId: session.state.nextRunId,
         metaJson: JSON.stringify(session.meta),
         statsJson: JSON.stringify(session.stats),
-        metadataJson: JSON.stringify(session.metadata),
+        metadataJson: metadataSplit ? "" : serializeSessionMetadata(session.metadata),
         kstateJson: JSON.stringify(kstateColumn),
         tailJson: JSON.stringify({ pluginSnapshotSeqs, tailSeqs, tailFolded: session.lastMessagesFolded === true }),
         // #6785 step 6: slim envelope — the column keeps key→hash only; the
         // original bytes live in the CAS behind ccr_entries and are re-fetched
         // on read (byte-identical by construction).
-        ccrJson: session.contentStore ? JSON.stringify(slimCcrEnvelope(session.contentStore)) : null,
+        ccrJson: ccrSerialized ? ccrSerialized.json : null,
     };
 
-    return { session: sessionRow, messages, blocks, deadRefs, refs, ccrEntries, stateFields, pluginSnapshotSeqs, tailSeqs };
+    const plan: IngestPlan = {
+        session: sessionRow,
+        messages,
+        blocks,
+        deadRefs,
+        refs,
+        ccrEntries,
+        stateFields,
+        stateFieldHashes,
+        ...(metadataSplit ? { metadataSplit } : {}),
+        pluginSnapshotSeqs,
+        tailSeqs,
+    };
+    if (metadataSplit) {
+        let materialized: string | null = null;
+        Object.defineProperty(sessionRow, "metadataJson", {
+            enumerable: true,
+            configurable: true,
+            get(): string {
+                if (materialized !== null) return materialized;
+                const lineJsons: string[] = [];
+                if (metadataSplit.cacheLedgerSplit && metadataSplit.cacheLedgerLines) {
+                    const effectiveLen = Math.min(metadataSplit.cacheLedgerLinesLen, metadataSplit.cacheLedgerLines.length);
+                    if (effectiveLen > 0) {
+                        const lastIdx = effectiveLen - 1;
+                        for (let i = 0; i < lastIdx; i++) {
+                            lineJsons.push(JSON.stringify(metadataSplit.cacheLedgerLines[i]) ?? "null");
+                        }
+                        lineJsons.push(
+                            effectiveLen === metadataSplit.cacheLedgerLinesLen && metadataSplit.cacheLedgerLastLineJson !== null
+                                ? metadataSplit.cacheLedgerLastLineJson
+                                : (JSON.stringify(metadataSplit.cacheLedgerLines[lastIdx]) ?? "null"),
+                        );
+                    }
+                }
+                materialized = hydrateMetadataJson(metadataSplit.slimMetadataJson, metadataSplit.fields, lineJsons);
+                return materialized;
+            },
+            set(value: string): void {
+                materialized = value;
+                // Explicit caller override (e.g. tests mutating plan.session.metadataJson):
+                // mark the split payload invalidated (survives shallow `{ ...plan }` copies)
+                // and detach it from plan so the store writes the overridden string verbatim.
+                metadataSplit.invalidated = true;
+                plan.metadataSplit = undefined;
+            },
+        });
+    }
+
+    return plan;
 }
 
 /** Rebuilds the legacy load view from unified rows alone. */

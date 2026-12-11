@@ -146,13 +146,13 @@ import { foldFastResendDelta, foldMaxOrder } from "./knobs.js";
 type FoldReconcileMode = "off" | "warn" | "repair";
 
 export const METADATA_ANCHORS = "foldAnchors";
-const METADATA_ORDER = "foldAnchorOrder";
+export const METADATA_ORDER = "foldAnchorOrder";
 /** #2480: positional identity copy — canonical fingerprint per message,
  *  aligned 1:1 with foldAnchorOrder (same rolling window, same cap, written
  *  in the same pass). `foldPositions[i]` is the fingerprint of the message
  *  whose id is `foldAnchorOrder[i]`; same-id-at-same-index reuses the stored
  *  fingerprint (same id = same bytes), so steady state computes nothing. */
-const METADATA_POSITIONS = "foldPositions";
+export const METADATA_POSITIONS = "foldPositions";
 /** #1921: last-noted system-prompt fingerprint ({fp, size}), consumed by both
  *  the fold-reconcile drift alert and the cache ledger's prompt-rewrite
  *  attribution (#2350). */
@@ -278,7 +278,7 @@ export const METADATA_FOLD_COVERAGE = "foldCoverageByBlock";
  *  Same value as REWRITE_MIN_INCOMING_TOTAL (src/session.ts), which the #1195
  *  sibling warn guards with; kept local so the module's only host imports
  *  stay the #2695 reap/ledger hooks below. */
-const SIDE_REQUEST_MAX_MSGS = 10;
+export const SIDE_REQUEST_MAX_MSGS = 10;
 /** pi's NON_VISION_USER_IMAGE_PLACEHOLDER (pi-stable-ai transform-messages):
  *  replaying a conversation onto a text-only model replaces every image
  *  part with this fixed line — the byte-stable seam pass 4 matches. Kept in
@@ -315,7 +315,9 @@ export const METADATA_REBASE_FETCH_TRIED = "foldRebaseFetchTried";
  *  slot this pass) — retried on later passes until paired or the id returns
  *  verbatim. */
 export const METADATA_OFFLOAD_PENDING = "foldOffloadPending";
-const MAX_REBASE_LOOKUP_PER_PASS = 256;
+const MAX_REBASE_LOOKUP_PER_PASS = 4096;
+const REBASE_LOOKUP_CHUNK_SIZE = 512;
+const MAX_REBASE_LOOKUP_BYTES = 32 * 1024 * 1024;
 const MAX_REBASE_MEMO = 8192;
 
 /** #5142: bound the memo maps to insertion-recency order (oldest evicted). */
@@ -805,6 +807,42 @@ export function wordBagDigest(text: string): number {
  *  ids against 1.3k inbound messages) held the event loop past the 300 s
  *  watchdog. Buckets keep candidate order, so a scan of the bucket finds the
  *  same first match a scan of every candidate would. */
+const WORD_BAG_MEMO_MAX = 4096;
+const wordBagMemo = new Map<string, { text: string; wh: number }>();
+const POS_FP_MEMO_MAX = 4096;
+const posFpMemo = new Map<string, { role: string; contentType: string; toolName: string; text: string; fp: string }>();
+
+function cachedPositionalFingerprint(m: CoreMessage): string {
+    const id = m.id;
+    const role = m.role;
+    const contentType = m.contentType ?? "";
+    const toolName = m.toolName ?? "";
+    const text = m.text ?? "";
+    if (id !== undefined) {
+        const hit = posFpMemo.get(id);
+        if (
+            hit !== undefined &&
+            hit.role === role &&
+            hit.contentType === contentType &&
+            hit.toolName === toolName &&
+            hit.text === text
+        ) {
+            return hit.fp;
+        }
+    }
+    const fp = positionalFingerprint(m);
+    if (id !== undefined && text.length <= 16_384) {
+        if (posFpMemo.size >= POS_FP_MEMO_MAX) {
+            const oldest = posFpMemo.keys().next().value;
+            if (oldest !== undefined) posFpMemo.delete(oldest);
+        }
+        posFpMemo.set(id, { role, contentType, toolName, text, fp });
+    }
+    return fp;
+}
+
+const checkedNonRebaseBySession = new WeakMap<Session, Set<string>>();
+
 function candidateWordEvidence<C extends { message: CoreMessage }>(candidates: readonly C[]) {
     const canon = new WeakMap<CoreMessage, string>();
     const bags = new WeakMap<CoreMessage, number>();
@@ -816,7 +854,25 @@ function candidateWordEvidence<C extends { message: CoreMessage }>(candidates: r
     };
     const wordBag = (m: CoreMessage): number => {
         let wh = bags.get(m);
-        if (wh === undefined) bags.set(m, (wh = wordBagDigest(canonicalOf(m))));
+        if (wh !== undefined) return wh;
+        const id = m.id;
+        const raw = m.text ?? "";
+        if (id !== undefined) {
+            const hit = wordBagMemo.get(id);
+            if (hit !== undefined && hit.text === raw) {
+                bags.set(m, hit.wh);
+                return hit.wh;
+            }
+        }
+        wh = wordBagDigest(canonicalOf(m));
+        bags.set(m, wh);
+        if (id !== undefined && raw.length <= 16_384) {
+            if (wordBagMemo.size >= WORD_BAG_MEMO_MAX) {
+                const oldest = wordBagMemo.keys().next().value;
+                if (oldest !== undefined) wordBagMemo.delete(oldest);
+            }
+            wordBagMemo.set(id, { text: raw, wh });
+        }
         return wh;
     };
     const sketch = (m: CoreMessage): string => {
@@ -1000,6 +1056,7 @@ export function planReconciliation(
      *  the missing computation so their permanent absence never triggers the
      *  multi-channel alignment (the O(full-history) tax of #5139). */
     expectedAbsent?: ReadonlySet<string>,
+    preBuiltById?: ReadonlyMap<string, CoreMessage>,
 ): ReconciliationPlan {
     const plan: ReconciliationPlan = { claims: new Map(), byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, unmatched: [], idRewriteSuspects: 0, newOrder: [], nextCanon: undefined, resyncs: 0, byShape: 0, absentEverywhere: [], nearDupResidual: [] };
     // #2480: the positional copy is built on EVERY pass, so the first pass
@@ -1008,12 +1065,10 @@ export function planReconciliation(
     // same bytes = same fingerprint, wherever the message now sits — steady
     // state pays zero projections even when positions shift (head deletion,
     // truncation), not just when the array is byte-identical.
-    const canonById = new Map<string, string>();
-    if (positions !== undefined) {
-        const pids = positions.ids;
-        const pcanon = positions.canon;
-        for (let i = 0; i < pids.length && i < pcanon.length; i++) canonById.set(pids[i], pcanon[i]);
-    }
+    const posIds = positions?.ids;
+    const posCanon = positions?.canon;
+    const posLen = posIds !== undefined && posCanon !== undefined ? Math.min(posIds.length, posCanon.length) : 0;
+    let canonById: Map<string, string> | undefined;
     // Pass 0's old-side coordinate system is only valid when the stored copy's
     // ids align 1:1 with the order backbone. Self-contained storage makes the
     // check exact: a desync (backbone semantics drift, partial write) disables
@@ -1029,14 +1084,77 @@ export function planReconciliation(
     }
     const canon: string[] = [];
     const newOrder: string[] = [];
-    const byId = new Map<string, CoreMessage>();
+    const ownById = preBuiltById === undefined ? new Map<string, CoreMessage>() : undefined;
+    const byId: ReadonlyMap<string, CoreMessage> = preBuiltById ?? ownById!;
+    // Detect constant shift between stored posIds (which may be head-sliced to
+    // MAX_ORDER) and the current msgs array so steady-state turns with
+    // msgs.length > MAX_ORDER reuse posCanon in O(1) without allocating a
+    // 32K-entry canonById Map.
+    let posShift = 0;
+    let posShiftAligned = false;
+    if (posLen > 0 && posIds !== undefined) {
+        const lastPosId = posIds[posLen - 1];
+        const minTailProbe = Math.max(posLen - 1, msgs.length - 16);
+        for (let k = msgs.length - 1; k >= minTailProbe; k--) {
+            if (msgs[k]?.id === lastPosId) {
+                const candidateShift = k - (posLen - 1);
+                if (candidateShift >= 0 && msgs[candidateShift]?.id === posIds[0]) {
+                    posShift = candidateShift;
+                    posShiftAligned = true;
+                    break;
+                }
+            }
+        }
+    }
+    let posPrefixAligned = posLen > 0 && !posShiftAligned;
+    // `reconcileFoldCoverage` retains only the last MAX_ORDER entries of
+    // `plan.nextCanon` on clean passes (`missing.length === 0`). When a long
+    // history exceeds MAX_ORDER and posShiftAligned holds, defer hashing the
+    // dropped head (`i < minRetainedCanonIdx`) unless a drift pass actually
+    // needs Pass 0 over that prefix.
+    const minRetainedCanonIdx = Math.max(0, msgs.length - MAX_ORDER);
+    let deferredHeadCanon = false;
     for (const m of msgs) {
         if (m.id === undefined) continue;
         const i = newOrder.length;
         newOrder.push(m.id);
-        byId.set(m.id, m);
-        const priorCanon = canonById.get(m.id);
-        canon.push(priorCanon !== undefined ? priorCanon : positionalFingerprint(m));
+        if (ownById !== undefined) ownById.set(m.id, m);
+        if (posShiftAligned) {
+            const pj = i - posShift;
+            if (pj >= 0 && pj < posLen) {
+                if (posIds![pj] === m.id) {
+                    canon.push(posCanon![pj]!);
+                    continue;
+                }
+                posShiftAligned = false;
+            } else if (i < minRetainedCanonIdx) {
+                canon.push("");
+                deferredHeadCanon = true;
+                continue;
+            } else {
+                canon.push(cachedPositionalFingerprint(m));
+                continue;
+            }
+        } else if (i < posLen) {
+            if (posIds![i] === m.id) {
+                canon.push(posCanon![i]!);
+                continue;
+            }
+            posPrefixAligned = false;
+        } else if (posPrefixAligned) {
+            // Every stored position already matched 1:1 at its own index; any
+            // appended tail item is either brand new or a rare duplicate whose
+            // deterministic fingerprint equals the stored one without paying
+            // an O(history) Map build.
+            canon.push(cachedPositionalFingerprint(m));
+            continue;
+        }
+        if (canonById === undefined && posLen > 0) {
+            canonById = new Map<string, string>();
+            for (let j = 0; j < posLen; j++) canonById.set(posIds![j]!, posCanon![j]!);
+        }
+        const priorCanon = canonById?.get(m.id);
+        canon.push(priorCanon !== undefined ? priorCanon : cachedPositionalFingerprint(m));
     }
     plan.newOrder = newOrder;
     plan.nextCanon = canon;
@@ -1068,6 +1186,14 @@ export function planReconciliation(
         }
     }
     if (missing.length === 0) return plan;
+    if (deferredHeadCanon) {
+        for (let i = 0; i < newOrder.length; i++) {
+            if (canon[i] === "") {
+                const m = byId.get(newOrder[i]!);
+                if (m !== undefined) canon[i] = cachedPositionalFingerprint(m);
+            }
+        }
+    }
 
     // Anchor the neighborhoods: longest exact-id run from the head and from
     // the tail. Churn is local in practice (a re-serialized block, an edited
@@ -1829,6 +1955,10 @@ export interface ReconcileOptions {
      *  flip pass itself claims. Latest-seq-per-id, neighbors included;
      *  undefined = no source available (legacy-only mode). */
     storedMessages?: CoreMessage[];
+    /** Lazy equivalent of `storedMessages` — only evaluated if the O(tail)
+     *  pure-append witness misses and a full pass runs, so fallback passes
+     *  never lose stored anchor backfill while witness hits pay zero DB cost. */
+    storedMessagesLazy?: () => CoreMessage[] | undefined;
     /** #5142: raw unified-store row source for the expected-rebase backfill —
      *  the ORIGINAL bytes of missing covered ids (carrier classification,
      *  inline-image evidence) for ids folded out before this feature existed.
@@ -1837,6 +1967,109 @@ export interface ReconcileOptions {
       *  persisted, see the channel-2 note). Invoked only on drift passes
       *  (≤256 ids/pass); undefined = legacy mode, channels 2+3 stay silent. */
     storedRowLookup?: (msgIds: readonly string[]) => Array<{ seq: number; msgId: string; content: string }> | null;
+    /** Cryptographically verified pure-append tail length (from Responses
+     *  prefix fastpath): `msgs[0 .. msgs.length - pureAppendTail - 1]` are
+     *  verbatim identical to the previous turn's messages. Enables an O(tail)
+     *  clean-state witness fastpath when the previous turn was clean and block
+     *  coverage is structurally unchanged. */
+    pureAppendTail?: number;
+    /** When true (e.g., `/compact` trigger turns where caller skips local
+     *  compaction scanning), do not hit or arm the pure-append witness. */
+    suppressWitness?: boolean;
+}
+
+interface CleanReconcileWitness {
+    mode: FoldReconcileMode;
+    pluginAgent: unknown;
+    sessionId: string | undefined;
+    blocksSig: string;
+    anchors: Record<string, FoldAnchor>;
+    order: string[];
+    positions: { ids: string[]; canon: string[] };
+    cov: Record<string, FoldBlockCoverage>;
+    /** Block IDs with active `z > 0` counters on non-reaping turns (plugin mode
+     *  or proxy `mode === "warn"`): incremented on witness hits so persisted
+     *  `foldCoverageByBlock` stays byte-identical to a full pass. */
+    zombieBlockIds: readonly string[];
+    prevLen: number;
+    firstId: string;
+    lastId: string;
+    aboveMaxOrder: boolean;
+    expectedRef: Record<string, string> | undefined;
+    expectedSize: number;
+    /** All covered IDs (active + recovery candidates) on the witnessed pass.
+     *  Any tail message carrying a covered ID falls back to the full pass
+     *  (guards `#6916` tool displacement, churn token exclusion, and cov). */
+    coveredIds: ReadonlySet<string>;
+    /** Covered IDs that were unmatched on the witnessed pass (empty for a clean pass,
+     *  non-empty for a settled steady-state residual pass with 0 claims and settled logs). */
+    missingIds: ReadonlySet<string>;
+    /** Tool-call IDs of unmatched anchors (empty for a clean pass). */
+    missingToolCallIds: ReadonlySet<string>;
+    /** Word-bag digests of non-reasoning unmatched anchors (for O(tail) nearDup check). */
+    missingWordBags: ReadonlySet<number>;
+    /** No-toolCallId normalized identities of unmatched tool anchors (for O(tail) #2396 suspect check). */
+    missingNoToolNorms: ReadonlySet<string>;
+    hadStoredRowLookup: boolean;
+    hadStoredMessagesSource: boolean;
+    /** False when the witness only qualified as log-silent because `opts.log` was omitted
+     *  on the arming pass — prevents suppressing logs if a subsequent turn passes `opts.log`. */
+    allowLoggedHit: boolean;
+    /** Whether `METADATA_DRIFT_DELETION_NOTED` was latched on the arming pass (#8219). */
+    deletionNoted: boolean;
+    totalDrift: boolean;
+    cachedResult: FoldReconcileResult;
+}
+
+const cleanReconcileWitness = new WeakMap<Session, CleanReconcileWitness>();
+
+function hashStringArrayFnv1a(arr: readonly string[] | undefined): number {
+    let h = 2166136261;
+    if (!arr) return h;
+    for (let i = 0; i < arr.length; i++) {
+        const s = arr[i]!;
+        for (let j = 0; j < s.length; j++) {
+            h ^= s.charCodeAt(j);
+            h = Math.imul(h, 16777619);
+        }
+        h ^= 0xff;
+        h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+}
+
+function blocksStructuralSig(blocks: readonly BlockLike[]): string {
+    const parts: string[] = [String(blocks.length)];
+    for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i]!;
+        const eff = b.effectiveMessageIds;
+        const len = eff?.length ?? 0;
+        const rawReason = (b as { deactivatedReason?: unknown }).deactivatedReason;
+        const reason = typeof rawReason === "string" ? rawReason : "";
+        parts.push(
+            `${b.blockId ?? ""}:${b.active ? 1 : 0}:${b.expanded ? 1 : 0}:${reason}:${len}:${hashStringArrayFnv1a(eff)}`,
+        );
+    }
+    return parts.join("|");
+}
+
+/** Whether `session` has a verified fold-reconcile witness matching its current
+ *  blocks and message prefix. When `strictClean` is true (default), requires
+ *  0 missing ids; when false, also accepts a settled zero-claim residual. */
+export function hasCleanFoldReconcileWitness(
+    session: Session,
+    prevLen: number,
+    prevLastId: string | undefined,
+    prevFirstId?: string | undefined,
+    strictClean = true,
+): boolean {
+    const w = cleanReconcileWitness.get(session);
+    if (w === undefined || prevLastId === undefined) return false;
+    if (strictClean && w.missingIds.size > 0) return false;
+    if (w.prevLen !== prevLen || w.lastId !== prevLastId) return false;
+    if (prevFirstId !== undefined && w.firstId !== prevFirstId) return false;
+    const blocks = (session.state?.blocks ?? []) as BlockLike[];
+    return blocksStructuralSig(blocks) === w.blocksSig;
 }
 
 /** Entry point wired into the four wire sites, immediately BEFORE the
@@ -1845,10 +2078,142 @@ export interface ReconcileOptions {
 export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opts: ReconcileOptions = {}): FoldReconcileResult {
     const mode = opts.mode ?? resolveFoldReconcileMode(process.env);
     if (mode === "off") {
+        cleanReconcileWitness.delete(session);
         resetFoldDriftState(session);
         return { kind: "off", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: 0 };
     }
     const blocks = (session.state?.blocks ?? []) as BlockLike[];
+    // Pure-append clean-witness fastpath: when the caller cryptographically
+    // proved `msgs[0..prevLen-1]` are identical to the prior turn, the prior
+    // turn finished completely clean (0 missing, 0 claims, stable anchors &
+    // coverage), and `blocks` are structurally unchanged, appending `tail`
+    // messages cannot drop any covered id — update order/positions/channel-1
+    // in O(tail) instead of rebuilding 38K Sets/Maps.
+    if (
+        !opts.suppressWitness &&
+        opts.pureAppendTail !== undefined &&
+        opts.pureAppendTail >= 0 &&
+        session.metadata !== undefined &&
+        (opts.storedMessages === undefined || opts.storedMessages.length === 0) &&
+        (opts.inboundMessageCount === undefined || opts.inboundMessageCount >= SIDE_REQUEST_MAX_MSGS)
+    ) {
+        const w = cleanReconcileWitness.get(session);
+        const prevLen = msgs.length - opts.pureAppendTail;
+        const streakNow = (session.metadata[METADATA_DRIFT_STREAK] as number | undefined) ?? 0;
+        if (
+            w !== undefined &&
+            w.mode === mode &&
+            w.pluginAgent === session.metadata.pluginAgent &&
+            w.prevLen === prevLen &&
+            prevLen >= SIDE_REQUEST_MAX_MSGS &&
+            msgs[0]?.id === w.firstId &&
+            msgs[prevLen - 1]?.id === w.lastId &&
+            w.anchors === session.metadata[METADATA_ANCHORS] &&
+            w.order === session.metadata[METADATA_ORDER] &&
+            w.positions === session.metadata[METADATA_POSITIONS] &&
+            w.cov === session.metadata[METADATA_FOLD_COVERAGE] &&
+            session.metadata[METADATA_EXPECTED_REBASE] === w.expectedRef &&
+            (w.missingIds.size > 0 || streakNow === 0) &&
+            (!w.totalDrift || streakNow >= 1) &&
+            (w.missingIds.size === 0 || (
+                (msgs.length > MAX_ORDER) === w.aboveMaxOrder &&
+                (opts.markerStripped ?? 0) === 0 &&
+                (opts.storedRowLookup === undefined || w.hadStoredRowLookup) &&
+                (opts.storedMessagesLazy === undefined || w.hadStoredMessagesSource) &&
+                (w.allowLoggedHit || opts.log === undefined) &&
+                (!w.deletionNoted || session.metadata[METADATA_DRIFT_DELETION_NOTED] === true)
+            )) &&
+            !epochConfirmPending(session) &&
+            blocksStructuralSig(blocks) === w.blocksSig
+        ) {
+            const expected = (session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined) ?? {};
+            const expectedSizeBefore = Object.keys(expected).length;
+            let tailFallback = false;
+            for (let i = prevLen; i < msgs.length; i++) {
+                const m = msgs[i]!;
+                if (m.id !== undefined && w.coveredIds.has(m.id)) {
+                    tailFallback = true;
+                    break;
+                }
+                if (w.missingIds.size > 0) {
+                    if (
+                        (m.id !== undefined && expected[m.id] !== undefined) ||
+                        (m.toolCallId !== undefined && w.missingToolCallIds.has(m.toolCallId))
+                    ) {
+                        tailFallback = true;
+                        break;
+                    }
+                    if (w.missingWordBags.size > 0 && w.missingWordBags.has(wordBagDigest(canonicalTextOf(m.text ?? "")))) {
+                        tailFallback = true;
+                        break;
+                    }
+                    if (
+                        w.missingNoToolNorms.size > 0 &&
+                        m.toolCallId !== undefined &&
+                        m.toolCallId !== "" &&
+                        w.missingNoToolNorms.has(normalizedIdentityNoToolCallId(m))
+                    ) {
+                        tailFallback = true;
+                        break;
+                    }
+                }
+            }
+            if (!tailFallback && expectedSizeBefore === w.expectedSize) {
+                const classifyCarrier = typeof session.metadata.pluginAgent === "string"
+                    ? oneShotCarrierPaths[session.metadata.pluginAgent] : undefined;
+                const tailIds: string[] = [];
+                const tailCanons: string[] = [];
+                let expectedAdded = false;
+                for (let i = prevLen; i < msgs.length; i++) {
+                    const m = msgs[i]!;
+                    const id = m.id;
+                    if (id !== undefined) {
+                        tailIds.push(id);
+                        tailCanons.push(cachedPositionalFingerprint(m));
+                        if (classifyCarrier !== undefined && w.anchors[id] === undefined && expected[id] === undefined) {
+                            const path = classifyCarrier(m);
+                            if (path !== undefined) {
+                                expected[id] = path;
+                                expectedAdded = true;
+                            }
+                        }
+                    }
+                }
+                if (expectedAdded) {
+                    session.metadata[METADATA_EXPECTED_REBASE] = expected;
+                    w.expectedRef = expected;
+                }
+                const nextExpectedSize = expectedAdded ? Object.keys(expected).length : expectedSizeBefore;
+                if (tailIds.length > 0) {
+                    const nextOrder = w.order.concat(tailIds).slice(-MAX_ORDER);
+                    const nextCanon = w.positions.canon.concat(tailCanons).slice(-MAX_ORDER);
+                    const nextPositions = { ids: nextOrder, canon: nextCanon };
+                    session.metadata[METADATA_ORDER] = nextOrder;
+                    session.metadata[METADATA_POSITIONS] = nextPositions;
+                    w.order = nextOrder;
+                    w.positions = nextPositions;
+                }
+                if (w.zombieBlockIds.length > 0) {
+                    const nextCov: Record<string, FoldBlockCoverage> = { ...w.cov };
+                    for (let i = 0; i < w.zombieBlockIds.length; i++) {
+                        const bid = w.zombieBlockIds[i]!;
+                        const cur = nextCov[bid];
+                        if (cur !== undefined) nextCov[bid] = { ...cur, z: (cur.z ?? 0) + 1 };
+                    }
+                    session.metadata[METADATA_FOLD_COVERAGE] = nextCov;
+                    w.cov = nextCov;
+                }
+                if (w.totalDrift) {
+                    session.metadata[METADATA_DRIFT_STREAK] = streakNow + 1;
+                }
+                w.prevLen = msgs.length;
+                w.lastId = msgs[msgs.length - 1]?.id ?? w.lastId;
+                w.expectedSize = nextExpectedSize;
+                return { ...w.cachedResult, expectedRetired: nextExpectedSize };
+            }
+        }
+    }
+    cleanReconcileWitness.delete(session);
     // Active coverage first (the anchor cap's survivor order, #2334), then the
     // retained view-deactivated lineage re-fed into the claim ladder (#4050);
     // see recoveryCandidateIds for what is excluded and why. activeCovered keeps
@@ -1901,10 +2266,11 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // anchors from the stored decomposition BEFORE the plan runs so the flip
     // pass itself can claim. Wire bytes always win: an id present on this pass
     // keeps its live-bytes path untouched.
-    if (opts.storedMessages !== undefined && opts.storedMessages.length > 0) {
+    const resolvedStoredMessages = opts.storedMessages ?? opts.storedMessagesLazy?.();
+    if (resolvedStoredMessages !== undefined && resolvedStoredMessages.length > 0) {
         const sById = new Map<string, CoreMessage>();
-        for (const m of opts.storedMessages) if (m.id !== undefined) sById.set(m.id, m);
-        const sCtx = turnContexts(opts.storedMessages);
+        for (const m of resolvedStoredMessages) if (m.id !== undefined) sById.set(m.id, m);
+        const sCtx = turnContexts(resolvedStoredMessages);
         let changed = false;
         const upgraded: Record<string, FoldAnchor> = {};
         for (const [id, a] of Object.entries(anchors)) {
@@ -1951,7 +2317,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     }
     let expectedSize = Object.keys(expected).length;
 
-    // Clean-resend fast path. The steady state of a long session is
+    // Clean-resend fast path (#8109). The steady state of a long session is
     // "the client resends its history verbatim and appends its newest turn".
     // The claim ladder below still walks the whole wire on every such pass
     // (positional align + resync runs + content passes + continuity set
@@ -1981,8 +2347,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             && positions.ids.length === oldOrder.length
             && msgs.length > oldOrder.length) {
         const wireIds: string[] = [];
-        const wireById = new Map<string, CoreMessage>();
-        for (const m of msgs) if (m.id !== undefined) { wireIds.push(m.id); wireById.set(m.id, m); }
+        for (const m of msgs) if (m.id !== undefined) wireIds.push(m.id);
         const lastId = oldOrder[oldOrder.length - 1];
         let appended = -1;
         const scanMax = Math.min(FAST_RESEND_MAX_DELTA, wireIds.length - 1);
@@ -1998,7 +2363,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         }
         if (clean) {
             const absent: string[] = [];
-            for (const id of covered) if (!wireById.has(id)) absent.push(String(id));
+            for (const id of covered) if (!byId.has(id)) absent.push(String(id));
             absent.sort();
             const prior = session.metadata[METADATA_ABSENT_COVERED] as unknown;
             if (!Array.isArray(prior) || prior.length !== absent.length) clean = false;
@@ -2013,10 +2378,10 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             let nextIds = oldOrder.slice(appended);
             let nextCanon = positions.canon.slice(appended);
             for (let i = wireIds.length - appended; i < wireIds.length; i++) {
-                const m = wireById.get(wireIds[i]);
+                const m = byId.get(wireIds[i]);
                 if (m === undefined) { clean = false; break; }
                 nextIds.push(wireIds[i]);
-                nextCanon.push(positionalFingerprint(m));
+                nextCanon.push(cachedPositionalFingerprint(m));
             }
             if (clean) {
                 if (nextIds.length > MAX_ORDER) {
@@ -2038,7 +2403,8 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         }
     }
 
-    const plan = planReconciliation(oldOrder, anchors, msgs, covered, positions, new Set(Object.keys(expected)));
+    const expectedKeys = expectedSize > 0 ? new Set(Object.keys(expected)) : undefined;
+    const plan = planReconciliation(oldOrder, anchors, msgs, covered, positions, expectedKeys, byId);
     if (plan.pass0Desync) {
         loggerLog("warn", `[fold-reconcile] Pass 0 disabled: stored positional copy desynced from order backbone (session=${session.id}, copyIds=${positions?.ids.length ?? -1}, backbone=${oldOrder.length})`);
     }
@@ -2068,25 +2434,46 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // deadlock flanks). A user swapping one image cell for text at the same
     // index also qualifies: benign either way (info vs warn; no claim logic).
     let offloadPending = (session.metadata[METADATA_OFFLOAD_PENDING] as Record<string, number> | undefined) ?? {};
+    let rebaseLookupPending = false;
     if (plan.unmatched.length > 0 && opts.storedRowLookup !== undefined) {
+        const agentScope = classifyCarrier !== undefined ? String(session.metadata.pluginAgent) : "";
+        let checkedNegative = checkedNonRebaseBySession.get(session);
+        if (checkedNegative === undefined) {
+            checkedNegative = new Set<string>();
+            checkedNonRebaseBySession.set(session, checkedNegative);
+        }
         const needed: string[] = [];
         for (const id of plan.unmatched) {
             if (expected[id] !== undefined || offloadPending[id] !== undefined) continue;
+            if (checkedNegative.has(`${agentScope}\u0000${id}`)) continue;
+            if (needed.length >= MAX_REBASE_LOOKUP_PER_PASS) {
+                rebaseLookupPending = true;
+                break;
+            }
             needed.push(id);
-            if (needed.length >= MAX_REBASE_LOOKUP_PER_PASS) break;
         }
         if (needed.length > 0) {
-            const rows = opts.storedRowLookup(needed);
-            if (rows !== null) {
+            let fetchedBytes = 0;
+            for (let start = 0; start < needed.length; start += REBASE_LOOKUP_CHUNK_SIZE) {
+                const chunk = needed.slice(start, start + REBASE_LOOKUP_CHUNK_SIZE);
+                const rows = opts.storedRowLookup(chunk);
+                if (rows === null) {
+                    rebaseLookupPending = true;
+                    break;
+                }
                 // Latest seq per id wins (edits append rows).
                 const best = new Map<string, { seq: number; content: string }>();
                 for (const row of rows) {
+                    fetchedBytes += row.content.length;
                     const cur = best.get(row.msgId);
                     if (cur === undefined || row.seq > cur.seq) best.set(row.msgId, { seq: row.seq, content: row.content });
                 }
-                for (const id of needed) {
+                for (const id of chunk) {
                     const hit = best.get(id);
-                    if (hit === undefined) continue; // stable absence — re-checked next drift pass (bounded read)
+                    if (hit === undefined) {
+                        checkedNegative.add(`${agentScope}\u0000${id}`);
+                        continue;
+                    }
                     const content = hit.content;
                     const hasImageMarker = (content.includes("\"rawAnthropicBlock\"") && content.includes("\"type\":\"image\""))
                         || content.includes("\"imageBase64\":\"")
@@ -2101,7 +2488,18 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                             if (path !== undefined) { expected[id] = path; continue; }
                         }
                     }
-                    if (hasImageMarker) offloadPending[id] = 1;
+                    if (hasImageMarker) {
+                        offloadPending[id] = 1;
+                    } else {
+                        // In-memory negative cache only (never persisted into session.metadata,
+                        // preserving #5142 storage-invisibility while avoiding repeated
+                        // SQLite reads on every subsequent turn).
+                        checkedNegative.add(`${agentScope}\u0000${id}`);
+                    }
+                }
+                if (fetchedBytes >= MAX_REBASE_LOOKUP_BYTES && start + REBASE_LOOKUP_CHUNK_SIZE < needed.length) {
+                    rebaseLookupPending = true;
+                    break;
                 }
             }
         }
@@ -2168,98 +2566,123 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         message !== undefined && message.id !== undefined && message.role === "assistant"
         && (message.toolCallId === undefined || message.toolCallId === "")
             ? ctxOf(message.id) : undefined;
-    const nextAnchors: Record<string, FoldAnchor> = {};
-    let anchorCount = 0;
-    for (const id of covered) {
-        // #2334: enforce the cap WHILE building. The old build-all-then-delete
-        // form computed a full normalization + sha256 for every covered id and
-        // discarded the overflow — and the discarded ids had no stored anchor
-        // to reuse, so EVERY subsequent pass recomputed and dropped them again
-        // (a 20k-id session paid 3616 wasted hashes per request). Capping at
-        // MAX_ANCHORS keeps exactly the old survivor set (first MAX_ANCHORS in
-        // covered order — the deletion loop removed precisely the tail) and the
-        // key order.
-        // #3752: ids PAST the cap no longer fall out entirely — tool cores get
-        // a hash-free lite anchor ({r, c, t, b}) so Pass 1's toolCallId channel
-        // reaches them at any session length. Before this, the positional scan
-        // was their only path, and it dies after MAX_RESYNC_GAPS accumulated
-        // breaks — on long sessions with weeks of genuine drift that turned
-        // bili's own identity re-key (#3658) into a mass unfold (the incident
-        // that opened #3752). Non-tool cores past the cap keep the old status
-        // quo (positional-only): their channels need text hashes, exactly the
-        // cost the window bounds.
-        const claimed = plan.claims.get(id);
-        if (claimed !== undefined) {
-            for (const nid of new Set(claimed)) {
-                if (nextAnchors[nid] !== undefined) continue;
-                const message = byId.get(nid);
-                if (message === undefined) continue;
-                if (anchorCount < MAX_ANCHORS) {
-                    nextAnchors[nid] = anchorFrom(message, turnCtxFor(message));
-                    anchorCount++;
-                } else if (message.toolCallId !== undefined && message.toolCallId !== "") {
-                    nextAnchors[nid] = liteToolAnchorFrom(message);
+    let nextAnchors: Record<string, FoldAnchor>;
+    const canReuseAnchors = (() => {
+        if (plan.claims.size > 0) return false;
+        const priorKeys = Object.keys(anchors);
+        if (priorKeys.length !== covered.size) return false;
+        let idx = 0;
+        for (const id of covered) {
+            if (priorKeys[idx] !== id) return false;
+            const prior = anchors[id];
+            if (prior === undefined) return false;
+            if (idx < MAX_ANCHORS) {
+                if ((prior.t !== undefined && prior.m === undefined)
+                    || (prior.p === undefined && prior.r === "assistant" && prior.t === undefined)
+                    || prior.c === undefined) {
+                    return false;
                 }
             }
-            continue;
+            idx++;
         }
-        // An unchanged id means unchanged bytes (kernel deriveMessageId hashes
-        // exactly the fields normalizedIdentity covers), so the stored anchor is
-        // necessarily still valid — reuse it instead of re-normalizing +
-        // re-hashing the full text every pass (#1930-2: keeps steady-state
-        // rounds near-free on 8K-message histories).
-        const prior = anchors[id];
-        if (prior !== undefined) {
-            if (anchorCount >= MAX_ANCHORS) {
-                // Reuse verbatim, no backfill: past the window the stored
-                // anchor (full or lite) already carries everything any
-                // reachable channel needs, and backfilling would pay hashes
-                // for nothing (#2334 steady-state contract, extended to the
-                // tail).
-                nextAnchors[id] = prior;
+        return idx === priorKeys.length;
+    })();
+    if (canReuseAnchors) {
+        nextAnchors = anchors;
+    } else {
+        nextAnchors = {};
+        let anchorCount = 0;
+        for (const id of covered) {
+            // #2334: enforce the cap WHILE building. The old build-all-then-delete
+            // form computed a full normalization + sha256 for every covered id and
+            // discarded the overflow — and the discarded ids had no stored anchor
+            // to reuse, so EVERY subsequent pass recomputed and dropped them again
+            // (a 20k-id session paid 3616 wasted hashes per request). Capping at
+            // MAX_ANCHORS keeps exactly the old survivor set (first MAX_ANCHORS in
+            // covered order — the deletion loop removed precisely the tail) and the
+            // key order.
+            // #3752: ids PAST the cap no longer fall out entirely — tool cores get
+            // a hash-free lite anchor ({r, c, t, b}) so Pass 1's toolCallId channel
+            // reaches them at any session length. Before this, the positional scan
+            // was their only path, and it dies after MAX_RESYNC_GAPS accumulated
+            // breaks — on long sessions with weeks of genuine drift that turned
+            // bili's own identity re-key (#3658) into a mass unfold (the incident
+            // that opened #3752). Non-tool cores past the cap keep the old status
+            // quo (positional-only): their channels need text hashes, exactly the
+            // cost the window bounds.
+            const claimed = plan.claims.get(id);
+            if (claimed !== undefined) {
+                for (const nid of new Set(claimed)) {
+                    if (nextAnchors[nid] !== undefined) continue;
+                    const message = byId.get(nid);
+                    if (message === undefined) continue;
+                    if (anchorCount < MAX_ANCHORS) {
+                        nextAnchors[nid] = anchorFrom(message, turnCtxFor(message));
+                        anchorCount++;
+                    } else if (message.toolCallId !== undefined && message.toolCallId !== "") {
+                        nextAnchors[nid] = liteToolAnchorFrom(message);
+                    }
+                }
                 continue;
             }
-            // #2396: anchors persisted before the no-toolCallId norm existed
-            // lack `m`; backfill it while the bytes are still on the wire —
-            // one extra normalization per such anchor, once (same-id means
-            // same identity fields, so recomputing from live bytes is exact).
-            if (prior.t !== undefined && prior.m === undefined) {
-                const message = byId.get(id);
-                nextAnchors[id] = message !== undefined ? anchorFrom(message) : prior;
-            } else if (prior.p === undefined && prior.r === "assistant" && prior.t === undefined) {
-                // #2636: anchor persisted before turn keys existed: backfill
-                // p/x while the bytes are still on the wire (same-id ⇒ same
-                // identity fields, so recomputing from live bytes is exact) —
-                // once per anchor, then reuse resumes (#2396 backfill
-                // pattern). Bare assistant anchors only: user/tool anchors
-                // never carry a turn key, so "p === undefined" is their
-                // steady shape — rebuilding them every pass would break the
-                // #2334 zero-work steady-state contract.
-                const message = byId.get(id);
-                nextAnchors[id] = message !== undefined ? anchorFrom(message, ctxOf(id)) : prior;
-            } else if (prior.c === undefined) {
-                // #2732 review supplement: anchors persisted before FoldAnchor.c
-                // existed carry no content-type class and would stay classified
-                // as non-reasoning forever — session state outlives the process,
-                // so pre-upgrade sessions would never reach the reasoning-drop
-                // tolerance. Same backfill pattern as #2396/#2636: recompute
-                // from live bytes once (same-id ⇒ same identity fields incl.
-                // contentType), then steady-state reuse resumes.
-                const message = byId.get(id);
-                nextAnchors[id] = message !== undefined ? anchorFrom(message, turnCtxFor(message)) : prior;
-            } else {
-                nextAnchors[id] = prior;
-            }
-            anchorCount++;
-            continue;
-        }
-        const message = byId.get(id);
-        if (message !== undefined) {
-            if (anchorCount < MAX_ANCHORS) {
-                nextAnchors[id] = anchorFrom(message, turnCtxFor(message));
+            // An unchanged id means unchanged bytes (kernel deriveMessageId hashes
+            // exactly the fields normalizedIdentity covers), so the stored anchor is
+            // necessarily still valid — reuse it instead of re-normalizing +
+            // re-hashing the full text every pass (#1930-2: keeps steady-state
+            // rounds near-free on 8K-message histories).
+            const prior = anchors[id];
+            if (prior !== undefined) {
+                if (anchorCount >= MAX_ANCHORS) {
+                    // Reuse verbatim, no backfill: past the window the stored
+                    // anchor (full or lite) already carries everything any
+                    // reachable channel needs, and backfilling would pay hashes
+                    // for nothing (#2334 steady-state contract, extended to the
+                    // tail).
+                    nextAnchors[id] = prior;
+                    continue;
+                }
+                // #2396: anchors persisted before the no-toolCallId norm existed
+                // lack `m`; backfill it while the bytes are still on the wire —
+                // one extra normalization per such anchor, once (same-id means
+                // same identity fields, so recomputing from live bytes is exact).
+                if (prior.t !== undefined && prior.m === undefined) {
+                    const message = byId.get(id);
+                    nextAnchors[id] = message !== undefined ? anchorFrom(message) : prior;
+                } else if (prior.p === undefined && prior.r === "assistant" && prior.t === undefined) {
+                    // #2636: anchor persisted before turn keys existed: backfill
+                    // p/x while the bytes are still on the wire (same-id ⇒ same
+                    // identity fields, so recomputing from live bytes is exact) —
+                    // once per anchor, then reuse resumes (#2396 backfill
+                    // pattern). Bare assistant anchors only: user/tool anchors
+                    // never carry a turn key, so "p === undefined" is their
+                    // steady shape — rebuilding them every pass would break the
+                    // #2334 zero-work steady-state contract.
+                    const message = byId.get(id);
+                    nextAnchors[id] = message !== undefined ? anchorFrom(message, ctxOf(id)) : prior;
+                } else if (prior.c === undefined) {
+                    // #2732 review supplement: anchors persisted before FoldAnchor.c
+                    // existed carry no content-type class and would stay classified
+                    // as non-reasoning forever — session state outlives the process,
+                    // so pre-upgrade sessions would never reach the reasoning-drop
+                    // tolerance. Same backfill pattern as #2396/#2636: recompute
+                    // from live bytes once (same-id ⇒ same identity fields incl.
+                    // contentType), then steady-state reuse resumes.
+                    const message = byId.get(id);
+                    nextAnchors[id] = message !== undefined ? anchorFrom(message, turnCtxFor(message)) : prior;
+                } else {
+                    nextAnchors[id] = prior;
+                }
                 anchorCount++;
-            } else if (message.toolCallId !== undefined && message.toolCallId !== "") {
-                nextAnchors[id] = liteToolAnchorFrom(message);
+                continue;
+            }
+            const message = byId.get(id);
+            if (message !== undefined) {
+                if (anchorCount < MAX_ANCHORS) {
+                    nextAnchors[id] = anchorFrom(message, turnCtxFor(message));
+                    anchorCount++;
+                } else if (message.toolCallId !== undefined && message.toolCallId !== "") {
+                    nextAnchors[id] = liteToolAnchorFrom(message);
+                }
             }
         }
     }
@@ -2302,33 +2725,32 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // below persists the witness when the episode actually starts, so a
     // foreign wire can never quietly become the baseline mid-episode.
     const continuityBaseline = witness ?? oldOrder;
-    let wireContinuity = false;
-    // #3724: the MIRROR of wireContinuity — TAIL truncation (host rewind/undo
-    // deletes the NEWEST turns instead of the oldest). The resent wire is a
-    // clean PREFIX-CUT of the baseline: the shared ids (commonInbound, in
-    // inbound order) form a contiguous run at the FRONT of both the baseline
-    // and the inbound wire, AND the baseline extended beyond that prefix
-    // (commonPrefix < baseline length ⇒ something was cut off the newest end).
-    // Head truncation above keeps the tail; this keeps the head. A plain
-    // append keeps the whole baseline (prefix == baseline, not strictly
-    // shorter) so it never fires; a mid-history edit or wholesale replacement
-    // breaks the contiguous-front check and stays honest drift.
-    let tailTruncated = false;
-    if (continuityBaseline.length > 0) {
-        const witness = continuityBaseline;
+    // Lazy continuity check: only drift passes with unmatched/absent ids ever
+    // consult wireContinuity or tailTruncated, so clean passes avoid building
+    // two O(history) Sets and four O(history) filtered/sliced arrays.
+    let continuityResult: { wireContinuity: boolean; tailTruncated: boolean } | undefined;
+    const getContinuity = (): { wireContinuity: boolean; tailTruncated: boolean } => {
+        if (continuityResult !== undefined) return continuityResult;
+        if (continuityBaseline.length === 0) {
+            continuityResult = { wireContinuity: false, tailTruncated: false };
+            return continuityResult;
+        }
+        const w = continuityBaseline;
         const inboundSet = new Set(plan.newOrder);
-        const witnessSet = new Set(witness);
-        const commonWitness = witness.filter((id) => inboundSet.has(id));
+        const witnessSet = new Set(w);
+        const commonWitness = w.filter((id) => inboundSet.has(id));
         const commonInbound = plan.newOrder.filter((id) => witnessSet.has(id));
-        wireContinuity = commonWitness.length > 0
-            && witness.slice(witness.length - commonWitness.length).every((id) => inboundSet.has(id))
+        const wireContinuity = commonWitness.length > 0
+            && w.slice(w.length - commonWitness.length).every((id) => inboundSet.has(id))
             && plan.newOrder.slice(0, commonInbound.length).every((id) => witnessSet.has(id));
         const commonPrefix = commonInbound;
-        tailTruncated = commonPrefix.length > 0
-            && commonPrefix.length < witness.length
-            && witness.slice(0, commonPrefix.length).every((id) => inboundSet.has(id))
+        const tailTruncated = commonPrefix.length > 0
+            && commonPrefix.length < w.length
+            && w.slice(0, commonPrefix.length).every((id) => inboundSet.has(id))
             && plan.newOrder.slice(0, commonPrefix.length).every((id) => witnessSet.has(id));
-    }
+        continuityResult = { wireContinuity, tailTruncated };
+        return continuityResult;
+    };
     // #2815: id churn explained by raw-stage marker stripping. Covered ids
     // minted BEFORE the marker engine (or by any client that keeps resending
     // the artifact-laden bytes) hash marker-laden content; once stripRawStage
@@ -2405,7 +2827,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     const truncationExplained = classCarryingResidual.length > 0
         && plan.nearDupResidual.length === 0
         && classCarryingResidual.every((id) => absentSet.has(id))
-        && wireContinuity;
+        && getContinuity().wireContinuity;
     // #3724: MIRROR — every class-carrying residual absent with zero word
     // evidence AND the wire is a clean prefix-cut = host rewound/undid the
     // newest turns (deleting a freshly-folded span). Same sanctioned-deletion
@@ -2417,7 +2839,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     const tailTruncationExplained = classCarryingResidual.length > 0
         && plan.nearDupResidual.length === 0
         && classCarryingResidual.every((id) => absentSet.has(id))
-        && tailTruncated;
+        && getContinuity().tailTruncated;
     // #5715: a strict majority of hard-covered ids still PRESENT VERBATIM on
     // the wire is the opposite of wholesale replacement — the fold substrate
     // is alive. The verdict classifier above only sees claims==0 + unmatched>0
@@ -2437,20 +2859,29 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // reasoning cores excluded); the bar is >= MIN_RESYNC_RUN and > half.
     // Genuine wholesale replacement has ~0 directly-present ACTIVE covered ids,
     // so this can never mask a real collapse.
-    let coveredHard = 0;
-    let presentHard = 0;
-    for (const id of activeCovered) {
-        if (isResponsesTurnSeparatorId(id) || expected[id] !== undefined || anchors[id]?.c === "reasoning") continue;
-        coveredHard++;
-        if (byId.has(id)) presentHard++;
-    }
-    const hardDirectMajority = presentHard >= MIN_RESYNC_RUN && 2 * presentHard > coveredHard;
+    let hardMajorityResult: { coveredHard: number; presentHard: number; hardDirectMajority: boolean } | undefined;
+    const getHardDirectMajority = (): { coveredHard: number; presentHard: number; hardDirectMajority: boolean } => {
+        if (hardMajorityResult !== undefined) return hardMajorityResult;
+        let coveredHard = 0;
+        let presentHard = 0;
+        for (const id of activeCovered) {
+            if (isResponsesTurnSeparatorId(id) || expected[id] !== undefined || anchors[id]?.c === "reasoning") continue;
+            coveredHard++;
+            if (byId.has(id)) presentHard++;
+        }
+        hardMajorityResult = {
+            coveredHard,
+            presentHard,
+            hardDirectMajority: presentHard >= MIN_RESYNC_RUN && 2 * presentHard > coveredHard,
+        };
+        return hardMajorityResult;
+    };
     // #5715: a strict direct-ID majority proves the fold substrate is alive on
     // the wire — any pending epoch-confirm latch is stale (the histories
     // realigned) and clears immediately, whether or not this pass still carries
     // residual loss (a partial restore keeps totalDrift true, so the normal
     // !totalDrift reset below would never fire for it).
-    if (hardDirectMajority && epochConfirmPending(session)) resetFoldDriftState(session);
+    if (epochConfirmPending(session) && getHardDirectMajority().hardDirectMajority) resetFoldDriftState(session);
     const totalDrift = plan.claims.size === 0 && realUnmatched.length > 0 && !reasoningOnlyDrop && !markerChurnExplained
         && !shapeExplained && !truncationExplained && !tailTruncationExplained;
     // Classify before reaping: the epoch-confirm gate promises to retain the
@@ -2458,8 +2889,10 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     const epochProtected = session.metadata[METADATA_EPOCH_CONFIRM] === true
         || (totalDrift && nonReasoningUnmatched >= FOLD_DRIFT_ESCALATE_MIN_UNMATCHED);
     const prevCov = (session.metadata[METADATA_FOLD_COVERAGE] as Record<string, FoldBlockCoverage> | undefined) ?? {};
-    const nextCov: Record<string, FoldBlockCoverage> = {};
+    const prevCovKeys = Object.keys(prevCov);
+    let nextCov: Record<string, FoldBlockCoverage> = {};
     let covCount = 0;
+    let sameCovAsPrev = true;
     for (const block of blocks) {
         const bid = block.blockId;
         if (bid === undefined || bid === "") continue;
@@ -2470,15 +2903,29 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         // retired them permanently) — counting them in `t` would hold the
         // zombie streak and the ledger accrual hostage to absence that will
         // never resolve.
-        const ids = (block.effectiveMessageIds ?? []).filter((id) => !isResponsesTurnSeparatorId(id) && expected[id] === undefined);
-        if (ids.length === 0) continue;
-        let p = 0, r = 0;
-        for (const id of ids) {
-            if (byId.has(id)) p++;
-            else if (plan.claims.has(id)) r++;
+        const rawIds = block.effectiveMessageIds ?? [];
+        let t = 0, p = 0, r = 0, hardCount = 0, absentHardCount = 0, absentHardAllInAbsentSet = true;
+        const hasClaims = plan.claims.size > 0;
+        for (let i = 0; i < rawIds.length; i++) {
+            const id = rawIds[i]!;
+            if (isResponsesTurnSeparatorId(id) || expected[id] !== undefined) continue;
+            t++;
+            const present = byId.has(id);
+            const claimed = !present && hasClaims && plan.claims.has(id);
+            if (present) p++;
+            else if (claimed) r++;
+            if (anchors[id]?.c !== "reasoning") {
+                hardCount++;
+                if (!present && !claimed) {
+                    absentHardCount++;
+                    if (absentHardAllInAbsentSet && !absentSet.has(id)) absentHardAllInAbsentSet = false;
+                }
+            }
         }
-        const rec: FoldBlockCoverage = { p, r, t: ids.length };
-        if (prevCov[bid]?.e === 1 || p + r > 0) rec.e = 1;
+        if (t === 0) continue;
+        const prevRec = prevCov[bid];
+        const rec: FoldBlockCoverage = { p, r, t };
+        if (prevRec?.e === 1 || p + r > 0) rec.e = 1;
         // #2695: zombie streak — strict majority of covered ids absent, only
         // for VERIFIED substrates (e === 1). Never-represent substrates keep
         // their #2202 structural-absence semantics (no streak, no reap).
@@ -2488,30 +2935,29 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         // as substrate loss, so the majority test runs on the non-reasoning
         // covered ids only; a span with no non-reasoning ids at all never
         // reads as gone (safe side — real fold spans carry user turns).
-        const hardIds = ids.filter((id) => anchors[id]?.c !== "reasoning");
-        const gone = hardIds.length > 0 && 2 * (p + r) < hardIds.length;
-        // #3641: every absent hard id absent with ZERO word evidence anywhere
-        // while the session still carries other substrate = sanctioned
-        // truncation (client dropped old history), not zombie substrate. The
-        // #2695 reap streak would destroy the last remaining snapshot of
-        // history the host legitimately deleted from ITS view — bili keeps it
-        // (the fold IS the session's memory of the covered span).
-        const absentHard = hardIds.filter((id) => !byId.has(id) && !plan.claims.has(id));
-        // #3724: tail truncation (host rewind) is the same sanctioned-deletion
-        // class as head truncation for reap purposes — a fully-rewound span's
-        // absence is user deletion, not zombie substrate, so suppress the
-        // streak here too or the #2695 arm reaps the last snapshot of history
-        // the host legitimately rewound away. (Same global-signal residual as
-        // wireContinuity above: it self-corrects on the next stable pass.)
-        const structurallyAbsent = absentHard.length > 0 && absentHard.every((id) => absentSet.has(id)) && (wireContinuity || tailTruncated);
+        const gone = hardCount > 0 && 2 * (p + r) < hardCount;
+        // #3641/#3724: every absent hard id absent with ZERO word evidence
+        // while continuity holds = sanctioned truncation / rewind, not zombie.
+        const structurallyAbsent = gone && absentHardCount > 0 && absentHardAllInAbsentSet
+            && (getContinuity().wireContinuity || getContinuity().tailTruncated);
         if (gone && !structurallyAbsent) {
-            if (rec.e === 1) rec.z = (prevCov[bid]?.z ?? 0) + 1;
+            if (rec.e === 1) rec.z = (prevRec?.z ?? 0) + 1;
         } else {
             rec.z = 0;
         }
         if (covCount >= MAX_ANCHORS) continue;
+        if (sameCovAsPrev) {
+            if (prevCovKeys[covCount] !== bid || prevRec === undefined
+                || prevRec.p !== rec.p || prevRec.r !== rec.r || prevRec.t !== rec.t
+                || prevRec.e !== rec.e || prevRec.z !== rec.z) {
+                sameCovAsPrev = false;
+            }
+        }
         nextCov[bid] = rec;
         covCount++;
+    }
+    if (sameCovAsPrev && covCount === prevCovKeys.length) {
+        nextCov = prevCov;
     }
 
     // #2695: reap blocks whose covered substrate stayed majority-absent for
@@ -2542,6 +2988,8 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                 // again (nextOrder is the array METADATA_POSITIONS already
                 // references — mutate in place).
                 const deadIds = new Set<string>();
+                if (nextCov === prevCov) nextCov = { ...prevCov };
+                if (nextAnchors === anchors) nextAnchors = { ...anchors };
                 for (const block of blocks) {
                     if (block.blockId === undefined || !ripe.has(block.blockId)) continue;
                     delete nextCov[block.blockId];
@@ -2601,7 +3049,11 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             if (absent.length > 0) session.metadata[METADATA_ABSENT_COVERED] = absent;
             else delete session.metadata[METADATA_ABSENT_COVERED];
         }
-        if (plan.claims.size === 0 && reapedCount === 0) session.metadata[METADATA_CLEAN_PASS] = true;
+        // Only mark the pass clean when zero claims, zero reaps, AND zero
+        // unexplained missing covered ids remain — otherwise the fast resend
+        // path would bypass proxy-mode zombie reaping (rec.z countdown),
+        // drift-streak escalation (#2193), and residual witness handling.
+        if (plan.claims.size === 0 && reapedCount === 0 && realUnmatched.length === 0) session.metadata[METADATA_CLEAN_PASS] = true;
         else delete session.metadata[METADATA_CLEAN_PASS];
     }
 
@@ -2703,7 +3155,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         // on the wire — this is partial loss, not wholesale replacement, so the
         // terminal epoch-confirm verdict (and its compression pause) must not
         // fire even though the #2193 streak above has accrued.
-        if (!hardDirectMajority && streak >= FOLD_DRIFT_ESCALATE_PASSES && nonReasoningUnmatched >= FOLD_DRIFT_ESCALATE_MIN_UNMATCHED
+        if (!getHardDirectMajority().hardDirectMajority && streak >= FOLD_DRIFT_ESCALATE_PASSES && nonReasoningUnmatched >= FOLD_DRIFT_ESCALATE_MIN_UNMATCHED
                 && session.metadata[METADATA_DRIFT_ESCALATED] !== true) {
             session.metadata[METADATA_DRIFT_ESCALATED] = true;
             // #2709: take a ledger action at the destruction point (not just log) — attribute
@@ -2742,7 +3194,50 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // so it reports like a plain resend (the drift-warn cascade below must not
     // fire for carrier retirement / offload rewrites).
     if (realUnmatched.length === 0 && plan.claims.size === 0) {
-        return { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: reapedCount, unmatched: 0, expectedRetired: expectedSize };
+        const storedPos = session.metadata[METADATA_POSITIONS] as { ids: string[]; canon: string[] } | undefined;
+        const firstMsgId = msgs[0]?.id;
+        const lastMsgId = msgs[msgs.length - 1]?.id;
+        const cleanResult: FoldReconcileResult = { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: reapedCount, unmatched: 0, expectedRetired: expectedSize };
+        if (
+            !opts.suppressWitness &&
+            reapedCount === 0 &&
+            prevStreak === 0 &&
+            !epochConfirmPending(session) &&
+            storedPos !== undefined &&
+            firstMsgId !== undefined &&
+            lastMsgId !== undefined &&
+            msgs.length >= SIDE_REQUEST_MAX_MSGS
+        ) {
+            cleanReconcileWitness.set(session, {
+                mode,
+                pluginAgent: session.metadata.pluginAgent,
+                sessionId: opts.sessionId,
+                blocksSig: blocksStructuralSig(blocks),
+                anchors: nextAnchors,
+                order: nextOrder,
+                positions: storedPos,
+                cov: nextCov,
+                zombieBlockIds: [],
+                prevLen: msgs.length,
+                firstId: firstMsgId,
+                lastId: lastMsgId,
+                aboveMaxOrder: msgs.length > MAX_ORDER,
+                expectedRef: session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined,
+                expectedSize,
+                coveredIds: covered,
+                missingIds: new Set<string>(),
+                missingToolCallIds: new Set<string>(),
+                missingWordBags: new Set<number>(),
+                missingNoToolNorms: new Set<string>(),
+                hadStoredRowLookup: opts.storedRowLookup !== undefined,
+                hadStoredMessagesSource: opts.storedMessages !== undefined || opts.storedMessagesLazy !== undefined,
+                allowLoggedHit: true,
+                deletionNoted: false,
+                totalDrift: false,
+                cachedResult: cleanResult,
+            });
+        }
+        return cleanResult;
     }
     if (opts.log !== undefined) {
         if (plan.claims.size > 0 && mode === "repair") {
@@ -2765,7 +3260,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                 opts.log("info",
                     `${tag}[fold-reconcile] ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote}, but this pass stripped ${opts.markerStripped} raw marker artifact(s) — covered ids minted from marker-laden bytes churn once the strip engine cleans the resent history; benign on stateless resend (content still on the wire, re-folds re-cover), tolerated (#2815/#2789)`);
             }
-        } else if (hardDirectMajority && nonReasoningUnmatched >= FOLD_DRIFT_ESCALATE_MIN_UNMATCHED
+        } else if (getHardDirectMajority().hardDirectMajority && nonReasoningUnmatched >= FOLD_DRIFT_ESCALATE_MIN_UNMATCHED
                 && !shapeExplained && !truncationExplained && !tailTruncationExplained) {
             // #5715: a surviving direct-ID majority AT THE MASS BAR is PARTIAL
             // loss, not the "fold silently lost" the generic warn below names —
@@ -2777,6 +3272,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             // print a second line mislabeling a head/tail cut as "interior"
             // loss, so they fall through to the original per-pass warn.
             if (session.metadata[METADATA_MAJORITY_LOSS_NOTED] !== true) {
+                const { presentHard, coveredHard } = getHardDirectMajority();
                 session.metadata[METADATA_MAJORITY_LOSS_NOTED] = true;
                 opts.log("info", `${tag}[fold-reconcile] ${realUnmatched.length} covered id(s) missing but ${presentHard}/${coveredHard} hard-covered id(s) still ride verbatim on the wire — partial interior loss, fold substrate healthy, no epoch confirmation (#5715)`);
             }
@@ -2837,7 +3333,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             }
         }
     }
-    return {
+    const result: FoldReconcileResult = {
         kind: plan.claims.size > 0 ? (mode === "repair" ? "reanchored" : "unmatched") : "unmatched",
         missing: plan.claims.size + realUnmatched.length,
         claims: plan.claims.size,
@@ -2854,6 +3350,115 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         unmatched: realUnmatched.length,
         expectedRetired: expectedSize,
     };
+    // Steady-state residual witness: when a long session carries permanently
+    // missing historical covered ids (0 claims, 0 reaps, no pending proxy-mode
+    // zombie-reap countdowns, no turn-local shapeExplained near-dups, no
+    // unexamined storedRowLookup batches, and episode logs / escalation
+    // already settled), a cryptographically verified pure-append turn cannot
+    // re-anchor those historical ids unless a tail item reintroduces one.
+    // Zombie reaping (line 2747) only executes in proxy repair mode
+    // (`mode === "repair" && session.metadata.pluginAgent === undefined`);
+    // non-reaping modes (plugin mode or proxy `mode === "warn"`) still keep
+    // `foldCoverageByBlock[bid].z` faithful by incrementing `zombieBlockIds`
+    // on witness hits.
+    const zombieBlockIds: string[] = [];
+    for (const [bid, rec] of Object.entries(nextCov)) {
+        if ((rec.z ?? 0) > 0) zombieBlockIds.push(bid);
+    }
+    const hasPendingZombieReap =
+        mode === "repair" &&
+        session.metadata.pluginAgent === undefined &&
+        zombieBlockIds.length > 0;
+    // Above MAX_ORDER, only arm once `oldOrder` has already head-dropped
+    // `msgs[0]` AND the arming turn was NOT an exact resend (`suffix === 0`),
+    // so the full pass already scanned every candidate and collapsed
+    // `wireContinuity`/`tailTruncated` before arming.
+    const aboveMaxOrderSettled =
+        msgs.length <= MAX_ORDER ||
+        (oldOrder.length >= MAX_ORDER &&
+            oldOrder[0] !== msgs[0]?.id &&
+            oldOrder[oldOrder.length - 1] !== msgs[msgs.length - 1]?.id);
+    // Require `totalDrift` (implies 0 claims, !reasoningOnlyDrop,
+    // !markerChurnExplained, !shapeExplained, !truncationExplained,
+    // !tailTruncationExplained, and frozen METADATA_EPISODE_ORDER) so
+    // `wireContinuity` / `structurallyAbsent` cannot flip on subsequent
+    // pure-append turns.
+    if (
+        !opts.suppressWitness &&
+        totalDrift &&
+        oldOrder.length > 0 &&
+        plan.nearDupResidual.length === 0 &&
+        aboveMaxOrderSettled &&
+        reapedCount === 0 &&
+        !hasPendingZombieReap &&
+        !rebaseLookupPending &&
+        Object.keys(prunedPending).length === 0 &&
+        !epochConfirmPending(session) &&
+        msgs.length >= SIDE_REQUEST_MAX_MSGS
+    ) {
+        const hardMaj = getHardDirectMajority().hardDirectMajority;
+        const majorityBranch = hardMaj && nonReasoningUnmatched >= FOLD_DRIFT_ESCALATE_MIN_UNMATCHED;
+        const deletionNoted = session.metadata[METADATA_DRIFT_DELETION_NOTED] === true;
+        const logSilentWithLogger =
+            (majorityBranch && session.metadata[METADATA_MAJORITY_LOSS_NOTED] === true)
+            || session.metadata[METADATA_DRIFT_ESCALATED] === true
+            || (!majorityBranch && deletionNoted);
+        const allowLoggedHit = logSilentWithLogger;
+        const logSettled = opts.log === undefined || allowLoggedHit;
+        const streakSettled = prevStreak >= 1 && (
+            session.metadata[METADATA_DRIFT_ESCALATED] === true ||
+            hardMaj ||
+            nonReasoningUnmatched < FOLD_DRIFT_ESCALATE_MIN_UNMATCHED
+        );
+        const storedPos = session.metadata[METADATA_POSITIONS] as { ids: string[]; canon: string[] } | undefined;
+        const firstMsgId = msgs[0]?.id;
+        const lastMsgId = msgs[msgs.length - 1]?.id;
+        if (logSettled && streakSettled && storedPos !== undefined && firstMsgId !== undefined && lastMsgId !== undefined) {
+            const missingToolCallIds = new Set<string>();
+            const missingWordBags = new Set<number>();
+            const missingNoToolNorms = new Set<string>();
+            for (const id of realUnmatched) {
+                const a = nextAnchors[id];
+                if (a === undefined) continue;
+                if (a.t !== undefined) missingToolCallIds.add(a.t);
+                if (a.c !== undefined && a.c !== "reasoning" && a.wh !== undefined && a.sh !== undefined) {
+                    missingWordBags.add(a.wh);
+                }
+                if (a.m !== undefined && a.t !== undefined) {
+                    missingNoToolNorms.add(a.m);
+                }
+            }
+            cleanReconcileWitness.set(session, {
+                mode,
+                pluginAgent: session.metadata.pluginAgent,
+                sessionId: opts.sessionId,
+                blocksSig: blocksStructuralSig(blocks),
+                anchors: nextAnchors,
+                order: nextOrder,
+                positions: storedPos,
+                cov: nextCov,
+                zombieBlockIds,
+                prevLen: msgs.length,
+                firstId: firstMsgId,
+                lastId: lastMsgId,
+                aboveMaxOrder: msgs.length > MAX_ORDER,
+                expectedRef: session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined,
+                expectedSize,
+                coveredIds: covered,
+                missingIds: new Set(realUnmatched),
+                missingToolCallIds,
+                missingWordBags,
+                missingNoToolNorms,
+                hadStoredRowLookup: opts.storedRowLookup !== undefined,
+                hadStoredMessagesSource: opts.storedMessages !== undefined || opts.storedMessagesLazy !== undefined,
+                allowLoggedHit,
+                deletionNoted,
+                totalDrift,
+                cachedResult: result,
+            });
+        }
+    }
+    return result;
 }
 
 /** [#1921] System-prompt-only changes must not be mistaken for history churn

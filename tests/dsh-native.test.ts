@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import { pathToFileURL } from "node:url";
-import { apply, installDshIntercepts, planNativeDsh, shouldBootstrapNativeDsh, persistClientEvent, mediaBytesOfWireBody, bodyOverWindowDetail, _attributionHealthForTest, _resetAttributionHealthForTest, _registerStateForTest, _resetRegisterForTest, _setModelInfoForTest, _nativeStateForTest, _setSpawnForTest, _setThrewRetryForTest, _settleNativeForTest, _stateHeadersForTest, _stateRespawnForTest, _stateTakeoverGateForTest, _stateToolsReadyForTest, _stateBeforeSendForTest, _stateOnResponseForTest, _noteRoutedForTest, _resetRoutedForTest, _resetWebProfileWarningForTest, _resetNonWebTraceForTest, _resetTitlesForTest, _resetBodyParseStatsForTest, _bodyParseStatsForTest, _parsedBodyOnceForTest, type PluginContext } from "../src/agent/dsh-native.ts";
+import { apply, attachDshSessionPrewarm, installDshIntercepts, planNativeDsh, shouldBootstrapNativeDsh, persistClientEvent, mediaBytesOfWireBody, bodyOverWindowDetail, _attributionHealthForTest, _resetAttributionHealthForTest, _registerStateForTest, _resetRegisterForTest, _setModelInfoForTest, _nativeStateForTest, _setSpawnForTest, _setThrewRetryForTest, _settleNativeForTest, _stateHeadersForTest, _stateRespawnForTest, _stateTakeoverGateForTest, _stateToolsReadyForTest, _stateBeforeSendForTest, _stateOnResponseForTest, _noteRoutedForTest, _resetRoutedForTest, _resetWebProfileWarningForTest, _resetNonWebTraceForTest, _resetTitlesForTest, _resetBodyParseStatsForTest, _bodyParseStatsForTest, _parsedBodyOnceForTest, type PluginContext } from "../src/agent/dsh-native.ts";
 import { nativeInterceptInstalled, _resetForTest as _resetFetchInterceptForTest, type NativeInterceptState } from "../src/agent/native-intercept.ts";
 import { nativeWebSocketInterceptInstalled, _resetForTest as _resetWsInterceptForTest } from "../src/agent/native-ws-intercept.ts";
 import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
@@ -13,6 +13,105 @@ import { isDshCompactionActive, _resetDshCompactionVerdictForTest } from "../src
 import { once } from "node:events";
 import { startServer } from "../src/server.ts";
 import { defaultConfig } from "acp-kernel";
+
+test("opening one DSH history page schedules prewarm without waiting for BC", async () => {
+    const sid = "session-01234567-89ab-4cde-8123-456789abcdef";
+    const expected = Promise.resolve("history");
+    const address = { kind: "session", sessionId: sid };
+    const signal = new AbortController().signal;
+    const calls: URL[] = [];
+    const send: typeof fetch = async (target, init) => {
+        calls.push(new URL(String(target)));
+        assert.equal(init?.method, "HEAD");
+        assert.equal(init?.redirect, "error");
+        return new Response(null, { status: 204 });
+    };
+    const page = (_request: unknown, _signal: AbortSignal) => expected;
+    const controller = { page, events: page, follow: page };
+    const dispose = attachDshSessionPrewarm(controller, () => "http://127.0.0.1:8787", send);
+    try {
+        assert.equal(controller.page({ address, beforeSeq: 0 }, signal), expected);
+        assert.equal(controller.page({ address, throughSeq: 2 }, signal), expected);
+        assert.equal(controller.page({ address: { ...address, kind: "fork-preview" } }, signal), expected);
+        assert.equal(controller.page({ address: { ...address, sessionId: "malformed" } }, signal), expected);
+        assert.equal(controller.page({ address }, AbortSignal.abort()), expected);
+        assert.equal(controller.follow({ address, activate: false }, signal), expected);
+        assert.equal(calls.length, 0);
+        assert.equal(controller.follow({ address, activate: true }, signal), expected);
+        assert.equal(controller.events({ address }, signal), expected);
+        assert.equal(controller.page({ address }, signal), expected);
+        assert.deepEqual(calls.map(url => [url.pathname, url.searchParams.get("conversationId")]), [["/__bili/plugin/status", sid]]);
+        await expected;
+    } finally {
+        dispose();
+    }
+    assert.equal(controller.page, page);
+    assert.equal(controller.events, page);
+    assert.equal(controller.follow, page);
+    assert.equal(controller.page({ address }, signal), expected);
+    assert.equal(calls.length, 1);
+});
+
+test("DSH history prewarm never calls a non-loopback proxy", () => {
+    const page = (_request: unknown, _signal: AbortSignal) => "history";
+    const controller = { page };
+    let calls = 0;
+    const dispose = attachDshSessionPrewarm(controller, () => "http://example.invalid", async () => {
+        calls++;
+        return new Response(null, { status: 204 });
+    });
+    try {
+        assert.equal(controller.page({ address: { kind: "session", sessionId: "session-01234567-89ab-4cde-8123-456789abcdef" } }, new AbortController().signal), "history");
+        assert.equal(calls, 0);
+    } finally {
+        dispose();
+    }
+});
+
+for (const support of [true, false]) {
+    test(`DSH only retouches a moved cache mark if capability is advertised (${String(support)})`, async () => {
+        const proxy = await startMockProxy([], undefined, undefined, undefined, support ? "retouch" : true);
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-retouch-"));
+        try {
+            await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, XDG_STATE_HOME: home, BILI_PROVIDER_REWRITES: undefined, BILI_NATIVE_DSH: undefined, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+                _resetRegisterForTest(proxy.origin);
+                __resetIncrementalClientForTests();
+                const ctx = mockCtx();
+                ctx.setInitiator({ session: { id: "dsh-marked-text" } });
+                apply(ctx);
+                await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration");
+                await _stateToolsReadyForTest();
+                const beforeSend = _stateBeforeSendForTest();
+                const onResponse = _stateOnResponseForTest();
+                assert.ok(beforeSend && onResponse);
+                const url = `${proxy.origin}/v1/messages`;
+                const wire = { model: "claude-test", max_tokens: 64 };
+                const first = { role: "user", content: "first" };
+                const seed: RequestInit = { method: "POST", body: JSON.stringify({ ...wire, messages: [{ ...first, content: [{ type: "text", text: "first", cache_control: { type: "ephemeral" } }] }] }) };
+                await beforeSend(url, seed);
+                const turnId = new Headers(seed.headers).get("x-bili-turn-id");
+                assert.ok(turnId);
+                onResponse(url, new Response("{}", { headers: { "x-bili-applied-seq": "1" } }), { "x-bili-turn-id": turnId });
+                const delta = [{ role: "assistant", content: "answer" }, { role: "user", content: "next" }];
+                const original = JSON.stringify({ ...wire, messages: [first, ...delta] });
+                const init: RequestInit = { method: "POST", body: original };
+                await beforeSend(url, init);
+                if (support) {
+                    assert.equal(new Headers(init.headers).get("x-bili-plugin-turn"), "1");
+                    const body = JSON.parse(init.body as string) as { sinceSeq: number; messages: unknown[]; retouch: unknown[] };
+                    assert.equal(body.sinceSeq, 1);
+                    assert.deepEqual(body.messages, delta);
+                    assert.deepEqual(body.retouch, [{ index: 0, message: first }]);
+                } else {
+                    assert.equal(new Headers(init.headers).get("x-bili-plugin-turn"), null);
+                    assert.equal(init.body, original);
+                }
+            });
+        } finally {
+            proxy.close();
+        }
+    });
+}
 
 // #3370: the incremental-turn conversion must stamp the marker header on the
 // SAME init as the body swap (atomic, omp pattern) — the old arms-a-flag /
@@ -485,7 +584,7 @@ type NameCall = { conversationId: string; name: string };
 
 type MockAttributionCall = { agent: string; state: string; refusals: number; since: number; error?: string; endpoint?: string };
 
-function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): (req: http.IncomingMessage, res: http.ServerResponse) => void {
+function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean | "retouch", attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): (req: http.IncomingMessage, res: http.ServerResponse) => void {
     const manifestTools: MockTool[] = [
         {
             name: "compress",
@@ -539,7 +638,7 @@ function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string
             // #3370: the incremental-turn feature probe (GET) — mocked so
             // suites can drive the conversion seams without a real lane.
             res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ enabled: turnEnabled === true }));
+            res.end(JSON.stringify({ enabled: turnEnabled === true || turnEnabled === "retouch", cacheControlRetouch: turnEnabled === "retouch" }));
             return;
         }
         if (url.startsWith("/__bili/plugin/status")) {
@@ -580,7 +679,7 @@ function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string
     };
 }
 
-function startMockProxy(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): Promise<{ origin: string; close: () => void }> {
+function startMockProxy(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean | "retouch", attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): Promise<{ origin: string; close: () => void }> {
     const server = http.createServer(mockBiliHandler(toolCalls, statusResponder, nameCalls, nameStatus, turnEnabled, attributionCalls, holdManifest));
     return new Promise((resolve) => {
         server.listen(0, "127.0.0.1", () => {
@@ -3703,6 +3802,16 @@ test("#5792: dsh pre-send chain parses the request body once per request", async
             await beforeSend(url, init);
             assert.equal(_bodyParseStatsForTest(), 1, "exactly one decode+parse across the whole pre-send chain (#5792)");
             assert.equal(init.body, original, "OpenAI shape rides full resend (body untouched)");
+
+            // Responses wire carries `input`, never `messages`, so recall and
+            // Anthropic incremental planning must skip JSON.parse completely.
+            const respUrl = `${proxy.origin}/bili/https://api.example.test/v1/responses`;
+            const respOriginal = JSON.stringify({ model: "gpt-test", input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }] });
+            const respInit: RequestInit = { method: "POST", body: respOriginal };
+            _resetBodyParseStatsForTest();
+            await beforeSend(respUrl, respInit);
+            assert.equal(_bodyParseStatsForTest(), 0, "Responses wire skips host JSON.parse completely");
+            assert.equal(respInit.body, respOriginal, "Responses body stays untouched");
         });
     } finally {
         proxy.close();

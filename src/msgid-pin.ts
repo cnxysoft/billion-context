@@ -81,6 +81,27 @@ export function elementOfCore(id: string): { element: string; ordinal: number } 
 
 type MsgIdValidation = { ok: true; ids: string[] } | { ok: false; reason: string };
 
+const UNICODE_CTRL_OR_SPACE_RE = /[\s\p{C}]/u;
+const ASCII_CTRL_OR_SPACE_RE = /\s|[\u0000-\u001f\u007f]/;
+
+function hasUnicodeControlOrSpace(v: string): boolean {
+    for (let i = 0; i < v.length; i++) {
+        const c = v.charCodeAt(i);
+        if (c <= 0x20 || c === 0x7f) return true;
+        if (c >= 0x80) return UNICODE_CTRL_OR_SPACE_RE.test(v);
+    }
+    return false;
+}
+
+function hasControlOrSpace(v: string): boolean {
+    for (let i = 0; i < v.length; i++) {
+        const c = v.charCodeAt(i);
+        if (c <= 0x20 || c === 0x7f) return true;
+        if (c >= 0x80) return ASCII_CTRL_OR_SPACE_RE.test(v);
+    }
+    return false;
+}
+
 function validateIdEntries(raw: unknown[], expectedLen: number): MsgIdValidation {
     if (raw.length !== expectedLen) return { ok: false, reason: "length-mismatch" };
     const seen = new Set<string>();
@@ -91,7 +112,7 @@ function validateIdEntries(raw: unknown[], expectedLen: number): MsgIdValidation
         // would collide with a derived core id (see renderCoreId).
         if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
         // whitespace/control chars make ids un-greppable and ambiguous in logs
-        if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
+        if (hasUnicodeControlOrSpace(v)) return { ok: false, reason: "control-or-space" };
         if (seen.has(v)) return { ok: false, reason: "duplicate" };
         seen.add(v);
     }
@@ -222,7 +243,7 @@ export function incomingMsgIdsOf(body: unknown): string[] | undefined {
     for (const v of raw) {
         if (typeof v !== "string" || v.length === 0 || v.length > MAX_ID_LEN) return undefined;
         if (v.startsWith(RESERVED_PREFIX)) return undefined;
-        if (/\s|[\u0000-\u001f\u007f]/.test(v)) return undefined;
+        if (hasControlOrSpace(v)) return undefined;
     }
     return raw as string[];
 }
