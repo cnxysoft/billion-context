@@ -443,14 +443,18 @@ test("imageRef storage fallback uses the current ref and one complete live messa
     const dir = mkdtempSync(join(tmpdir(), "bili-img-restore-store-"));
     const oldConfig = process.env.BILI_CONFIG_FILE;
     const oldStorage = process.env.BILI_STORAGE_UNIFIED;
+    const oldEgress = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     process.env.BILI_CONFIG_FILE = join(dir, "unused.json");
     process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     t.after(() => {
         _resetStoreForTest();
         if (oldConfig === undefined) delete process.env.BILI_CONFIG_FILE;
         else process.env.BILI_CONFIG_FILE = oldConfig;
         if (oldStorage === undefined) delete process.env.BILI_STORAGE_UNIFIED;
         else process.env.BILI_STORAGE_UNIFIED = oldStorage;
+        if (oldEgress === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = oldEgress;
     });
     const store = new SessionStore({ dir, enabled: true });
     _setStoreForTest(store);
