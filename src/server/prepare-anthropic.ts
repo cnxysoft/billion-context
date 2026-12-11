@@ -22,6 +22,7 @@ import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } fro
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, registerPendingDurability, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
+import { assessIdDomainChurn } from "./id-domain-churn.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL, RULE_TOOL, absorbToolsFor, blockOpsTools, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withSummaryBudgetNote } from "../compress-tool.js";
 import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
@@ -496,13 +497,25 @@ export async function prepareAnthropic(
         if (reconcileNativeCompactionBoundary(session)) {
             log("info", `[${sessionId}] [acp-gen-boundary] ref ledger belongs to a previous generation — ACP compression state rebased onto the current one`);
         }
+        // #8362: resolved before the dsh detection so the churn probe only runs
+        // when the repair pass will actually re-anchor the blocks.
+        const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         let dshRebased = false;
         if (!anthropicTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
             const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
             if (dshGap && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs))) {
                 const missing = dshGap.expected - dshGap.matched;
-                if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
+                const idChurn = foldMode === "repair" && missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected
+                    ? assessIdDomainChurn(session, msgs, dshGap, sessionId)
+                    : null;
+                if (idChurn !== null) {
+                    // #8362: adjudicated id churn — keep the generic rewrite gates
+                    // below closed exactly like an announced rebase would.
+                    dshRebased = true;
+                    session.metadata.dshIdDomainChurnRescues = ((session.metadata.dshIdDomainChurnRescues as number | undefined) ?? 0) + 1;
+                    log("info", `[${sessionId}] dsh checkpoint framing + id-domain churn only (${idChurn.matched} retained + ${idChurn.claims}/${idChurn.expected} covered id(s) re-anchor onto unchanged content) — keeping ACP compression state, no rebase (#8362)`);
+                } else if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
                     // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
                     const authored = carriesBiliSnapshotCheckpoint(msgs);
                     if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
@@ -519,7 +532,6 @@ export async function prepareAnthropic(
         // #8082: repair legacy plugin fold carriers on this lane too — same
         // placement and conditions as the Responses lane (#3587).
         if (pluginMode && !anthropicTitleGen) reconcilePluginFoldCallIds(session, msgs);
-        const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
         noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
         // #1195: pre-turn snapshot of the fold's covered ids — syncBlocks inside

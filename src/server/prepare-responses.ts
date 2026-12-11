@@ -31,6 +31,7 @@ import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, registerPendingDurability, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
+import { assessIdDomainChurn } from "./id-domain-churn.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
@@ -870,6 +871,9 @@ export async function prepareResponses(
                 return true;
             })();
         const pureAppendPrefixClean = pureAppendStrictClean || pureAppendResidualSafe;
+        // #8362: resolved before the local-compaction detection so the churn probe
+        // only runs when the repair pass will actually re-anchor the blocks.
+        const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         if ((codexLane || dshLane) && !pureAppendPrefixClean && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
             const localGap = foldCoverage(coveredBeforeLocalCompact, msgs.map((m) => m.id));
@@ -885,7 +889,13 @@ export async function prepareResponses(
                 if (codexHit || dshHit) {
                     const missing = localGap.expected - localGap.matched;
                     const minMissing = dshHit ? DSH_LOCAL_COMPACTION_MIN_MISSING : CODEX_LOCAL_COMPACTION_MIN_MISSING;
-                    if (missing >= minMissing && missing * 2 >= localGap.expected) {
+                    const idChurn = dshHit && foldMode === "repair" && missing >= minMissing && missing * 2 >= localGap.expected
+                        ? assessIdDomainChurn(session, msgs, localGap, sessionId)
+                        : null;
+                    if (idChurn !== null) {
+                        session.metadata.dshIdDomainChurnRescues = ((session.metadata.dshIdDomainChurnRescues as number | undefined) ?? 0) + 1;
+                        log("info", `[${sessionId}] dsh checkpoint framing + id-domain churn only (${idChurn.matched} retained + ${idChurn.claims}/${idChurn.expected} covered id(s) re-anchor onto unchanged content) — keeping ACP compression state, no rebase (#8362)`);
+                    } else if (missing >= minMissing && missing * 2 >= localGap.expected) {
                         if (dshHit) {
                             // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
                             if (dshAuthored) session.metadata.dshAuthoredCheckpointLanded = true;
@@ -913,7 +923,6 @@ export async function prepareResponses(
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts).
-        const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessagesLazy: foldMode === "off" ? undefined : () => storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId), pureAppendTail: isCompactionTrigger ? undefined : pureAppendTail, suppressWitness: isCompactionTrigger });
         tReconcileEnd = performance.now();
         if (!isCompactionTrigger) {

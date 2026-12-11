@@ -146,13 +146,13 @@ import { foldFastResendDelta, foldMaxOrder } from "./knobs.js";
 type FoldReconcileMode = "off" | "warn" | "repair";
 
 export const METADATA_ANCHORS = "foldAnchors";
-const METADATA_ORDER = "foldAnchorOrder";
+export const METADATA_ORDER = "foldAnchorOrder";
 /** #2480: positional identity copy — canonical fingerprint per message,
  *  aligned 1:1 with foldAnchorOrder (same rolling window, same cap, written
  *  in the same pass). `foldPositions[i]` is the fingerprint of the message
  *  whose id is `foldAnchorOrder[i]`; same-id-at-same-index reuses the stored
  *  fingerprint (same id = same bytes), so steady state computes nothing. */
-const METADATA_POSITIONS = "foldPositions";
+export const METADATA_POSITIONS = "foldPositions";
 /** #1921: last-noted system-prompt fingerprint ({fp, size}), consumed by both
  *  the fold-reconcile drift alert and the cache ledger's prompt-rewrite
  *  attribution (#2350). */
