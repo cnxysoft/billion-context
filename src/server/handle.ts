@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
-import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
+import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
@@ -17,7 +17,7 @@ import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
 import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
-import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IncomingImageCandidate, type IndexedImage } from "../image-restore.js";
+import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IncomingImageCandidate, type IndexedImage } from "../image-restore.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
@@ -49,6 +49,7 @@ function onSessionResolveEvent(rawId: string, r: SessionOrderResolution): void {
 import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
+import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
@@ -75,11 +76,7 @@ import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { prepareAnthropic } from "./prepare-anthropic.js";
-import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
-import { recordAuthorityTurn, resolveEgressAuthority, egressBlockLedgerFor, egressTinyBudget } from "./egress-lane-io.js";
-import { recoverEgressBase } from "../storage/egress-record.js";
-import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
+import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { DeltaReanchorError } from "./fastpath.js";
 import { synthesizeTopLevel } from "./fastpath-scan.js";
 import { harvestIdentity } from "../identity-harvest.js";
@@ -96,6 +93,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
 import { handleIncrementalTurn, handleIncrementalProbe, incrementalTurnBodyShape, incrementalTurnsEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_PATH } from "../incremental-lane.js";
 import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
+import { inspectProtocolHeaders, protocolGuardApplies } from "./protocol-guard.js";
 import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
@@ -388,6 +386,27 @@ async function handleRequest(
     // traffic falls through to the proxy pipeline below.
     await handleAdminRoute(req, res, adminCtx);
     if (res.writableEnded) return;
+
+    // Egress-plane protocol guard: when the egress plane is on, a plugin-lane
+    // request must speak the x-bili-env envelope protocol and nothing else. Any
+    // request header outside the allowlist is a legacy transport carrier the
+    // envelope supersedes or injected noise with no consumer in the request
+    // path; reject with a 400 naming the offending headers so they get retired
+    // instead of silently tolerated. (#8530 follow-up)
+    if (protocolGuardApplies(req.headers)) {
+        const rejected = inspectProtocolHeaders(req.headers);
+        if (rejected.length > 0) {
+            log("warn", `protocol-guard: rejecting plugin-lane request, non-protocol header(s): ${rejected.join(", ")}`);
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+                error: {
+                    type: "invalid_request_error",
+                    message: `egress plane is on: plugin-lane requests must use the x-bili-env envelope protocol. Non-protocol header(s) rejected: ${rejected.join(", ")}.`,
+                },
+            }));
+            return;
+        }
+    }
 
     // NOTE: WebSocket upgrades are answered by the dedicated 'upgrade' listener
     // in startServer() (above), which is the only reliable path — Node routes
@@ -1132,8 +1151,8 @@ async function handleRequest(
         // Responses-shape exceptions: /responses/compact and chain
         // continuations (previous_response_id) legitimately carry no input
         // array — they are not malformed, and the lane owns their handling
-        // (the compact passthrough base with resetAfterSuccess; the #6181 B3
-        // fast path with its egress record + response ingest). Relaying them
+        // (the compact passthrough base with resetAfterSuccess; chain
+        // continuations are parsed by prepareResponses). Relaying them
         // verbatim here would skip all of that.
         const responsesOwnsShape = protocol === "responses" && (responsesCompact || typeof p?.previous_response_id === "string");
         if (!envelopeConversation && !responsesOwnsShape && noVendorConversation) {
@@ -2186,6 +2205,13 @@ async function handleRequest(
         // #4942: async seam — on network storage backends a memory miss must
         // be able to reload from the DB instead of starting a fresh session.
         const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
+        if (clientProvided && !anonAffinity && !countTokens && !responsesCompact && !sideRequestLike && !session.legacyForkChecked && protocol !== null) {
+            try {
+                await maybeAdoptLegacyForkLane({ session, protocol, parsed, upstreamOrigin, log });
+            } catch (err) {
+                log("warn", `[persist] legacy fork-lane check failed for ${sessionId}: ${String(err)} (#8206)`);
+            }
+        }
         memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
         // #5490: the first-sight warn above needs no session identity; this one
         // does — recurrence across DISTINCT sessions is what turns "a model I
@@ -3195,6 +3221,31 @@ async function handleRequest(
             }
             sideBody = scrubCompatDrop(sideBody, compatDropPaths, log);
             sideBody = scrubMsgIdFields(sideBody, log);
+            // #6880 + envelope (egressplane gate finding 2026-12-05): a side
+            // request that still carries the envelope fields (clients must
+            // not attach them on declared-purpose dispatches — dsh-native
+            // skips them) has no splice on this lane: the side lane is
+            // passthrough. Strip both bili-only carriers before the relay so
+            // the upstream never sees them; the minimal body then carries no
+            // vendor conversation and the upstream rejects it loudly, by
+            // design (loud failure beats a silent leak of internal fields).
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+                && ("x_bili_env" in parsed || "x_bili_system" in parsed)) {
+                // Re-serialize from the post-scrub buffer, not the pre-scrub
+                // `parsed`: scrubCompatDrop/scrubMsgIdFields removed fields
+                // from their own copies, and spreading the original object
+                // would resurrect them (the #6539/#1757 contract — bili-internal
+                // fields never reach the upstream).
+                let cur: unknown = parsed;
+                try { cur = JSON.parse(sideBody.toString("utf8")); } catch { /* sideBody unparseable: keep the pre-scrub object */ }
+                if (cur !== null && typeof cur === "object" && !Array.isArray(cur)) {
+                    const stripped = { ...(cur as Record<string, unknown>) };
+                    delete stripped["x_bili_env"];
+                    delete stripped["x_bili_system"];
+                    sideBody = Buffer.from(JSON.stringify(stripped));
+                    log("warn", `[${session.id}] side request carried the envelope field — stripped before relay (no vendor conversation left; the upstream rejects it by design)`);
+                }
+            }
             // Gemini and Vertex encode stream mode in the path rather than the body.
             const requestStream = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
                 && "stream" in parsed && parsed.stream === true;
@@ -3522,6 +3573,24 @@ async function handleRequest(
             // #5683: this round's merged three-level compress settings, captured
             // so the post-prepare gate stamp below can read the policy knobs.
             let preparedCs: CompressSettings | undefined;
+            // #8452 fold-rebuild identity: an envelope (x_bili_env) session's
+            // conversation rides entirely under the envelope field, and
+            // stripEnvelopeField DELETES it from the shared parsed body during
+            // the first prepare. When a server-side preflight fold later
+            // triggers a re-prepare (runPrepare -> runPrepareInner), the shared
+            // body no longer carries the envelope, so the pin handoff is
+            // skipped and the kernel re-derives content-hash (h_) ids -> the
+            // #8452 egress_identity gate rejects the fold write and the fold
+            // never persists. Capture the envelope before the first strip and
+            // re-inject it on a re-prepare so the fold turn re-pins the client
+            // host ids (the bottom line: keep real msgids, never mint h_).
+            let envelopeReplay: { env: unknown; sys: string | undefined } | undefined;
+            // #8469: the wire's declared msg ids are captured here because the
+            // fold/overflow re-prepare re-runs prepare against the SAME `parsed`,
+            // and the first prepare strips MSG_IDS_BODY_FIELD from it. Without a
+            // re-stamp the re-prepare falls back to content-derived h_ ids and
+            // trips the #8452 egress identity guard (hard 400).
+            let declaredMsgIds: unknown[] | undefined;
             // #4753: `let` + `| undefined` so releaseRequestInput below can drop
             // the closure (and with it its captured input-only state) once the
             // upstream response boundary is reached.
@@ -3530,10 +3599,18 @@ async function handleRequest(
                 overflowWindow?: number,
             ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow) => {
                 let projectedIncomingImages: IncomingImageCandidate[] | undefined;
-                let projectedIncomingImagesIndexed = false;
-                const runPrepareInner = async (): Promise<Prepared> => {
+                const runPrepareInner = async (isReprepare?: boolean): Promise<Prepared> => {
                     projectedIncomingImages = undefined;
-                    projectedIncomingImagesIndexed = false;
+                    // #8469: capture the declared msg ids on the first prepare and
+                    // re-stamp them on every re-prepare — prepare-* deletes
+                    // MSG_IDS_BODY_FIELD from `parsed` before rebuilding, so without
+                    // this the re-prepare's messages carry no host ids at all.
+                    const rawMsgIds = (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+                    if (Array.isArray(rawMsgIds)) {
+                        declaredMsgIds = [...rawMsgIds];
+                    } else if (declaredMsgIds !== undefined) {
+                        (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD] = [...declaredMsgIds];
+                    }
                     // #1820: this prepare consumes one unit of post-rebuild anchor
                     // validity (the last one deletes it — see session.ts).
                     tickPostRebuildAnchor(session);
@@ -3621,6 +3698,23 @@ async function handleRequest(
                         session.incomingImageIndex = undefined;
                     }
                     const work = parsed;
+                    // #8452 fold-rebuild identity: capture the envelope on the
+                    // first prepare (before any lane strips it off the shared
+                    // body); on a re-prepare (server-side preflight fold),
+                    // re-inject it and clear the spliced `messages` so the
+                    // lane's envelope splice re-runs and re-pins the client
+                    // host ids instead of re-deriving h_ content hashes.
+                    if (isReprepare) {
+                        if (envelopeReplay !== undefined && work !== null && typeof work === "object") {
+                            const w = work as Record<string, unknown>;
+                            w["x_bili_env"] = envelopeReplay.env;
+                            if (envelopeReplay.sys !== undefined) w["x_bili_system"] = envelopeReplay.sys;
+                            delete w["messages"];
+                        }
+                    } else if (work !== null && typeof work === "object" && "x_bili_env" in work) {
+                        const w = work as Record<string, unknown>;
+                        envelopeReplay = { env: w["x_bili_env"], sys: w["x_bili_system"] as string | undefined };
+                    }
                     // #3211: pair this request's per-route k̂ calibration policy
                     // (providers[<key>].calibration) onto the session so the NEXT
                     // usage settle applies it at k̂ publication time — same
@@ -3647,7 +3741,7 @@ async function handleRequest(
                         // v1internal dialect the model rides in the envelope meta
                         // instead of the path — fall back to it so Prepared carries
                         // a real model (the loop's synthetic frames read it back).
-                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, respondFailFast);
+                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, isReprepare, respondFailFast);
                     }
                     const fpHit = responsesFastpathHit;
                     const fpSeed = responsesSeedCtx;
@@ -3671,105 +3765,29 @@ async function handleRequest(
                     // already owns: no kernel, no dev injection, no plane
                     // side effects — the response-side ingest still updates
                     // the session from the answer).
-                    const pureChainContinuation =
-                        protocol === "responses" &&
-                        !responsesCompact &&
-                        !wsLaneEnvelope &&
-                        pluginMode &&
-                        typeof (work as ResponsesRequestBody).previous_response_id === "string" &&
-                        (work as ResponsesRequestBody).previous_response_id!.length > 0 &&
-                        (!Array.isArray((work as ResponsesRequestBody).input) || (work as ResponsesRequestBody).input!.length === 0);
-                    // #6181 B3 + egress plane (PR #7857 review F2 → fix): the
-                    // fast path skips prepareResponses — and with it the egress
-                    // record/authority seam (ruling 7439-4's single shared
-                    // implementation). B3 rounds never carry wire msgids, so
-                    // they are never ARMED (no pin) — but a RECORD-ONLY turn
-                    // must still land: a bare-string input is NEW user content
-                    // the provider keeps in its retained chain and the client
-                    // may never resend — without this it is missing from the
-                    // op log (the egress transcript, ruling 7439-5) forever.
-                    // The seam's core must be the lane's FULL view (the diff
-                    // truncates anything it loses), so compose it append-only:
-                    // the flow view + this turn's fresh cores. The kernel id
-                    // is deterministic (content-derived), so the preflight
-                    // re-prepare — and any identical resend — finds the row in
-                    // the flow and records nothing new. Empty-continuation
-                    // turns carry no new content → skipped (a zero-op record
-                    // would only burn a flow read). The fast path itself is
-                    // untouched: no probe, no swap, no hard-fail — the
-                    // client's continuation bytes still go out verbatim
-                    // (#6181's whole point).
-                    // Only a NON-EMPTY string input carries new content: a
-                    // missing/empty input is a pure continuation (the
-                    // provider's chain already holds everything) and the
-                    // kernel's responsesToCore does not parse absent input
-                    // at all — nothing to record, skip the flow read.
-                    const b3Input = (work as ResponsesRequestBody).input;
-                    if (
-                        pureChainContinuation
-                        && typeof b3Input === "string" && b3Input.length > 0
-                        && !egressTinyBudget(work)
-                        && egressPlaneGateOn()
-                    ) {
-                        const b3Fresh = responsesToCore(work as ResponsesRequestBody);
-                        if (b3Fresh.msgs.length > 0) {
-                            const st = getStore().egressOpLogStore();
-                            if (st) {
-                                const base0 = recoverEgressBase(st, session.id, { walk: false });
-                                if (base0 !== null) {
-                                    const flowCore = rebuildCoreFromLog(base0.view);
-                                    if (flowCore !== null) {
-                                        const seen = new Set(base0.view.map((r) => r.msgid));
-                                        const core = [
-                                            ...flowCore,
-                                            ...b3Fresh.msgs.filter((m) => !seen.has(m.id) && !seen.has(elementOfCore(m.id).element)),
-                                        ];
-                                        const auth = resolveEgressAuthority({ session, st, sessionId: session.id, core, log, armed: false });
-                                        const sysFromFlow = base0.view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
-                                        const systemText = b3Fresh.systemParts.length > 0 ? b3Fresh.systemParts.join("\n\n") : sysFromFlow;
-                                        recordAuthorityTurn(st, session.id, auth, systemText, log, egressBlockLedgerFor(session), false);
-                                    }
-                                }
-                            }
-                        }
-                    }
                     const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, respondFailFast)
+                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, isReprepare, respondFailFast)
                         : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, respondFailFast)
-                          : pureChainContinuation
-                            ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
-                            : responsesCompact
+                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, isReprepare, respondFailFast)
+                          : responsesCompact
                             // #618: when no bili compaction item is present,
                             // prepareResponsesCompact falls back to the raw bodyBuffer —
                             // forward it unchanged (byte-identical passthrough).
                             ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
-                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyMayCarryImages ? (images) => {
+                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, isReprepare, bodyMayCarryImages ? (images) => {
                                 projectedIncomingImages = images;
                                 session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex, images, reuseIncomingImageIndex);
-                                projectedIncomingImagesIndexed = true;
                             } : undefined, respondFailFast, (fpHit !== undefined || fpSeed !== undefined) ? { hit: fpHit, seed: fpSeed, chainClean: responsesChainClean } : undefined);
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
                     preparedOut.model = requestModel;
-                    // #6181 B3: the compact-passthrough base hard-codes
-                    // resetAfterSuccess — which schedules a native-compaction
-                    // REBASE for the next Responses turn (reconcileNative-
-                    // CompactionBoundary → resetSessionCompression). A pure
-                    // chain-continuation round compacts nothing: honoring the
-                    // marker would wipe this session's compression state on
-                    // the next turn with no compaction ever having happened.
-                    // Drop it for the B3 route (the next turn's stage-0
-                    // resync already converges the plane when the host
-                    // resends a genuinely-compact world).
-                    if (pureChainContinuation) preparedOut.resetAfterSuccess = false;
                     return preparedOut;
                 };
                 // #1295: stamp the envelope meta onto every Prepared for this
                 // request (initial AND preflight re-prepares both flow through).
-                const runPrepare = async (): Promise<Prepared> => {
-                    const p = await runPrepareInner();
+                const runPrepare = async (isReprepare?: boolean): Promise<Prepared> => {
+                    const p = await runPrepareInner(isReprepare);
                     // C5 (PR #7684): a wire-lane change for this session is an
                     // EVENT — one loud line with the explicit cross-wire loss
                     // list (the stored history re-renders on the new lane from
@@ -3875,8 +3893,23 @@ async function handleRequest(
                 // #2824: skipped for provably image-free bodies — the rebuild
                 // would find nothing regardless of which refs prepare just
                 // assigned (refs gate indexing; they cannot create images).
-                if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages && !projectedIncomingImagesIndexed) {
-                    session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex, projectedIncomingImages);
+                if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
+                    // #8512: index prepare's OWN core projection. The ref
+                    // lookup is byRaw[m.id]; once a pin applied (plugin lane
+                    // or wireNative lift), byRaw is keyed by host ids and a
+                    // re-conversion of the wire body derives content-hash ids
+                    // — every lookup misses, images never spill, and a fold
+                    // destroys them unrecoverably (fold-images-archive
+                    // regression). prepared.originalMessages IS the pinned
+                    // array, so id space and pixels share one projection.
+                    // Bypass/degraded lanes return empty originalMessages:
+                    // they keep the wire-conversion path (with the fastpath's
+                    // already-projected candidates when prepare supplied them).
+                    const coreImages = prepared.originalMessages ?? [];
+                    session.incomingImageIndex = coreImages.length > 0
+                        ? refreshIncomingImageIndexFromCores(coreImages, session.state, session.id, session.incomingImageIndex)
+                        : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex, projectedIncomingImages);
+
                 }
                 // #2155 self-heal round: one evaluation per request, whenever
                 // prepare produced a nudge decision — every main round (the
@@ -4155,6 +4188,16 @@ async function handleRequest(
             }
             if (pendingForward) {
                 forwarded = true;
+                // #8100: hand the inbound body-msgid count to the egress_debug
+                // ids plane. `stampedInboundMsgIds` is the CLIENT's original
+                // `biliMsgIds` body field (read at the top of the handler,
+                // BEFORE any header/harvest stamping) — the prepare lane strips
+                // it from the outbound body, so the relay can never regex it
+                // out of the wire. A header-only client leaves this undefined
+                // and is observed on its header channel instead.
+                if (pendingForward.prepared && stampedInboundMsgIds !== undefined) {
+                    pendingForward.prepared.inboundBodyMsgIdsCount = stampedInboundMsgIds.length;
+                }
                 // #1195: wire clients (omp/pi on the plain proxy path) treat an
                 // upstream overflow 400 as fatal and end the session — the armed
                 // emergency shrink then never gets its "next turn". When forward()

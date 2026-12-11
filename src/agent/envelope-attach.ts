@@ -216,11 +216,15 @@ function extractSystemContentForWire(payload: Record<string, unknown>, wire: Wir
 
 /** The OUTBOUND body's wire elements as {id, msg}, 1:1 with the vendor
  *  conversation array (minus the leading system/developer run where the
- *  wire keeps system INSIDE the array — openai only; responses' leading
- *  run rides the entries, its `instructions` rides x_bili_system). The ids
- *  are CORE-aligned — the kernel hoists the leading openai system run out
- *  of the id space, so it never appears in a host id list. Length mismatch
- *  = undefined: degrade over mis-pair, never zip a shifted array. */
+ *  wire keeps system INSIDE the array — openai AND responses both do:
+ *  opencode2 puts its system prompt at `input[0]` as a developer message,
+ *  and the server rejects system/developer in entries — envelope.ts
+ *  assertLaneWireEntry — so the leading run is skipped here for both; it
+ *  rides x_bili_system / the server's own systemParts hoist, never the
+ *  entries). The ids are CORE-aligned — the kernel hoists the leading
+ *  system run out of the id space, so it never appears in a host id list.
+ *  Length mismatch = undefined: degrade over mis-pair, never zip a shifted
+ *  array. */
 export function zipWireEntries(
     messages: unknown,
     ids: readonly string[] | undefined,
@@ -228,7 +232,7 @@ export function zipWireEntries(
 ): EnvelopeEntry[] | undefined {
     if (ids === undefined || !Array.isArray(messages)) return undefined;
     let lead = 0;
-    if (wire === "openai") {
+    if (wire === "openai" || wire === "responses") {
         while (lead < (messages as unknown[]).length) {
             const m = (messages as unknown[])[lead];
             const role = m !== null && typeof m === "object" && !Array.isArray(m)
@@ -248,6 +252,25 @@ export function zipWireEntries(
         if (role !== undefined && !roles.includes(role as string)) return undefined;
     }
     return wire_.map((msg, i) => ({ id: ids[i] as string, msg }));
+}
+
+/** The wire-agnostic zip every host's `entriesOf` closure boils down to:
+ *  detect the wire, pick the conversation key (openai/anthropic `messages`,
+ *  google `contents`, responses `input`), zip the wire ELEMENTS against the
+ *  host's proven id list. Any step failing (undetectable wire, no ids,
+ *  length/role mismatch) = undefined = whole-turn bail (the original body
+ *  goes out unchanged). Hosts that need a custom proof walker keep their own
+ *  ids source and call this with the result; hosts with a count-aligned id
+ *  seam (e.g. opencode V2's `opencodeV2MsgIdList`) pass it straight in. */
+export function envelopeWireEntries(
+    payload: Record<string, unknown>,
+    ids: readonly string[] | undefined,
+): EnvelopeEntry[] | undefined {
+    if (ids === undefined) return undefined;
+    const wire = detectWireFormat(payload);
+    if (wire === undefined) return undefined;
+    const convKey = wire === "google" ? "contents" : wire === "responses" ? "input" : "messages";
+    return zipWireEntries(payload[convKey], ids, wire);
 }
 
 export interface EnvelopeAttach {

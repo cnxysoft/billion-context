@@ -224,7 +224,7 @@ test("resolveDecompress({ imageRef }): lists, restores to file, and reports miss
     const p = writeRestoredImage("m00042", 0, pngImg, "sess-A")!;
     const idx = new Map<string, IndexedImage[]>([["m00042", [{ mediaType: "image/png", bytes: Buffer.byteLength(PNG, "base64"), width: 1, height: 1, path: p }]]]);
     const list = resolveDecompress({ imageRef: "list" }, ctxWith(idx)).text;
-    assert.match(list, /\[Images indexed in this request \(1\):\]/);
+    assert.match(list, /\[Restorable images \(1\):\]/);
     assert.match(list, /m00042/);
 
     const restored = resolveDecompress({ imageRef: "m00042" }, ctxWith(idx)).text;
@@ -512,5 +512,5 @@ test("imageRef storage fallback uses the current ref and one complete live messa
     assert.match(recovered.text, /Restored 2 image\(s\)/);
     const recoveredPaths = recovered.text.split("\n").filter((line) => line.startsWith("  ")).map((line) => line.trim());
     assert.deepEqual(recoveredPaths.map((path) => readFileSync(path, "base64")), [RED_PNG, BLUE_PNG]);
-    assert.match(resolveDecompress({ imageRef: "list" }, ctx).text, /in this request's index/);
+    assert.match(resolveDecompress({ imageRef: "list" }, ctx).text, /No restorable images right now/);
 });

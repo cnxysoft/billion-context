@@ -289,6 +289,7 @@ export function resolveDecompress(
 }
 
 function restoreStoredImagePaths(ref: string, session: Session): { paths: string[]; missing: number } | null {
+    if (!session?.state) return null;
     if (!/^m[0-9]+$/.test(ref)) return null;
     const refs = session.state.messageRefs;
     const canonicalRawId = refs.byRef[ref];
@@ -319,17 +320,20 @@ function resolveImageRestore(args: Record<string, unknown>, ctx: ProxyToolCtx): 
     const raw = typeof args.imageRef === "string" ? args.imageRef.trim() : "";
     if (raw === "" || raw.toLowerCase() === "list") {
         if (!index || index.size === 0) {
-            return toolOk("[No restorable images right now in this request's index. Pass an individual image ref to check stored history.]");
+            return toolOk("[No restorable images right now — this request carries no indexed historical images (the client must resend history bytes for them to be indexed).]");
         }
         const lines = describeRestorable(index);
-        return toolOk(`[Images indexed in this request (${lines.length}):]\n${lines.join("\n")}\nRestore one with decompress({ imageRef: "<ref>" }); it is written to a file you open with the read tool.`);
+        return toolOk(`[Restorable images (${lines.length}):]\n${lines.join("\n")}\nRestore one with decompress({ imageRef: "<ref>" }); it is written to a file you open with the read tool.`);
     }
     const indexed = index?.get(raw) ?? [];
     const archived = indexed.length === 0 ? restoreStoredImagePaths(raw, ctx.session) : null;
     const paths = archived?.paths ?? indexed.map((image) => image.path).filter((path) => existsSync(path));
     const missing = archived?.missing ?? indexed.length - paths.length;
-    if (paths.length === 0 && indexed.length === 0 && archived === null) {
-        return toolFail(`[decompress FAILED: no restorable image for ref "${raw}" in this request or stored history. Call decompress({ imageRef: "list" }) to see images indexed in this request.]`);
+    if (paths.length === 0 && archived === null && !index) {
+        return toolFail(`[decompress FAILED: no image history is indexed for this request — cannot restore "${raw}".]`);
+    }
+    if (paths.length === 0 && archived === null) {
+        return toolFail(`[decompress FAILED: no restorable image for ref "${raw}" (it carries no image, is URL-sourced with no stored bytes, or is not in this request's history). Call decompress({ imageRef: "list" }) to see what is available.]`);
     }
     if (paths.length === 0 && archived !== null) {
         return toolFail(`[decompress FAILED: could not write the stored image(s) for "${raw}" to disk.]`);

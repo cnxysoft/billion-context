@@ -118,6 +118,7 @@ export async function prepareOpenai(
     decide?: DecideConfig,
     bodyText?: string,
     bodyParseDeferred = false,
+    isReprepare = false,
     deferDurabilityIngest?: boolean,
 ): Promise<Prepared> {
     const sessionId = session.id;
@@ -209,7 +210,7 @@ export async function prepareOpenai(
     // #2483: single source for the effective render strategy — processTurn, the
     // diag log and Prepared must all report what was actually rendered (the
     // log label used to hardcode "text-only" and lie under renderNone).
-    const renderStrategy = knobRenderNone() ? "none" : "text-only";
+    const renderStrategy = knobRenderNone() ? "none" : "text-plus-tool-result";
 
     const maxTokens = typeof parsed.max_tokens === "number" ? parsed.max_tokens : 8192;
     // Title-generation requests (tiny max_tokens) get no compress tooling so
@@ -408,7 +409,11 @@ export async function prepareOpenai(
         // only its id — and the new tail takes the envelope ids).
         if (env !== undefined) {
             checkAppendAnchor(env, sessionId); // anchor id must be a LIVE ledger row -> else 400 reanchor
-            checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
+            // #8452 fold-rebuild: a server-side re-prepare (post-fold rebuild)
+            // re-injects the SAME envelope whose tail the first prepare already
+            // recorded, so the replay fence would wrongly 400. Skip it for the
+            // internal re-prepare only; a genuine client replay stays fenced.
+            if (!isReprepare) checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
             incomingMsgIds = handoff.incomingMsgIds;
             incomingTailIds = handoff.incomingTailIds;
@@ -1143,10 +1148,15 @@ export async function prepareOpenai(
             + imageReserve;
         const openaiPairOrigin = billingUpstream ?? upstreamOrigin;
         if (openaiPairOrigin) session.stats.lastLocalTextEstimateOrigin = openaiPairOrigin;
-        // #4805: id-membership evidence for the settle gate (see the
-        // anthropic-lane counterpart) — chat wire has no msgid envelope, so
-        // evidence is the tool-call ids resent in the history.
-        probeRequestMembership(session, collectRequestIds(undefined, processedMessages.length > 0 ? processedMessages : originalMessages), session.stats.localInputEstimate ?? 0);
+        // #4805/#8163: id-membership evidence for the settle gate (see the
+        // anthropic-lane counterpart) — the envelope ids when the lane sends
+        // them (any rollout state), else the tool-call ids resent in the
+        // history. The chat wire CAN carry the biliMsgIds envelope (DSH
+        // incremental lane, #5825 handle-seam re-stamp), so use it when
+        // available. Tail-only envelopes (incremental lane) are handled by
+        // collectRequestIds (it returns the tail ids if the envelope is
+        // non-empty).
+        probeRequestMembership(session, collectRequestIds(incomingMsgIds, processedMessages.length > 0 ? processedMessages : originalMessages), session.stats.localInputEstimate ?? 0);
     }
     // #5403/#5418: on a watermark hit pin only this turn's window — the
     // stashed prefix lives OUTSIDE the Session by design; the fold machinery

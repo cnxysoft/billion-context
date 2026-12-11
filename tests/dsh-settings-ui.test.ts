@@ -300,9 +300,12 @@ test("#1809: route registration rides the injected context's effect lifecycle", 
                 on: (_event: string, _listener: InjectListener) => {},
             };
             apply(ctx as Parameters<typeof apply>[0]);
-            assert.equal(effects.length, 1, "registration must be wrapped in the context effect");
-            assert.equal(effects[0].label, "bili: panel routes (origin + admin relay)");
-            const cleanup = effects[0].fn();
+            // fork adds its own synchronous apply-time effects (the Responses
+            // beforeStringify hook); the upstream invariant under test is that
+            // the panel registration rides exactly ONE labelled effect.
+            const panelEffects = effects.filter((e) => e.label === "bili: panel routes (origin + admin relay)");
+            assert.equal(panelEffects.length, 1, "registration must be wrapped in the context effect");
+            const cleanup = panelEffects[0].fn();
             assert.equal(routes.length, 2);
             // #3373 review: the effect fn must hand back a combined disposer —
             // dsh calls it on re-run to un-register BOTH routes; returning

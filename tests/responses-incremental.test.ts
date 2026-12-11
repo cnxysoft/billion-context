@@ -21,7 +21,6 @@ import {
     RESPONSES_INC_CAP_HEADER,
     RESPONSES_INC_CLIENT_HEADERS,
     RESPONSES_INC_MODE_HEADER,
-    RESPONSES_INC_RESYNC_HEADER,
     RESPONSES_INC_TURN_HEADER,
     responsesCacheMaxEntries,
     responsesCacheTtlMs,
@@ -836,10 +835,15 @@ test("Responses incremental: coexists with #6525 biliMsgIds and yields cleanly o
 
         process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
         const respEgressResync = await fetch(routedUrl, initDelta);
-        assert.equal(respEgressResync.status, 409, "egressPlaneGateOn() must 409-resync any stale delta turn");
-        assert.equal(respEgressResync.headers.get(RESPONSES_INC_RESYNC_HEADER), "1");
-        const resyncBody = await respEgressResync.json() as { reason?: string };
-        assert.equal(resyncBody.reason, "egress-plane");
+        // #8530 follow-up: with the egress plane on, plugin-lane traffic is
+        // envelope-only — the protocol guard rejects the superseded legacy
+        // delta carrier (400) before the resp-inc "egress-plane" 409 resync
+        // branch below can fire. Real hosts yield this lane to the envelope
+        // (dsh-native yieldsResponsesIncToEnvelope), so the legacy carrier
+        // never reaches a production request; assert the guard contract.
+        assert.equal(respEgressResync.status, 400, "egress-on plugin-lane legacy delta must be rejected by the protocol guard");
+        const resyncBody = await respEgressResync.json() as { error?: { message?: string } };
+        assert.match(resyncBody.error?.message ?? "", /egress plane is on/);
     } finally {
         if (prevEgress === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgress;
