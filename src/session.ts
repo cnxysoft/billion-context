@@ -1768,7 +1768,7 @@ export function registerPendingDurability(session: Session, commit: () => void):
 
 /** Synchronously drain any pending RTT-overlapped durability commit registered
  *  on `session`. Idempotent and O(1) when nothing is pending. */
-export function flushPendingDurability(session: Session): void {
+function flushPendingDurability(session: Session): void {
     const fn = pendingDurabilityBySession.get(session);
     if (fn === undefined) return;
     pendingDurabilityBySession.delete(session);

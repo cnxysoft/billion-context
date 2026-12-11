@@ -83,7 +83,7 @@ const MAX_DEEP_SNAP_DEPTH = 12;
 /** Feed `str[start .. end)` into a SHA-256 Hash in 64 KiB chunks without
  *  allocating a full-body UTF-8 Buffer, never splitting a UTF-16 surrogate pair
  *  across chunk boundaries (preserving exact UTF-8 byte parity with Buffer). */
-export function streamSha256Utf8Feed(hash: Hash, str: string, start: number, end: number): void {
+function streamSha256Utf8Feed(hash: Hash, str: string, start: number, end: number): void {
     let pos = start;
     while (pos < end) {
         let next = Math.min(pos + STREAM_HASH_CHUNK_CHARS, end);
@@ -211,7 +211,7 @@ function isNonEmptyPreviousResponseIdValue(s: string, valStart: number): boolean
 /** Locate top-level `"input":[` inside a JSON object string without scanning
  *  the `"input"` array body itself, and simultaneously detect whether any
  *  top-level `"previous_response_id"` appeared BEFORE `"input"`. */
-export function findTopLevelInputArrayStr(s: string): { openBracket: number; firstElemPos: number; prevRespIdBefore: boolean } | null {
+function findTopLevelInputArrayStr(s: string): { openBracket: number; firstElemPos: number; prevRespIdBefore: boolean } | null {
     const len = s.length;
     let pos = skipWsStr(s, 0);
     if (pos >= len || s.charCodeAt(pos) !== 0x7B) return null; // '{'
@@ -308,7 +308,7 @@ function findMatchingArrayCloseStr(s: string, startPos: number): number {
 }
 
 /** Locate the full char span of `"input":[ ... ]` on a cold seed string. */
-export function scanInputArraySpanStr(s: string): { openBracket: number; firstElemPos: number; trimmedEnd: number; closeBracket: number; prevRespIdBefore: boolean } | null {
+function scanInputArraySpanStr(s: string): { openBracket: number; firstElemPos: number; trimmedEnd: number; closeBracket: number; prevRespIdBefore: boolean } | null {
     const loc = findTopLevelInputArrayStr(s);
     if (!loc) return null;
     const arrayEnd = skipJsonValueStr(s, loc.openBracket);
@@ -513,7 +513,7 @@ export interface ResponsesBeforeStringifyContext {
     api?: string;
 }
 
-export interface ResponsesIncClientOptions {
+interface ResponsesIncClientOptions {
     phaseAMinBytes?: number;
     phaseBMinItems?: number;
 }

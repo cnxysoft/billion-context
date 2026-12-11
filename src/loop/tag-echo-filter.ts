@@ -1728,7 +1728,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
     };
 }
 
-export interface TextStripOptions {
+interface TextStripOptions {
     stripDsml?: boolean;
     trimLeadingNewlines?: boolean;
 }

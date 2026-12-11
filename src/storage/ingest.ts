@@ -788,7 +788,7 @@ export function serializeSessionMetadata(metadata: Record<string, unknown>): str
 /** Splits large session metadata fields (ROW_BACKED_METADATA_FIELDS) and
  *  cacheLedger.lines off sessions.metadata_json without materializing the full
  *  multi-MB metadata JSON string on steady-state SQLite saves. */
-export function splitSessionMetadata(metadata: Record<string, unknown>): MetadataSplitPayload | undefined {
+function splitSessionMetadata(metadata: Record<string, unknown>): MetadataSplitPayload | undefined {
     if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata) || typeof (metadata as { toJSON?: unknown }).toJSON === "function") {
         return undefined;
     }

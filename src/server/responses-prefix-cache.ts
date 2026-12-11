@@ -17,7 +17,7 @@ const SENTINEL_USER_ITEM: ResponseInputItem = {
     content: SENTINEL_USER_TEXT,
 };
 
-export interface CanonicalSysDevEntry {
+interface CanonicalSysDevEntry {
     role: string;
     text: string;
 }
@@ -85,7 +85,7 @@ export interface ResponsesPrefixSeedContext {
     chainClean?: boolean;
 }
 
-export interface IncrementalProjectionResult {
+interface IncrementalProjectionResult {
     projection: ResponsesProjection;
     tailMsgs: BiliMessage[];
     tailToolNames: Array<[string, string]>;
@@ -576,7 +576,7 @@ function canonicalPartText(content: unknown): string {
     }).join("\n");
 }
 
-export function extractInputCanonicalSysDev(items: readonly unknown[]): CanonicalSysDevEntry[] {
+function extractInputCanonicalSysDev(items: readonly unknown[]): CanonicalSysDevEntry[] {
     const out: CanonicalSysDevEntry[] = [];
     for (const rawItem of items) {
         if (!rawItem || typeof rawItem !== "object") continue;

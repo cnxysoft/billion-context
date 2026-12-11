@@ -1622,7 +1622,7 @@ export function withRestoredBody(input: string | URL | Request, init: RequestIni
  *  restores the full body and strips delta-only headers (plus stale
  *  content-length) while preserving `x-bili-resp-inc-cap: 1` so the full
  *  retry immediately re-seeds the server cache. */
-export function withResponsesIncResyncBody(
+function withResponsesIncResyncBody(
     input: string | URL | Request,
     init: RequestInit | undefined,
     body: string,
