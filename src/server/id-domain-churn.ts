@@ -61,15 +61,18 @@ function probeReanchors(session: Session, msgs: CoreMessage[]): { claims: number
     } else if (storedRaw !== undefined && Array.isArray(storedRaw.ids) && Array.isArray(storedRaw.canon)) {
         positions = { ids: storedRaw.ids as string[], canon: storedRaw.canon as string[] };
     }
+    const byId = new Map<string, CoreMessage>();
+    for (const m of msgs) if (m.id !== undefined) byId.set(m.id, m);
     const expected = session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined;
     // Ids the host legitimately retired (one-shot carriers, image-offload
     // rewrites) are absent from the wire by design: no re-anchor can ever
-    // recover them, so they must not dilute the churn ratio (#8362).
+    // recover them, so they must not dilute the churn ratio (#8362). The memo
+    // is never pruned on purpose, so an id the host resends after a rewind is
+    // still recorded yet PRESENT on the wire — counting it as retired would
+    // both shrink the denominator and stay in `matched`, inflating the ratio.
     let retiredCovered = 0;
-    if (expected !== undefined) for (const id of covered) if (Object.prototype.hasOwnProperty.call(expected, id)) retiredCovered++;
+    if (expected !== undefined) for (const id of covered) if (!byId.has(id) && Object.prototype.hasOwnProperty.call(expected, id)) retiredCovered++;
     const expectedAbsent = expected === undefined ? undefined : new Set(Object.keys(expected));
-    const byId = new Map<string, CoreMessage>();
-    for (const m of msgs) if (m.id !== undefined) byId.set(m.id, m);
     const plan = planReconciliation(oldOrder, anchors, msgs, covered, positions, expectedAbsent, byId);
     // The ratio's denominator is the active covered set, so count only claims
     // that land inside it (a claim for an inactive-lineage id cannot make up
