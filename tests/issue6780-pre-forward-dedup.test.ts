@@ -9,6 +9,7 @@ import { buildRefRows, planIngest, serializeSessionMetadata, type LegacySessionL
 import { slimCcrEnvelope } from "../src/storage/slim.ts";
 import { snapshotMessages, type Session } from "../src/session.ts";
 import type { CoreMessage } from "acp-kernel";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 /**
  * #6780 P0: with the pure-SQLite default (#6480, JSON writer off) the prepare

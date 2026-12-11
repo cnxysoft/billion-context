@@ -40,6 +40,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { _resetSessionsForTest } from "../src/session.ts";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";

@@ -12,6 +12,7 @@ import { ROW_BACKED_METADATA_FIELDS, hydrateMetadataJson } from "../src/storage/
 import { SessionStore } from "../src/persist.ts";
 import { createSession, snapshotMessages } from "../src/session.ts";
 import { rmrf } from "./tmp-rm.ts";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 function tmpDir(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

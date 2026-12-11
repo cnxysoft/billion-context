@@ -33,6 +33,7 @@ import { reconcilePluginFoldCallIds } from "../src/plugin.ts";
 import { dropCompressReasoningIds } from "../src/reasoning-drop.ts";
 import type { CoreMessage } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";

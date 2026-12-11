@@ -272,7 +272,7 @@ test("imageRef decompress skips redundant plugin saves but persists new binding 
         assert.equal(session.metadata.pluginAgent, "test");
         const save = t.mock.method(getStore(), "scheduleSave");
         const start = session.revisionEpoch;
-        assert.match((await h.tool("decompress", { imageRef: "list" })).result, /in this request's index/);
+        assert.match((await h.tool("decompress", { imageRef: "list" })).result, /No restorable images right now/);
         assert.match((await h.tool("decompress", { imageRef: "m99999" })).result, /no restorable image for ref/);
         assert.equal(save.mock.callCount(), 0);
         assert.equal(session.revisionEpoch, start);
