@@ -33,7 +33,7 @@ import type { CoreMessage } from "acp-kernel";
 const RECOVERABLE_NUMERATOR = 19;
 const RECOVERABLE_DENOMINATOR = 20;
 
-export interface IdDomainChurn {
+interface IdDomainChurn {
     expected: number;
     matched: number;
     claims: number;
