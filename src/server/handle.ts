@@ -4,7 +4,7 @@ import http from "node:http";
 import { Readable } from "node:stream";
 import fs from "node:fs";
 import path from "node:path";
-import { performance } from "node:perf_hooks";
+import { performance, PerformanceObserver } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
 import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
@@ -30,7 +30,7 @@ import { countImagesInRawBody, imageTokensInParsedBody } from "../image-tokens.j
 import { APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusal, decodeApigCredential, inboundSignedScheme, recordSignedRefusal, signedRefusal } from "../apig-resign.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "../thirdparty-scan.js";
 import { recordConflict } from "../conflict-watch.js";
-import { getStore } from "../persist.js";
+import { getStore, type IdleSpillTiming } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { emitPreflightError } from "../stream-error.js";
@@ -192,6 +192,70 @@ function persistLineageLinkNow(session: Session): void {
 const vertexModelNormalised = new Set<string>();
 const VERTEX_MODEL_LOG_CAP = 64;
 
+// Keep the diagnostic callbacks outside the request closure: the timer and
+// the flush promise must not pin the body, session or plugin history. The
+// process counters cover other work too; these are overlap, not CPU charges.
+function observeDshIdle(
+    log: (level: string, msg: string) => void,
+    postAtMs: number,
+    started: number,
+    idleAtMs: number,
+    timing: IdleSpillTiming,
+    pending: Promise<void>,
+): void {
+    const span = (a?: number, b?: number) => a === undefined || b === undefined ? "-" : (b - a).toFixed(1);
+    const finish = (ok: boolean) => {
+        try {
+            log("info", `[dsh-idle-ms] postAtMs=${postAtMs} idleAtMs=${idleAtMs}` +
+                ` settled=${Number(ok)} total=${span(started, performance.now())} flushWait=${span(started, timing.flushed)}` +
+                ` weight=${span(timing.flushed, timing.checked)} fold=${span(timing.folding, timing.folded)} drop=${span(timing.folded, timing.dropped)}`);
+        } catch { /* observational only */ }
+    };
+    void pending.then(() => finish(true), () => finish(false));
+    try {
+        const usage = process.resourceUsage();
+        const loop = performance.eventLoopUtilization();
+        const t0 = performance.now();
+        let immediate: number | undefined;
+        let gcMs = 0;
+        let gcCount = 0;
+        let observer: PerformanceObserver | undefined;
+        const account = (entries: readonly { startTime: number; duration: number }[]) => {
+            for (const entry of entries) {
+                if (entry.startTime < t0) continue;
+                gcMs += entry.duration;
+                gcCount++;
+            }
+        };
+        // GC entries are delivered asynchronously. Observe only this probe's
+        // short window; never retain a global observer or force a collection.
+        try {
+            const supported = (PerformanceObserver as { supportedEntryTypes?: readonly string[] }).supportedEntryTypes;
+            if (supported?.includes("gc")) {
+                observer = new PerformanceObserver(list => account(list.getEntries()));
+                observer.observe({ entryTypes: ["gc"] });
+            }
+        } catch { observer?.disconnect(); observer = undefined; }
+        setImmediate(() => { immediate = performance.now(); }).unref();
+        // One short, unref'ed probe, not a permanent heartbeat. Even a stalled
+        // event loop reports its delay on the first timer callback it can run.
+        setTimeout(() => {
+            try {
+                const elapsed = performance.now() - t0;
+                if (observer) account(observer.takeRecords());
+                const end = process.resourceUsage();
+                const { active, idle } = performance.eventLoopUtilization(loop);
+                const cpu = (end.userCPUTime - usage.userCPUTime + end.systemCPUTime - usage.systemCPUTime) / 1000;
+                log("info", `[dsh-yield-ms] postAtMs=${postAtMs} immediate=${span(t0, immediate)} elapsed=${elapsed.toFixed(1)}` +
+                    ` timerLag=${Math.max(0, elapsed - 100).toFixed(1)} active=${active.toFixed(1)} idle=${idle.toFixed(1)}` +
+                    ` cpu=${cpu.toFixed(1)} majorFaults=${end.majorPageFault - usage.majorPageFault} fsRead=${end.fsRead - usage.fsRead}` +
+                    ` gcObserved=${Number(!!observer)} gcCount=${gcCount} gcMs=${gcMs.toFixed(1)}`);
+            } catch { /* process counters can be unavailable on embedded hosts */ }
+            finally { observer?.disconnect(); }
+        }, 100).unref();
+    } catch { /* counters are optional */ }
+}
+
 export async function handle(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -205,6 +269,9 @@ export async function handle(
     initialWatcherPid: number | null,
     adminCtx: Parameters<typeof handleAdminRoute>[2],
 ): Promise<void> {
+    // Android suspend can skew timeOrigin + now() across processes. Only durations use the monotonic clock.
+    const httpAtMs = Date.now();
+    const httpAt = performance.now();
     const admission = new DecodedRequestAdmission();
     const decodingAbort = new AbortController();
     const close = () => { if (!res.writableEnded) decodingAbort.abort(); };
@@ -223,7 +290,7 @@ export async function handle(
                 return;
             }
             await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal));
+                handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs));
             return;
         }
         // #3248 capabilities probe: GET on the turn path (loopback-gated like
@@ -315,7 +382,7 @@ export async function handle(
                     return;
                 }
                 await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
+                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
                 return;
             }
             // Marker'd but full-resend: replay through the normal pipeline with
@@ -325,10 +392,10 @@ export async function handle(
             delete replayHeaders[INCREMENTAL_TURN_MARKER_HEADER];
             const replay = Readable.from([raw]) as unknown as http.IncomingMessage;
             Object.assign(replay, { method: req.method, url: req.url, headers: replayHeaders, socket: req.socket });
-            await handleRequest(replay, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal);
+            await handleRequest(replay, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs);
             return;
         }
-        await handleRequest(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal);
+        await handleRequest(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs);
     } finally {
         res.removeListener("close", close);
         admission.release();
@@ -373,7 +440,11 @@ async function handleRequest(
     adminCtx: Parameters<typeof handleAdminRoute>[2],
     admission: DecodedRequestAdmission,
     decodingSignal: AbortSignal,
+    httpAt: number,
+    httpAtMs: number,
 ): Promise<void> {
+    const handlerAtMs = Date.now();
+    const handlerAt = performance.now();
     // #1073/#3245: an absolute-form request addressed to THIS instance's own
     // endpoint is a fetch of us, not a tunnel — strip the authority so every
     // downstream stage (admin gate, /bili/ tunnel admission, protocol detection)
@@ -387,7 +458,22 @@ async function handleRequest(
     // trusted-origin gate; it answers admin requests itself, and non-admin
     // traffic falls through to the proxy pipeline below.
     await handleAdminRoute(req, res, adminCtx);
-    if (res.writableEnded) return;
+    if (res.writableEnded) {
+        // A status read can itself run the compression engine. Log only a fixed
+        // category, never the query (conversation id), path or request headers.
+        if (opts.log && isManagementPath(req.url)) {
+            const elapsed = performance.now() - handlerAt;
+            if (elapsed >= 50) {
+                const path = req.url?.split("?", 1)[0];
+                const kind = path === "/__bili/plugin/status" ? (req.method === "HEAD" ? "prewarm" : "panel")
+                    : path === "/__bili/status" ? "status" : "other";
+                try {
+                    log("info", `[admin-slow-ms] kind=${kind} httpAtMs=${httpAtMs} total=${elapsed.toFixed(1)}`);
+                } catch { /* response is already complete */ }
+            }
+        }
+        return;
+    }
 
     // NOTE: WebSocket upgrades are answered by the dedicated 'upgrade' listener
     // in startServer() (above), which is the only reliable path — Node routes
@@ -3500,6 +3586,7 @@ async function handleRequest(
         // acquireInFlight must precede the lock so evictOldest() cannot flush
         // this session between getSession and lock acquisition (inFlight===0
         // window). Released in the outer finally after forward completes.
+        let dshPost: { start: number; postAtMs: number; locked?: number; remembered?: number } | undefined;
         acquireInFlight(session);
         try {
             // #970: lock covers ONLY the fast state-mutating prep (prepare +
@@ -4231,17 +4318,45 @@ async function handleRequest(
                 // plugin tool call sees a consistent window.
                 if (pendingForward.prepared) {
                     const preparedToRemember = pendingForward.prepared;
-                    await withSessionLock(session, () => rememberPluginMessages(sessionId, preparedToRemember.processedMessages, preparedToRemember.originalMessages, preparedToRemember.nudge, rawWireMetadata));
+                    if (opts.log && pluginMode && pluginAgent === "dsh" && protocol === "responses" && preparedToRemember.originalMessages.length >= 1024) {
+                        dshPost = { start: performance.now(), postAtMs: Date.now() };
+                    }
+                    await withSessionLock(session, () => {
+                        if (dshPost) dshPost.locked = performance.now();
+                        rememberPluginMessages(sessionId, preparedToRemember.processedMessages, preparedToRemember.originalMessages, preparedToRemember.nudge, rawWireMetadata);
+                        if (dshPost) dshPost.remembered = performance.now();
+                    });
                 }
             }
         } finally {
+            const releaseAtMs = dshPost ? Date.now() : 0;
+            const releaseAt = dshPost ? performance.now() : 0;
             releaseInFlight(session);
+            if (dshPost?.locked !== undefined && dshPost.remembered !== undefined) {
+                const released = performance.now();
+                // Local clocks only; no session IDs or telemetry headers. A
+                // previous request can still occupy this loop after SSE EOF.
+                try {
+                    log("info", `[dsh-post-ms] handlerAtMs=${handlerAtMs} preRead=${(reqT0 - handlerAt).toFixed(1)}` +
+                        ` postAtMs=${dshPost.postAtMs} lock=${(dshPost.locked - dshPost.start).toFixed(1)}` +
+                        ` remember=${(dshPost.remembered - dshPost.locked).toFixed(1)} releaseAtMs=${releaseAtMs} release=${(released - releaseAt).toFixed(1)}` +
+                        ` httpAtMs=${httpAtMs} entry=${(handlerAt - httpAt).toFixed(1)}`);
+                } catch { /* never skip idle maintenance for a log failure */ }
+            }
             // #4788 D2: request-end boundary — nothing in this process holds
             // session state anymore, so run the durable-revision-gated idle
             // spill here (it self-verifies every invariant and skips silently
             // when unsafe). Fire-and-forget on purpose: idle upkeep must never
             // delay or perturb the response path.
-            void getStore().spillBetweenTurns(session).catch(() => { /* idle upkeep */ });
+            if (dshPost) {
+                const timing: IdleSpillTiming = {};
+                const idleAtMs = Date.now();
+                const started = performance.now();
+                const pending = getStore().spillBetweenTurns(session, timing);
+                observeDshIdle(log, dshPost.postAtMs, started, idleAtMs, timing, pending);
+            } else {
+                void getStore().spillBetweenTurns(session).catch(() => { /* idle upkeep */ });
+            }
         }
     }
     if (!prepared && !forwarded) {

@@ -300,49 +300,39 @@ describe("reconcileFoldCoverage (#1921)", () => {
         assert.match(logs[1], /system prompt changed/);
     });
 
-    test("system-fingerprint change probe (#7149 batch2): unchanged reuses, changed recomputes, legacy shape full-hashes", () => {
+    test("system fingerprint: same-size tail edits after 256 chars are visible; legacy heads are not retained", () => {
         const logs: string[] = [];
         const logOpts = { sessionId: "s1", log: (_l: string, m: string) => logs.push(m) };
-
-        // (a) unchanged input → stable fp, probe head stored, no log. NOTE: the
-        // probe sees the JSON.stringify'd text (a string input gains quotes), so
-        // head/size compare against the stringified form.
         const session = fakeSession([]);
-        const longPrompt = "P".repeat(300); // > 256 so the head is a true prefix slice
+        const longPrompt = "P".repeat(300);
         const stringifiedLong = JSON.stringify(longPrompt);
         noteSystemPromptFingerprint(session, longPrompt, logOpts);
-        const first = session.metadata.systemFp as { fp: string; size: number; head: string };
+        const first = session.metadata.systemFp as { fp: string; size: number };
         assert.ok(first.fp !== "-");
-        assert.equal(first.head, stringifiedLong.slice(0, 256));
+        assert.equal(Object.hasOwn(first, "head"), false);
         assert.equal(first.size, stringifiedLong.length);
         noteSystemPromptFingerprint(session, longPrompt, logOpts);
-        const second = session.metadata.systemFp as { fp: string };
-        assert.equal(second.fp, first.fp, "probe hit keeps the stored fp");
+        assert.deepEqual(session.metadata.systemFp, first);
         assert.equal(logs.length, 0, "unchanged prompt logs nothing");
 
-        // (b) change beyond byte 256 with SAME length+head: documented tradeoff —
-        // the probe is a detection signal, not a boundary; fp stays the last true hash.
-        const tailTweaked = longPrompt.slice(0, 256) + longPrompt.slice(257) + "X";
+        const tailTweaked = longPrompt.slice(0, -1) + "X";
         noteSystemPromptFingerprint(session, tailTweaked, logOpts);
-        assert.equal((session.metadata.systemFp as { fp: string }).fp, first.fp, "tail-only same-size edit stays unobserved (documented probe contract)");
-        assert.equal(logs.length, 0);
-
-        // (c) observable change (size differs) → recompute + log
-        noteSystemPromptFingerprint(session, "shorter now", logOpts);
-        const third = session.metadata.systemFp as { fp: string };
-        assert.notEqual(third.fp, first.fp);
+        const second = session.metadata.systemFp as { fp: string; size: number };
+        assert.notEqual(second.fp, first.fp);
+        assert.equal(second.size, first.size);
         assert.equal(logs.length, 1);
         assert.match(logs[0], /system prompt changed/);
+        noteSystemPromptFingerprint(session, "shorter now", logOpts);
+        assert.notEqual((session.metadata.systemFp as { fp: string }).fp, second.fp);
+        assert.equal(logs.length, 2);
+        assert.match(logs[1], /system prompt changed/);
 
-        // (d) legacy stored shape { fp, size } without head → full-hash path (compat)
         const legacy = fakeSession([]);
-        legacy.metadata.systemFp = { fp: first.fp, size: longPrompt.length };
+        legacy.metadata.systemFp = { ...first, head: stringifiedLong.slice(0, 256) };
         noteSystemPromptFingerprint(legacy, longPrompt, logOpts);
-        assert.equal((legacy.metadata.systemFp as { fp: string }).fp, first.fp, "full hash reproduces the stored fp");
-        assert.equal((legacy.metadata.systemFp as { head?: string }).head !== undefined, true, "head backfilled for the next probe");
+        assert.deepEqual(legacy.metadata.systemFp, first, "preserve legacy hash and size but strip stored text");
+        assert.equal(logs.length, 2, "old metadata alone must not manufacture a change");
 
-        // (e) null/undefined → "-" sentinel, probe inert. (c) already logged one
-        // change into the shared array, so compare against a captured baseline.
         const logsBeforeE = logs.length;
         noteSystemPromptFingerprint(legacy, null, logOpts);
         assert.equal((legacy.metadata.systemFp as { fp: string }).fp, "-");
@@ -351,11 +341,11 @@ describe("reconcileFoldCoverage (#1921)", () => {
         assert.equal(logs.length, logsBeforeE + 1, "null→null logs nothing");
     });
 
-    test("canonical system fingerprint probe (#7149 batch2): silent twin, same contract", () => {
+    test("canonical system fingerprint: silent twin, same contract", () => {
         const session = fakeSession([]);
         const longPrompt = "C".repeat(400);
         noteCanonicalSystemFingerprint(session, longPrompt);
-        const first = session.metadata.canonicalSysFp as { fp: string; head: string };
+        const first = session.metadata.canonicalSysFp as { fp: string; size: number };
         assert.ok(first.fp !== "-");
         noteCanonicalSystemFingerprint(session, longPrompt);
         assert.equal((session.metadata.canonicalSysFp as { fp: string }).fp, first.fp);

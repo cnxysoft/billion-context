@@ -218,10 +218,10 @@ interface LedgerLine {
      *  retained under BODY_FULL_CAP. Sparse. */
     bl?: number;
     /** #2131: divergence class of a be=0 pair — "head": change within the first
-     *  1 KiB (model/tools/sampling-params/system region → host-side parameter
-     *  change, not a history rewrite); "append": the whole shorter payload
+     *  1 KiB after the append check; "append": the whole shorter payload
      *  survives ±64 closing-bracket bytes (pure tail growth/trim); "mid": a
-     *  mid-history rewrite; "tail" (#2982): the first divergence sits at/past
+     *  later non-tail difference (possibly still within the system text);
+     *  "tail" (#2982): the first divergence sits at/past
      *  the shorter body's message-array closing bracket — only trailing
      *  top-level params (host-computed max_tokens/…) or an ephemeral tail note
      *  that appeared/vanished between requests changed; shared history bytes are
@@ -2487,11 +2487,11 @@ interface BodyStability {
     equal: number;
     /** be=0: diverged; the five classes partition this count. */
     diverged: number;
-    /** Divergence inside the first 1 KiB — host-side parameter region (model/tools/sampling/system), NOT a history rewrite. */
+    /** First differing byte inside the first 1 KiB, after the append check. */
     head: number;
     /** Whole shorter payload survives ±64 closing-bracket bytes — pure tail growth/trim. */
     append: number;
-    /** Mid-history byte change — the shape a real rewrite has. */
+    /** Later non-tail byte change, not necessarily a history rewrite. */
     mid: number;
     /** #2982: divergence at/past the shorter body's message-array closing bracket — trailing top-level params or ephemeral tail notes; shared history bytes untouched, though a provider may partition its prompt cache on a trailing field (#3803). */
     tail: number;
@@ -2900,9 +2900,9 @@ function formatStability(st: BodyStability): string {
     if (st.paired === 0) return "";
     const out: string[] = ["BODY STABILITY (per-call outbound byte proof, vs previous settled request)"];
     out.push(`  ${st.paired} pair(s): ${st.equal} byte-identical · ${st.diverged} diverged`);
-    out.push(`  divergence class: head <1KiB ${st.head} · tail-append ${st.append} · mid-history ${st.mid} · tail(params/notes) ${st.tail} · offset-unknown(capped) ${st.unknownOffset}`);
-    if (st.head > 0) out.push(`  ⚠ ${st.head} head-region divergence(s) — model/tools/sampling/system changed between calls (host-side parameter change, NOT a bili history rewrite)`);
-    if (st.mid > 0) out.push(`  ⚠ ${st.mid} mid-history divergence(s) — real prefix rewrites; inspect the seam events above`);
+    out.push(`  divergence class: head <1KiB ${st.head} · tail-append ${st.append} · mid-body ${st.mid} · tail(params/notes) ${st.tail} · offset-unknown(capped) ${st.unknownOffset}`);
+    if (st.head > 0) out.push(`  ${st.head} head-region divergence(s) — first differing byte within the first 1 KiB after the append/trim check. The offset alone identifies neither the field nor who changed it, and does not prove a cache miss.`);
+    if (st.mid > 0) out.push(`  ${st.mid} mid-body divergence(s) — the first difference can still be inside a long system prompt; inspect the seam events above`);
     if (st.tail > 0) out.push(`  ${st.tail} tail-region divergence(s) — trailing top-level params or ephemeral tail notes at/past the message-array end; shared history bytes untouched, but a provider may re-partition its prompt cache on a trailing field such as reasoning effort — see EFFORT SWITCHES / invalidation above (#3803)`);
     const sb = st.sizeBuckets.filter((b) => b.n >= 3);
     if (sb.length >= 2) out.push("  hit% by input size (median): " + sb.map((b) => `${Math.round(b.lo / 1000)}K=${b.hitMedian}%`).join("  "));

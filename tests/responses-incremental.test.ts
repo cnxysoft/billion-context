@@ -37,6 +37,7 @@ import {
 } from "../src/agent/native-intercept.ts";
 const PLUGIN_CONVERSATION_HEADER = "x-bili-plugin-conversation";
 import { clearResponsesPrefixCache, evictResponsesPrefixEntry, getResponsesPrefixCacheStats } from "../src/server/responses-prefix-cache.ts";
+import { setLogCapture } from "../src/logger.ts";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -916,5 +917,50 @@ test("Responses cache TTL (4h default) & max entries (2 default): env parsing, c
         else process.env.BILI_RESPONSES_CACHE_TTL_MS = prevTtl;
         if (prevMax === undefined) delete process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES;
         else process.env.BILI_RESPONSES_CACHE_MAX_ENTRIES = prevMax;
+    }
+});
+
+test("DSH post-response timings cover only large plugin requests without changing the wire", async () => {
+    const upstream = makeFakeUpstream();
+    const origin = await upstream.start();
+    const proxy = await startServer({ ...makeProxyOptions(origin), log: true });
+    await once(proxy, "listening");
+    const lines: string[] = [];
+    const idle: string[] = [];
+    const yields: string[] = [];
+    setLogCapture((_level, msg) => {
+        if (msg.includes("[dsh-post-ms]")) lines.push(msg);
+        if (msg.includes("[dsh-idle-ms]")) idle.push(msg);
+        if (msg.includes("[dsh-yield-ms]")) yields.push(msg);
+    });
+    try {
+        for (const [agent, pairs] of [["dsh", 512], ["dsh", 2], ["pi", 512]] as const) {
+            const sid = `secret-${agent}-${pairs}`;
+            const response = await fetch(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}/v1/responses`, {
+                method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": agent, [PLUGIN_CONVERSATION_HEADER]: sid },
+                body: JSON.stringify({ model: "gpt-5", input: makeBaseHistory(pairs, 1) }),
+            });
+            assert.equal(response.status, 200);
+            assert.doesNotMatch(await response.text(), /handlerAtMs|postAtMs|releaseAtMs/);
+        }
+        assert.equal(upstream.received.length, 3);
+        assert.doesNotMatch(JSON.stringify(upstream.received), /handlerAtMs|postAtMs|releaseAtMs/);
+        assert.equal(lines.length, 1);
+        assert.match(lines[0], /handlerAtMs=\d+ preRead=[\d.]+ postAtMs=\d+ lock=[\d.]+ remember=[\d.]+ releaseAtMs=\d+ release=[\d.]+/);
+        assert.match(lines[0], /httpAtMs=\d+ entry=[\d.]+/);
+        for (let i = 0; i < 100 && (!idle.length || !yields.length); i++) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(idle.length, 1);
+        assert.equal(yields.length, 1);
+        const postKey = lines[0]!.match(/postAtMs=\d+/)?.[0];
+        assert.ok(postKey && idle[0]!.includes(postKey) && yields[0]!.includes(postKey));
+        assert.match(idle[0]!, /idleAtMs=\d+ settled=1 total=[\d.]+ flushWait=/);
+        assert.match(yields[0]!, /timerLag=[\d.]+ active=[\d.]+ idle=[\d.]+ cpu=[\d.]+/);
+        assert.doesNotMatch([...lines, ...idle, ...yields].join(" "), /secret|NaN|undefined|User turn|Assistant reply/);
+    } finally {
+        setLogCapture(null);
+        await closeServer(proxy);
+        await upstream.close();
     }
 });

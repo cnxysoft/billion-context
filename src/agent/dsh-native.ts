@@ -46,6 +46,7 @@
 // boundary is left to the kernel's natural ingest diff (#395 gap, acceptable:
 // manual /compact is rare and auto mode is off).
 
+import { channel } from "node:diagnostics_channel";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -1262,15 +1263,21 @@ type GateAttribution =
 // host runtime gaps that reroute the ambient context.
 // #4491: the same options also carry the host session message ids
 // (`options.messages[].id` — dsh stamps a stable UUID on every message),
-// so the scope payload grew from a bare sid into { sid, msgIds } and the
+// so the scope payload grew from a bare sid to carry id candidates and the
 // incremental conversion can pin the turn's messages to the host's own
 // identity (server-side canonical rows keyed by msgIds instead of
 // content-derived hashes). All-or-nothing per dispatch: a sidecar whose
 // messages carry no ids (compaction/title shapes) captures none, and the
 // field simply stays off that turn — degradation, never a guess.
 interface LlmDispatchScope {
+    captureStart: number;
+    capturedAt: number;
+    planStart?: number;
+    planEnd?: number;
+    gateSeen?: boolean;
+    hop?: object;
     sid: string;
-    msgIds: string[] | undefined;
+    msgIdCandidates: string[] | undefined;
     // #6525: the raw host message list (pi-ai shape: {id, role, content,
     // toolCallId}) — the full-resend envelope stamps biliMsgIds from these
     // by lockstep fingerprint walk, not from the id array alone (pairing
@@ -1290,48 +1297,31 @@ let noticedScopedAttribution = false;
 // first routed request instead.
 let compactionCoverageNoted = false;
 
-/** #4491: extract the host message ids from llm/stream `options.messages`,
- *  all-or-nothing. Mirrors validateMsgIds in src/msgid-pin.ts (the 400-class
- *  conditions — bad entry, reserved prefix, control/space, duplicate) so a
- *  hostile/odd host id can never hard-fail the turn; the host-side helper
- *  must not import server modules (same discipline as the marker-header
- *  twin in incremental-client.ts), so the constants are duplicated — keep
- *  them in sync. The COUNT check is deliberately absent: alignment against
- *  the actually-sent wire messages happens at send time (maybeIncrementalNative).
- */
-function hostMsgIdsOf(messages: unknown): string[] | undefined {
+/** #4491/#5418: one dispatch snapshot for both lanes. Keep validity
+ *  separate from the slot value: a literal "?" is a valid host id.
+ *  Mirror validateMsgIds (host bundles cannot import server modules). */
+function captureHostIds(messages: unknown): { slots: string[]; candidates?: string[] } | undefined {
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
-    const ids: string[] = [];
-    const seen = new Set<string>();
-    for (const m of messages) {
-        if (m === null || typeof m !== "object") return undefined;
-        const id = (m as { id?: unknown }).id;
-        if (typeof id !== "string" || id.length === 0 || id.length > 512) return undefined;
-        if (id.startsWith("acp_summary_")) return undefined; // kernel anchor namespace
-        if (/[\s\p{C}]/u.test(id)) return undefined;
-        if (seen.has(id)) return undefined;
-        seen.add(id);
-        ids.push(id);
+    const slots = new Array<string>(messages.length);
+    const badChars = /[\s\p{C}]/u;
+    let complete = true;
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        const id = m === null || typeof m !== "object" ? undefined : (m as { id?: unknown }).id;
+        if (typeof id !== "string" || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || badChars.test(id)) {
+            complete = false;
+            slots[i] = pfChannel.PF_SLOT_UNKNOWN;
+        } else {
+            slots[i] = id;
+        }
     }
-    return ids;
+    return { slots, candidates: complete ? slots : undefined };
 }
 
-/** #5418 v3 watermark-capture variant of hostMsgIdsOf: per-slot instead of
- *  all-or-nothing. Hosts compress/rewrite histories, so one id-less element
- *  (native-compaction summary, persona sidecar) must NOT poison its
- *  neighbours' ids — unknown slots ride the "?" placeholder and stay in
- *  position (order is the binding carrier, #11). */
-function pfSlotIdsOf(messages: unknown): string[] | undefined {
-    if (!Array.isArray(messages) || messages.length === 0) return undefined;
-    const out: string[] = [];
-    for (const m of messages) {
-        let id: unknown = m === null || typeof m !== "object" ? undefined : (m as { id?: unknown }).id;
-        if (typeof id !== "string" || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || /[\s\p{C}]/u.test(id)) {
-            id = undefined;
-        }
-        out.push(typeof id === "string" ? id : pfChannel.PF_SLOT_UNKNOWN);
-    }
-    return out;
+// Only the Anthropic incremental lane consumes the strict list. Never
+// deduplicate the PF slots here: pfCaptureIds screens its own bounded tail.
+function uniqueHostMsgIds(ids: string[] | undefined): string[] | undefined {
+    return ids && new Set(ids).size === ids.length ? ids : undefined;
 }
 
 /** #5614: a model operation must begin OUTSIDE any earlier transport fetch's
@@ -1355,17 +1345,22 @@ function runLlmDispatch<R>(scope: LlmDispatchScope, operation: () => R): R {
  *      un-normalized `tool` fell into the text branch and mismatched.
  *  Normalize ONLY for fingerprinting: the envelope ids come from `mm.id` and
  *  the wire-side pairing is unchanged, so this cannot cause a mis-pin. */
-function dshFpRole(role: unknown): unknown {
-    return role === "tool" ? "toolResult" : role;
-}
-function dshFpContent(content: unknown): unknown {
-    if (!Array.isArray(content)) return content;
-    return content.map((b) => {
-        if (b === null || typeof b !== "object") return b;
-        const o = b as Record<string, unknown>;
-        if (o.type === "tool-call") return { type: "toolCall", id: o.id, name: o.name };
-        return b;
-    });
+function dshFpMessage(m: Record<string, unknown>): Record<string, unknown> {
+    const role = m.role === "tool" ? "toolResult" : m.role;
+    const content = m.content;
+    let normalized: unknown[] | undefined;
+    // branchCandidates only inspects block types for assistants. Copy on
+    // the first actual rewrite; never change the host's blocks or history.
+    if (role === "assistant" && Array.isArray(content)) {
+        for (let i = 0; i < content.length; i++) {
+            const b = content[i];
+            if (b === null || typeof b !== "object" || b.type !== "tool-call") continue;
+            normalized ??= content.slice();
+            normalized[i] = { type: "toolCall", id: b.id, name: b.name };
+        }
+    }
+    if (!normalized && role === m.role && !Array.isArray(m)) return m;
+    return { role, content: normalized ?? content, toolCallId: m.toolCallId };
 }
 
 /** #6525 fast pre-check BEFORE parsedBodyOnce(init): returns false ONLY when
@@ -1382,7 +1377,8 @@ function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boole
         const mm = m as Record<string, unknown>;
         const role = mm.role;
         if (role === "system" || role === "developer") continue;
-        const hasId = typeof mm.id === "string" && mm.id.length > 0;
+        const id = mm.id;
+        const hasId = typeof id === "string" && id.length > 0;
         if (role === "tool" || role === "toolResult") {
             if (!hasId) return false;
             if (typeof mm.toolCallId !== "string" || mm.toolCallId.length === 0) return false;
@@ -1402,7 +1398,8 @@ function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boole
             const c = mm.content;
             if (c == null) continue;
             if (typeof c === "string" && c.length === 0) continue;
-            if (Array.isArray(c)) {
+            // With an id, even a degenerate entry is a possible candidate.
+            if (!hasId && Array.isArray(c)) {
                 const hasContentOrCall = c.some(
                     (b) =>
                         b !== null &&
@@ -1418,7 +1415,6 @@ function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boole
                     // openai skips it ("skip"); anthropic/responses keep it
                     // only when thinking/signature exists. Do not false-bail
                     // here — just track whether any usable candidate exists.
-                    if (hasId) sawAnyCandidate = true;
                     continue;
                 }
             }
@@ -1445,8 +1441,7 @@ export const _hostMessagesCanHaveEnvelopeIdsForTest = hostMessagesCanHaveEnvelop
  *  the pin — per-core when every element is 1:1, wire-groups with derived
  *  sibling ids when split.
  */
-function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: unknown): string[] | undefined {
-    const fmt = detectWireFormat(parsed);
+function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: unknown, fmt = detectWireFormat(parsed)): string[] | undefined {
     if (fmt !== "openai" && fmt !== "anthropic" && fmt !== "responses") return undefined; // google stays content-derived (#6525 v1)
     const wire = fmt === "responses" ? parsed.input : parsed.messages;
     if (!Array.isArray(wire)) return undefined;
@@ -1458,13 +1453,15 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
     // entries are EXCLUDED: they ride the hoisted/folded leading system (the
     // bili-ps-N slots on the openai wire; the separate `system` field on
     // anthropic), which never aligns 1:1 to a non-leading wire element.
-    const entries: Array<Record<string, unknown>> = [];
+    const entries = new Array<Record<string, unknown>>(hostMessages.length);
+    let count = 0;
     for (const m of hostMessages) {
         if (m === null || typeof m !== "object") return;
         const mm = m as Record<string, unknown>;
         if (mm.role === "system" || mm.role === "developer") continue;
-        entries.push({ type: "message", id: mm.id, message: { role: dshFpRole(mm.role), content: dshFpContent(mm.content), toolCallId: mm.toolCallId } });
+        entries[count++] = { type: "message", id: mm.id, message: dshFpMessage(mm) };
     }
+    entries.length = count;
     const wireAligned = fmt === "anthropic"
         ? laneMsgIdsForWire(wire, entries)
         : fmt === "responses"
@@ -1507,7 +1504,7 @@ function spliceEnvelopeStringField(
 /** #6525: the full-resend envelope's body field name, DUPLICATED from
  *  src/msgid-pin.ts MSG_IDS_BODY_FIELD — host code is injected into a foreign
  *  runtime and must not import server modules (same structural mirroring as
- *  hostMsgIdsOf's reject class). Kept at module level so
+ *  the reject classes in captureHostIds). Kept at module level so
  *  tests/msgid-rule-parity.test.ts can mechanically assert the two never
  *  drift (review n2). */
 export const ENVELOPE_MSG_IDS_FIELD = "biliMsgIds";
@@ -1518,8 +1515,8 @@ export const _envelopeMsgIdsForTest = resolveEnvelopeMsgIds;
 
 /** Test-only accessors (#5826 review): pins tests/msgid-rule-parity.test.ts
  *  drives these collectors directly against the shared reject-class set. */
-export const _hostMsgIdsOfForTest = hostMsgIdsOf;
-export const _pfSlotIdsOfForTest = pfSlotIdsOf;
+export const _hostMsgIdsOfForTest = (messages: unknown) => uniqueHostMsgIds(captureHostIds(messages)?.candidates);
+export const _pfSlotIdsOfForTest = (messages: unknown) => captureHostIds(messages)?.slots;
 
 /** Re-enter the dispatch scope on every iterator advance: generator bodies
  *  resume in the consumer's dynamic context, so each `next()` must run the
@@ -1800,6 +1797,108 @@ interface BodyParseRecord {
     inboundBytes: number;
 }
 const bodyParseMemo = new WeakMap<object, BodyParseRecord>();
+
+// Numeric marks only, keyed like pendingNegotiatedStamps: no request mutation,
+// references to the history, or cross-talk between overlapping dispatches.
+// toGate includes lazy iteration, adapter conversion, vendor serialization and
+// intercept work. DSH's buildRequest/deriveMessages PRECEDE llm/stream.
+interface HostTiming {
+    gateAt: number;
+    bytes?: number;
+    msgs?: number;
+    ids?: number;
+    toPlan?: number;
+    plan?: number;
+    planToGate?: number;
+    handoff?: number;
+    toGate?: number;
+    parse: number;
+    consumers: number;
+    recallEnd?: number;
+    forkEnd?: number;
+    incEnd?: number;
+    envEnd?: number;
+    prepare?: number;
+    attach?: number;
+    replay?: number;
+    encode?: number;
+    mode?: "create" | "append" | "legacy" | "refs";
+}
+const hostTimings = new WeakMap<RequestInit, HostTiming>();
+
+// A hot-reloaded DSH may still run the previous fetch wrapper. Observe the
+// local HTTP client instead. Never log a URL, header, request ID or body.
+function traceHostHop(end: number, token: object): void {
+    const created = channel("undici:request:create");
+    const sent = channel("undici:request:bodySent");
+    let request: WeakRef<object> | undefined;
+    let start = 0;
+    // Suspend can move wall time independently of the monotonic clock.
+    let createAtMs = 0;
+    const onCreate = (event: unknown) => {
+        try {
+            if (request || dispatchScope.getStore()?.hop !== token) return;
+            const r = (event as { request?: { method: string; origin: string; path: string } })?.request;
+            if (r?.method !== "POST" || !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(r.origin)) return;
+            if (!r.path.startsWith("/bili/") && !/^\/(?:v1\/)?responses(?:\?|$)/.test(r.path)) return;
+            start = performance.now();
+            createAtMs = Date.now();
+            request = new WeakRef(r);
+        } catch { /* unknown transport shape */ }
+    };
+    const onSent = (event: unknown) => {
+        try {
+            const r = request?.deref();
+            if (!r || (event as { request?: object })?.request !== r) return;
+            const finish = performance.now();
+            const sentAtMs = Date.now();
+            stop();
+            setImmediate(() => {
+                logHostEvent("info", "[dsh-client]", `host-hop-ms createAtMs=${createAtMs}` +
+                    ` sentAtMs=${sentAtMs} toCreate=${(start - end).toFixed(1)}` +
+                    ` createToSent=${(finish - start).toFixed(1)} nextTick=${(performance.now() - finish).toFixed(1)}`);
+            }).unref();
+        } catch { /* observers must never throw into the client */ }
+    };
+    const stop = () => {
+        clearTimeout(timer);
+        created.unsubscribe(onCreate);
+        sent.unsubscribe(onSent);
+    };
+    // No transport (e.g. inline mode) must not leave a listener installed.
+    const timer = setTimeout(stop, 5000);
+    timer.unref();
+    created.subscribe(onCreate);
+    sent.subscribe(onSent);
+}
+
+// Phase B can reduce multi-MiB history to a tiny tail BEFORE fetch. The
+// llm/stream array is still in ALS at takeover; never parse the tail to infer
+// its history size. Without a scope only the interceptor's byte count applies.
+function markHostGate(init: RequestInit | undefined, bytes: number | undefined): void {
+    const scope = dispatchScope.getStore();
+    const first = scope && !scope.gateSeen;
+    if (scope) scope.gateSeen = true; // a retry would include previous network I/O
+    if (!init) return;
+    const msgs = Array.isArray(scope?.messages) ? scope.messages.length : undefined;
+    if ((bytes ?? 0) < 1024 * 1024 && (msgs ?? 0) < 1024) {
+        hostTimings.delete(init); // reused init after a refused or failed send
+        return;
+    }
+    const gateAt = performance.now();
+    const t: HostTiming = { gateAt, bytes, msgs, parse: 0, consumers: 0 };
+    if (first) {
+        t.ids = scope.capturedAt - scope.captureStart;
+        t.toGate = gateAt - scope.capturedAt;
+        if (scope.planStart !== undefined && scope.planEnd !== undefined) {
+            t.toPlan = scope.planStart - scope.capturedAt;
+            t.plan = scope.planEnd - scope.planStart;
+            t.planToGate = gateAt - scope.planEnd;
+        }
+    }
+    hostTimings.set(init, t);
+}
+
 // #5792 test seam: genuine decode+parse invocations (a memo hit does not count).
 let bodyParseRealCount = 0;
 
@@ -1819,14 +1918,18 @@ async function parsedBodyOnce(init: RequestInit | undefined): Promise<unknown> {
         bodyParseMemo.set(init, rec);
     }
     rec.consumers += 1;
+    const timing = hostTimings.get(init);
+    if (timing) timing.consumers++;
     const cur = init.body;
     if (rec.promise !== undefined && rec.bodyRef === cur) return rec.promise;
-    const t0 = Date.now();
+    const t0 = performance.now();
     const promise = (async () => {
         bodyParseRealCount += 1;
         const value = await bodyJsonOf(init);
         const r = bodyParseMemo.get(init)!;
-        r.ms = Date.now() - t0;
+        const elapsed = performance.now() - t0;
+        r.ms = Math.round(elapsed);
+        if (timing) timing.parse += elapsed;
         r.inboundBytes = inboundBytesOf(cur);
         return value;
     })();
@@ -1835,12 +1938,35 @@ async function parsedBodyOnce(init: RequestInit | undefined): Promise<unknown> {
     return promise;
 }
 
-/** #5792: one concise diagnostic line per request into the shared bili.log
- * (same file the proxy's `request:` lines land in) so the host-side gap can be
- * split into bili's parse cost vs the DSH buildRequest residual. Skipped when no
- * hook parsed this request (tools not ready) — nothing to report. */
-function emitHostParseDiagnostic(init: RequestInit | undefined): void {
+// Keep the #5792 single append, including for large zero-parse bypasses.
+// toGate includes toPlan + plan + planToGate when the optional hook fired.
+// beforeSend = handoff + recall + fork + inc + env + warm (inclusive wall ms).
+// parse is nested in the first consumer; prepare/attach/encode are within env,
+// replay within attach. Missing stages are not measured zeros.
+function emitHostParseDiagnostic(init: RequestInit | undefined, start: number): void {
     if (init === undefined) return;
+    const t = hostTimings.get(init);
+    if (t) {
+        const end = performance.now();
+        hostTimings.delete(init);
+        const scope = dispatchScope.getStore();
+        if (scope) {
+            scope.hop = {};
+            try { traceHostHop(end, scope.hop); } catch { /* diagnostics only */ }
+        }
+        const ms = (n?: number) => n === undefined ? "-" : n.toFixed(1);
+        const span = (a?: number, b?: number) => a === undefined || b === undefined ? "-" : ms(b - a);
+        const stages = t.mode === "refs" ? "" :
+            ` recall=${span(start + (t.handoff ?? 0), t.recallEnd)} fork=${span(t.recallEnd, t.forkEnd)} inc=${span(t.forkEnd, t.incEnd)}` +
+            ` env=${span(t.incEnd, t.envEnd)} warm=${span(t.envEnd, end)} prepare=${ms(t.prepare)} attach=${ms(t.attach)}` +
+            ` replay=${ms(t.replay)} encode=${ms(t.encode)}`;
+        logHostEvent("info", "[dsh-client]",
+            `bili-native-dsh: host-json-parse=${ms(t.parse)}ms consumers=${t.consumers} inbound=${t.bytes ?? "-"}B (#5792)` +
+            ` host-front-ms ids=${ms(t.ids)} toGate=${ms(t.toGate)} gateWait=${span(t.gateAt, start)} beforeSend=${span(start, end)}` +
+            ` toPlan=${ms(t.toPlan)} plan=${ms(t.plan)} planToGate=${ms(t.planToGate)} handoff=${ms(t.handoff)}` +
+            `${stages} mode=${t.mode ?? "-"} msgs=${t.msgs ?? "-"} outChars=${typeof init.body === "string" ? init.body.length : "-"}`);
+        return;
+    }
     const rec = bodyParseMemo.get(init);
     if (rec === undefined || rec.consumers === 0) return;
     logHostEvent("info", "[dsh-client]",
@@ -2337,12 +2463,21 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (!isRouted && !isModelApiUrl(candidateUrl)) return undefined;
         // Direct self-origin requests without /bili/ bypass beforeSend — never slice them.
         if (!isRouted && sameLoopbackOrigin(candidateUrl, liveOrigin)) return undefined;
-        return responsesInc.planBeforeStringify({
+        // Optional patched adapter seam. Only time the actual Phase B plan,
+        // not a second prefix walk or serialization for telemetry.
+        const scope = dispatchScope.getStore();
+        const planStart = performance.now();
+        const sliced = responsesInc.planBeforeStringify({
             sid: attr.sid,
             urlKey: normalizeUpstreamUrlKey(candidateUrl),
             params: hookCtx.params,
             canRun: true,
         });
+        if (scope && !scope.gateSeen) {
+            scope.planStart = planStart;
+            scope.planEnd = performance.now();
+        }
+        return sliced;
     };
     {
         const g = globalThis as Record<PropertyKey, unknown>;
@@ -2452,21 +2587,22 @@ export async function apply(ctx: PluginContext): Promise<void> {
             onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown }, next: () => AsyncIterable<unknown>) => {
                 const sid = typeof options?.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : undefined;
                 if (sid === undefined) return next();
-                // #4491: capture the host message ids riding the same options
-                // — undefined (all-or-nothing) when any message lacks a usable
-                // id, so sidecar shapes degrade to id-less turns.
                 // #6880: capture the dispatch's declared purpose the same way
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose };
+                const captureStart = performance.now();
+                const messages = options?.messages;
+                const ids = captureHostIds(messages);
+                const scope: LlmDispatchScope = { sid, msgIdCandidates: ids?.candidates, messages, purpose, captureStart, capturedAt: 0 };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
                 // elements without poisoning the rest. A failed resolution
                 // (no usable message list at all) CLEARS like every other
                 // adapter — never ride a stale one.
-                pfChannel.pfCaptureIds(sid, pfSlotIdsOf(options?.messages));
+                pfChannel.pfCaptureIds(sid, ids?.slots);
+                scope.capturedAt = performance.now();
                 // next() may start the adapter's fetch eagerly (inside this
                 // call), and lazy continuations resume on each advance —
                 // runLlmDispatch covers the former, wrapScopedIterable the
@@ -2783,6 +2919,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         return refuse(url, attr, body);
     };
     state.takeoverGate = (url, body, init) => {
+        markHostGate(init, body?.bytes);
         // #1295: an operator-declared endpoint is explicitly "this URL IS my
         // model API" — declaration outranks heuristic attribution (a provider
         // plugin's LLM call may run outside dsh's ALS initiator scope). The
@@ -3062,6 +3199,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
 
     state.beforeSend = async (url, init) => {
+        const timing = init && hostTimings.get(init);
+        const start = timing ? performance.now() : 0;
         // Synchronous Phase B handoff runs FIRST — before any async hook that
         // could throw or lose ALS attribution — so a pre-sliced Phase B delta
         // ALWAYS gets its x-bili-resp-inc-* headers atomically OR is restored
@@ -3080,8 +3219,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 init,
                 canStampDelta: canStampPhaseB,
             });
+            if (timing) timing.handoff = performance.now() - start;
             if (outcome === "stamped") {
-                emitHostParseDiagnostic(init);
+                if (timing) timing.mode = "refs";
+                emitHostParseDiagnostic(init, start);
                 return;
             }
         }
@@ -3091,11 +3232,15 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // happens to end with the newest message today, but learning must not
         // rest on that shape).
         await maybeRecallBeforeSend(ctx, url, init);
+        if (timing) timing.recallEnd = performance.now();
         await maybeForkAdoptBeforeSend(ctx, init);
+        if (timing) timing.forkEnd = performance.now();
         maybeResponsesIncrementalBeforeSend(ctx, url, init);
         await maybeIncrementalNative(url, init);
-        await maybeStampEnvelopeMsgIds(ctx, url, init);
-        emitHostParseDiagnostic(init);
+        if (timing) timing.incEnd = performance.now();
+        await maybeStampEnvelopeMsgIds(ctx, url, init, timing);
+        if (timing) timing.envEnd = performance.now();
+        emitHostParseDiagnostic(init, start);
     };
     // #3304: the dsh swap stamps the turn id atomically with the body, so the
     // strict shared guard applies — mutated + unrestorable ⇒ refuse locally.
@@ -3225,8 +3370,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // drop/reshape entries). Equal count ⇒ same order (the host renders
         // its session messages in order); anything else omits the field —
         // degrade over mis-pair, never pin a wrong id.
-        const scopedIds = dispatchScope.getStore()?.msgIds;
-        const msgIds = scopedIds !== undefined && scopedIds.length === (parsed.messages as unknown[]).length ? scopedIds : undefined;
+        const ids = dispatchScope.getStore()?.msgIdCandidates;
+        const msgIds = ids?.length === (parsed.messages as unknown[]).length ? uniqueHostMsgIds(ids) : undefined;
         const plan = planIncrementalTurn({
             cacheControlRetouch: incrementalCacheRetouchEnabled(base),
             conversationId: sid,
@@ -3314,7 +3459,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // strips the field before forwarding and gates the pin on pluginMode +
     // the pluginLaneServerHistory rollout (prepare-openai/anthropic).
     let envelopeStampedFor: string | undefined; // one log line per session
-    async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined): Promise<void> {
+    async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined, timing?: HostTiming): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
         if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
@@ -3336,7 +3481,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (!hostMessagesCanHaveEnvelopeIds(hostMessages)) return;
         const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
         if (parsed === undefined) return;
-        const coreAligned = resolveEnvelopeMsgIds(parsed, hostMessages);
+        const prepareStart = timing ? performance.now() : 0;
+        const fmt = detectWireFormat(parsed);
+        const coreAligned = resolveEnvelopeMsgIds(parsed, hostMessages, fmt);
+        if (timing) timing.prepare = performance.now() - prepareStart;
         if (coreAligned === undefined) return;
         // #7064 §8: steady-state suppression — the pf tail-ids channel
         // (captured at the pfCaptureIds site above, same chokepoint) carries
@@ -3350,7 +3498,6 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // themselves (two-form rule: the full form is always accepted), so
         // it rides there — suppression is a per-WIRE decision, not a
         // per-session one.
-        const fmt = detectWireFormat(parsed);
         // #8187 + 4-LANE (2026-12-04 owner ruling): new-Envelope attempt —
         // the shared SDK walks the SAME wire (all four: openai/anthropic/
         // google/responses) and decides create/append from the ledger ack
@@ -3366,13 +3513,21 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // instead of going quiet.
         if (fmt !== undefined) {
             const convKey = fmt === "google" ? "contents" : fmt === "responses" ? "input" : "messages";
+            const attachStart = timing ? performance.now() : 0;
             const env = dshEnvelope.attach(
                 parsed as Record<string, unknown>,
                 attr.sid,
                 () => zipWireEntries(parsed[convKey], coreAligned, fmt),
             );
+            const attachEnd = timing ? performance.now() : 0;
+            if (timing) timing.attach = attachEnd - attachStart;
             if (env !== undefined) {
                 init.body = JSON.stringify(env);
+                if (timing) {
+                    timing.encode = performance.now() - attachEnd;
+                    const cmd = (env.x_bili_env as { cmd?: unknown } | undefined)?.cmd;
+                    if (cmd === "create" || cmd === "append") timing.mode = cmd;
+                }
                 if (envelopeStampedFor !== attr.sid) {
                     envelopeStampedFor = attr.sid;
                     persistClientEvent(`dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`);
@@ -3392,7 +3547,12 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // dead for that session). The wire array length IS the space.
         const wireLen = Array.isArray(parsed.messages) ? (parsed.messages as unknown[]).length : coreAligned.length;
         if (fmt === "openai" && pfChannel.pfSuppressFullMsgIds(attr.sid, wireLen)) return;
+        const encodeStart = timing ? performance.now() : 0;
         init.body = spliceEnvelopeStringField(body, parsed, ENVELOPE_MSG_IDS_FIELD, coreAligned);
+        if (timing) {
+            timing.encode = performance.now() - encodeStart;
+            timing.mode = "legacy";
+        }
         if (envelopeStampedFor !== attr.sid) {
             envelopeStampedFor = attr.sid;
             persistClientEvent(`bili-native-dsh: msgid envelope stamped on full-resend for ${attr.sid} (${coreAligned.length} ids, ${fmt} wire) — pinned prefix live from turn one (#6525)`);

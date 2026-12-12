@@ -47,7 +47,7 @@ import { pickAdapter, runCompressLoop } from "../loop/index.js";
 import { ABSORB_INSTRUCTION_MARKER, containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
-import { pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
+import { DshResponsesStreamTiming, pluginAgentHeader, pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
 import { extractWsOversizeError } from "../responses-ws.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
 import { reasoningGuardEngages, runReasoningGuard } from "../reasoning-guard.js";
@@ -1335,12 +1335,21 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             return;
         }
     }
+    // Only measure a live, single-attempt DSH plugin stream. A non-2xx
+    // response can be replaced by a compatibility/refold resend below.
+    const timeDsh = opts.log && prepared?.pluginMode && prepared.stream && prepared.protocol === "responses" && !prepared.sidePassthrough &&
+        (pluginAgentHeader(req.headers) ?? prepared.session.metadata.pluginAgent) === "dsh";
+    let streamTiming: DshResponsesStreamTiming | undefined;
     let upstreamResult: Awaited<ReturnType<typeof fetchWithTimeout>>;
     try {
         const lane = prepared?.sidePassthrough ? "side" : prepared ? "main" : "passthrough";
-        const fetchPromise = fetchWithCodexCatalogCache(signal => fetchWithTransportRetry(upstreamUrl, init, undefined, signal, (info) => {
-            log("warn", `[${prepared?.session.id ?? "unknown"}] [acp-proxy] upstream ${info.detail}; retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})`);
-        }), upstreamUrl, init, clientAbort.signal, log);
+        const fetchPromise = fetchWithCodexCatalogCache(signal => {
+            if (timeDsh) streamTiming = new DshResponsesStreamTiming(log);
+            return fetchWithTransportRetry(upstreamUrl, init, undefined, signal, (info) => {
+                streamTiming = undefined; // transport retry includes backoff
+                log("warn", `[${prepared?.session.id ?? "unknown"}] [acp-proxy] upstream ${info.detail}; retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})`);
+            });
+        }, upstreamUrl, init, clientAbort.signal, log);
         // Overlap the synchronous #3397 SQLite durability ingest with the
         // upstream LLM's prefill RTT instead of blocking `forward POST` before
         // the request hits the wire. The brief 250ms head-start lets TCP/TLS +
@@ -1349,23 +1358,33 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // BEFORE any response header or byte is written to the client.
         let durabilityTimer: ReturnType<typeof setTimeout> | undefined;
         const deferredCommit = prepared?.deferredDurabilityCommit;
+        const delayMs = 250;
+        const commit = (run: () => void, timerDue?: number) => {
+            const timing = streamTiming;
+            const start = timing?.elapsed();
+            run();
+            if (start !== undefined) timing?.commit(start, timerDue);
+        };
         if (deferredCommit !== undefined) {
+            const due = streamTiming ? streamTiming.elapsed() + delayMs : undefined;
             durabilityTimer = setTimeout(() => {
                 durabilityTimer = undefined;
-                deferredCommit();
-            }, 250);
+                commit(deferredCommit, due);
+            }, delayMs);
             durabilityTimer.unref?.();
         }
         const firstByteTimer = armFirstByteWatchdog({ url: upstreamUrl, method: req.method ?? "UNKNOWN", lane, sessionId: prepared?.session.id ?? "passthrough", log, signal: clientAbort.signal });
         try {
             upstreamResult = await fetchPromise;
+            if (upstreamResult.response.ok) streamTiming?.headers();
+            else streamTiming = undefined;
         } finally {
             clearTimeout(firstByteTimer);
             if (durabilityTimer !== undefined) {
                 clearTimeout(durabilityTimer);
                 durabilityTimer = undefined;
             }
-            deferredCommit?.();
+            if (deferredCommit !== undefined) commit(deferredCommit);
         }
         if (!(isCodexCatalogRequest(upstreamUrl, init) && upstreamResult.response.headers.get("x-bili-model-catalog") === "offline-cache")) {
             recordUpstreamConnection(upstreamUrl, proxyUrl);
@@ -2268,6 +2287,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // #1295: the JSONL wire has no fake-completion shape to detect —
             // its finish event IS the terminal frame.
             if (prepared.stream && !prepared.commandcode && maxFakeCompletionRetries() > 0) {
+                streamTiming = undefined; // buffered replay is not live upstream timing
                 // #1900: retry from wireBody — the exact bytes this request's main
                 // attempt shipped (post wireTransform and any same-request re-send),
                 // never the raw client body: upstream may have rejected those raw
@@ -2355,6 +2375,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         reply,
                         hostOwnsTruncationRecovery,
                         degenerateRetryCfg?.maxAttempts,
+                        streamTiming,
                     );
                 } else {
                     // #732/#821: the plugin pipe re-issues the agent's own body
