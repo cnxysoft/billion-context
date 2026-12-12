@@ -1263,7 +1263,7 @@ type GateAttribution =
 // host runtime gaps that reroute the ambient context.
 // #4491: the same options also carry the host session message ids
 // (`options.messages[].id` — dsh stamps a stable UUID on every message),
-// so the scope payload grew from a bare sid into { sid, msgIds } and the
+// so the scope payload grew from a bare sid to carry id candidates and the
 // incremental conversion can pin the turn's messages to the host's own
 // identity (server-side canonical rows keyed by msgIds instead of
 // content-derived hashes). All-or-nothing per dispatch: a sidecar whose
@@ -1277,7 +1277,7 @@ interface LlmDispatchScope {
     gateSeen?: boolean;
     hop?: object;
     sid: string;
-    msgIds: string[] | undefined;
+    msgIdCandidates: string[] | undefined;
     // #6525: the raw host message list (pi-ai shape: {id, role, content,
     // toolCallId}) — the full-resend envelope stamps biliMsgIds from these
     // by lockstep fingerprint walk, not from the id array alone (pairing
@@ -1297,48 +1297,31 @@ let noticedScopedAttribution = false;
 // first routed request instead.
 let compactionCoverageNoted = false;
 
-/** #4491: extract the host message ids from llm/stream `options.messages`,
- *  all-or-nothing. Mirrors validateMsgIds in src/msgid-pin.ts (the 400-class
- *  conditions — bad entry, reserved prefix, control/space, duplicate) so a
- *  hostile/odd host id can never hard-fail the turn; the host-side helper
- *  must not import server modules (same discipline as the marker-header
- *  twin in incremental-client.ts), so the constants are duplicated — keep
- *  them in sync. The COUNT check is deliberately absent: alignment against
- *  the actually-sent wire messages happens at send time (maybeIncrementalNative).
- */
-function hostMsgIdsOf(messages: unknown): string[] | undefined {
+/** #4491/#5418: one dispatch snapshot for both lanes. Keep validity
+ *  separate from the slot value: a literal "?" is a valid host id.
+ *  Mirror validateMsgIds (host bundles cannot import server modules). */
+function captureHostIds(messages: unknown): { slots: string[]; candidates?: string[] } | undefined {
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
-    const ids: string[] = [];
-    const seen = new Set<string>();
-    for (const m of messages) {
-        if (m === null || typeof m !== "object") return undefined;
-        const id = (m as { id?: unknown }).id;
-        if (typeof id !== "string" || id.length === 0 || id.length > 512) return undefined;
-        if (id.startsWith("acp_summary_")) return undefined; // kernel anchor namespace
-        if (/[\s\p{C}]/u.test(id)) return undefined;
-        if (seen.has(id)) return undefined;
-        seen.add(id);
-        ids.push(id);
+    const slots = new Array<string>(messages.length);
+    const badChars = /[\s\p{C}]/u;
+    let complete = true;
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        const id = m === null || typeof m !== "object" ? undefined : (m as { id?: unknown }).id;
+        if (typeof id !== "string" || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || badChars.test(id)) {
+            complete = false;
+            slots[i] = pfChannel.PF_SLOT_UNKNOWN;
+        } else {
+            slots[i] = id;
+        }
     }
-    return ids;
+    return { slots, candidates: complete ? slots : undefined };
 }
 
-/** #5418 v3 watermark-capture variant of hostMsgIdsOf: per-slot instead of
- *  all-or-nothing. Hosts compress/rewrite histories, so one id-less element
- *  (native-compaction summary, persona sidecar) must NOT poison its
- *  neighbours' ids — unknown slots ride the "?" placeholder and stay in
- *  position (order is the binding carrier, #11). */
-function pfSlotIdsOf(messages: unknown): string[] | undefined {
-    if (!Array.isArray(messages) || messages.length === 0) return undefined;
-    const out: string[] = [];
-    for (const m of messages) {
-        let id: unknown = m === null || typeof m !== "object" ? undefined : (m as { id?: unknown }).id;
-        if (typeof id !== "string" || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || /[\s\p{C}]/u.test(id)) {
-            id = undefined;
-        }
-        out.push(typeof id === "string" ? id : pfChannel.PF_SLOT_UNKNOWN);
-    }
-    return out;
+// Only the Anthropic incremental lane consumes the strict list. Never
+// deduplicate the PF slots here: pfCaptureIds screens its own bounded tail.
+function uniqueHostMsgIds(ids: string[] | undefined): string[] | undefined {
+    return ids && new Set(ids).size === ids.length ? ids : undefined;
 }
 
 /** #5614: a model operation must begin OUTSIDE any earlier transport fetch's
@@ -1362,17 +1345,22 @@ function runLlmDispatch<R>(scope: LlmDispatchScope, operation: () => R): R {
  *      un-normalized `tool` fell into the text branch and mismatched.
  *  Normalize ONLY for fingerprinting: the envelope ids come from `mm.id` and
  *  the wire-side pairing is unchanged, so this cannot cause a mis-pin. */
-function dshFpRole(role: unknown): unknown {
-    return role === "tool" ? "toolResult" : role;
-}
-function dshFpContent(content: unknown): unknown {
-    if (!Array.isArray(content)) return content;
-    return content.map((b) => {
-        if (b === null || typeof b !== "object") return b;
-        const o = b as Record<string, unknown>;
-        if (o.type === "tool-call") return { type: "toolCall", id: o.id, name: o.name };
-        return b;
-    });
+function dshFpMessage(m: Record<string, unknown>): Record<string, unknown> {
+    const role = m.role === "tool" ? "toolResult" : m.role;
+    const content = m.content;
+    let normalized: unknown[] | undefined;
+    // branchCandidates only inspects block types for assistants. Copy on
+    // the first actual rewrite; never change the host's blocks or history.
+    if (role === "assistant" && Array.isArray(content)) {
+        for (let i = 0; i < content.length; i++) {
+            const b = content[i];
+            if (b === null || typeof b !== "object" || b.type !== "tool-call") continue;
+            normalized ??= content.slice();
+            normalized[i] = { type: "toolCall", id: b.id, name: b.name };
+        }
+    }
+    if (!normalized && role === m.role && !Array.isArray(m)) return m;
+    return { role, content: normalized ?? content, toolCallId: m.toolCallId };
 }
 
 /** #6525 fast pre-check BEFORE parsedBodyOnce(init): returns false ONLY when
@@ -1389,7 +1377,8 @@ function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boole
         const mm = m as Record<string, unknown>;
         const role = mm.role;
         if (role === "system" || role === "developer") continue;
-        const hasId = typeof mm.id === "string" && mm.id.length > 0;
+        const id = mm.id;
+        const hasId = typeof id === "string" && id.length > 0;
         if (role === "tool" || role === "toolResult") {
             if (!hasId) return false;
             if (typeof mm.toolCallId !== "string" || mm.toolCallId.length === 0) return false;
@@ -1409,7 +1398,8 @@ function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boole
             const c = mm.content;
             if (c == null) continue;
             if (typeof c === "string" && c.length === 0) continue;
-            if (Array.isArray(c)) {
+            // With an id, even a degenerate entry is a possible candidate.
+            if (!hasId && Array.isArray(c)) {
                 const hasContentOrCall = c.some(
                     (b) =>
                         b !== null &&
@@ -1425,7 +1415,6 @@ function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boole
                     // openai skips it ("skip"); anthropic/responses keep it
                     // only when thinking/signature exists. Do not false-bail
                     // here — just track whether any usable candidate exists.
-                    if (hasId) sawAnyCandidate = true;
                     continue;
                 }
             }
@@ -1452,8 +1441,7 @@ export const _hostMessagesCanHaveEnvelopeIdsForTest = hostMessagesCanHaveEnvelop
  *  the pin — per-core when every element is 1:1, wire-groups with derived
  *  sibling ids when split.
  */
-function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: unknown): string[] | undefined {
-    const fmt = detectWireFormat(parsed);
+function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: unknown, fmt = detectWireFormat(parsed)): string[] | undefined {
     if (fmt !== "openai" && fmt !== "anthropic" && fmt !== "responses") return undefined; // google stays content-derived (#6525 v1)
     const wire = fmt === "responses" ? parsed.input : parsed.messages;
     if (!Array.isArray(wire)) return undefined;
@@ -1465,13 +1453,15 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
     // entries are EXCLUDED: they ride the hoisted/folded leading system (the
     // bili-ps-N slots on the openai wire; the separate `system` field on
     // anthropic), which never aligns 1:1 to a non-leading wire element.
-    const entries: Array<Record<string, unknown>> = [];
+    const entries = new Array<Record<string, unknown>>(hostMessages.length);
+    let count = 0;
     for (const m of hostMessages) {
         if (m === null || typeof m !== "object") return;
         const mm = m as Record<string, unknown>;
         if (mm.role === "system" || mm.role === "developer") continue;
-        entries.push({ type: "message", id: mm.id, message: { role: dshFpRole(mm.role), content: dshFpContent(mm.content), toolCallId: mm.toolCallId } });
+        entries[count++] = { type: "message", id: mm.id, message: dshFpMessage(mm) };
     }
+    entries.length = count;
     const wireAligned = fmt === "anthropic"
         ? laneMsgIdsForWire(wire, entries)
         : fmt === "responses"
@@ -1514,7 +1504,7 @@ function spliceEnvelopeStringField(
 /** #6525: the full-resend envelope's body field name, DUPLICATED from
  *  src/msgid-pin.ts MSG_IDS_BODY_FIELD — host code is injected into a foreign
  *  runtime and must not import server modules (same structural mirroring as
- *  hostMsgIdsOf's reject class). Kept at module level so
+ *  the reject classes in captureHostIds). Kept at module level so
  *  tests/msgid-rule-parity.test.ts can mechanically assert the two never
  *  drift (review n2). */
 export const ENVELOPE_MSG_IDS_FIELD = "biliMsgIds";
@@ -1525,8 +1515,8 @@ export const _envelopeMsgIdsForTest = resolveEnvelopeMsgIds;
 
 /** Test-only accessors (#5826 review): pins tests/msgid-rule-parity.test.ts
  *  drives these collectors directly against the shared reject-class set. */
-export const _hostMsgIdsOfForTest = hostMsgIdsOf;
-export const _pfSlotIdsOfForTest = pfSlotIdsOf;
+export const _hostMsgIdsOfForTest = (messages: unknown) => uniqueHostMsgIds(captureHostIds(messages)?.candidates);
+export const _pfSlotIdsOfForTest = (messages: unknown) => captureHostIds(messages)?.slots;
 
 /** Re-enter the dispatch scope on every iterator advance: generator bodies
  *  resume in the consumer's dynamic context, so each `next()` must run the
@@ -1843,6 +1833,8 @@ function traceHostHop(end: number, token: object): void {
     const sent = channel("undici:request:bodySent");
     let request: WeakRef<object> | undefined;
     let start = 0;
+    // Suspend can move wall time independently of the monotonic clock.
+    let createAtMs = 0;
     const onCreate = (event: unknown) => {
         try {
             if (request || dispatchScope.getStore()?.hop !== token) return;
@@ -1850,6 +1842,7 @@ function traceHostHop(end: number, token: object): void {
             if (r?.method !== "POST" || !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(r.origin)) return;
             if (!r.path.startsWith("/bili/") && !/^\/(?:v1\/)?responses(?:\?|$)/.test(r.path)) return;
             start = performance.now();
+            createAtMs = Date.now();
             request = new WeakRef(r);
         } catch { /* unknown transport shape */ }
     };
@@ -1858,10 +1851,11 @@ function traceHostHop(end: number, token: object): void {
             const r = request?.deref();
             if (!r || (event as { request?: object })?.request !== r) return;
             const finish = performance.now();
+            const sentAtMs = Date.now();
             stop();
             setImmediate(() => {
-                logHostEvent("info", "[dsh-client]", `host-hop-ms createAtMs=${Math.round(performance.timeOrigin + start)}` +
-                    ` sentAtMs=${Math.round(performance.timeOrigin + finish)} toCreate=${(start - end).toFixed(1)}` +
+                logHostEvent("info", "[dsh-client]", `host-hop-ms createAtMs=${createAtMs}` +
+                    ` sentAtMs=${sentAtMs} toCreate=${(start - end).toFixed(1)}` +
                     ` createToSent=${(finish - start).toFixed(1)} nextTick=${(performance.now() - finish).toFixed(1)}`);
             }).unref();
         } catch { /* observers must never throw into the client */ }
@@ -2593,22 +2587,21 @@ export async function apply(ctx: PluginContext): Promise<void> {
             onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown }, next: () => AsyncIterable<unknown>) => {
                 const sid = typeof options?.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : undefined;
                 if (sid === undefined) return next();
-                // #4491: capture the host message ids riding the same options
-                // — undefined (all-or-nothing) when any message lacks a usable
-                // id, so sidecar shapes degrade to id-less turns.
                 // #6880: capture the dispatch's declared purpose the same way
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
                 const captureStart = performance.now();
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose, captureStart, capturedAt: 0 };
+                const messages = options?.messages;
+                const ids = captureHostIds(messages);
+                const scope: LlmDispatchScope = { sid, msgIdCandidates: ids?.candidates, messages, purpose, captureStart, capturedAt: 0 };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
                 // elements without poisoning the rest. A failed resolution
                 // (no usable message list at all) CLEARS like every other
                 // adapter — never ride a stale one.
-                pfChannel.pfCaptureIds(sid, pfSlotIdsOf(options?.messages));
+                pfChannel.pfCaptureIds(sid, ids?.slots);
                 scope.capturedAt = performance.now();
                 // next() may start the adapter's fetch eagerly (inside this
                 // call), and lazy continuations resume on each advance —
@@ -3377,8 +3370,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // drop/reshape entries). Equal count ⇒ same order (the host renders
         // its session messages in order); anything else omits the field —
         // degrade over mis-pair, never pin a wrong id.
-        const scopedIds = dispatchScope.getStore()?.msgIds;
-        const msgIds = scopedIds !== undefined && scopedIds.length === (parsed.messages as unknown[]).length ? scopedIds : undefined;
+        const ids = dispatchScope.getStore()?.msgIdCandidates;
+        const msgIds = ids?.length === (parsed.messages as unknown[]).length ? uniqueHostMsgIds(ids) : undefined;
         const plan = planIncrementalTurn({
             cacheControlRetouch: incrementalCacheRetouchEnabled(base),
             conversationId: sid,
@@ -3489,7 +3482,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
         if (parsed === undefined) return;
         const prepareStart = timing ? performance.now() : 0;
-        const coreAligned = resolveEnvelopeMsgIds(parsed, hostMessages);
+        const fmt = detectWireFormat(parsed);
+        const coreAligned = resolveEnvelopeMsgIds(parsed, hostMessages, fmt);
         if (timing) timing.prepare = performance.now() - prepareStart;
         if (coreAligned === undefined) return;
         // #7064 §8: steady-state suppression — the pf tail-ids channel
@@ -3504,7 +3498,6 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // themselves (two-form rule: the full form is always accepted), so
         // it rides there — suppression is a per-WIRE decision, not a
         // per-session one.
-        const fmt = detectWireFormat(parsed);
         // #8187 + 4-LANE (2026-12-04 owner ruling): new-Envelope attempt —
         // the shared SDK walks the SAME wire (all four: openai/anthropic/
         // google/responses) and decides create/append from the ledger ack

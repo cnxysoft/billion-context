@@ -319,6 +319,9 @@ const MAX_REBASE_LOOKUP_PER_PASS = 4096;
 const REBASE_LOOKUP_CHUNK_SIZE = 512;
 const MAX_REBASE_LOOKUP_BYTES = 32 * 1024 * 1024;
 const MAX_REBASE_MEMO = 8192;
+// Compact image rows often have neither character. Fall back to the full
+// marker scan if a future marker no longer implies one of them.
+const carrierNeedsSpaceOrTag = dshCarrierRawMarkers.every(m => m.includes(" ") || m.includes("\x3c"));
 
 /** #5142: bound the memo maps to insertion-recency order (oldest evicted). */
 function pruneRebaseMemo(memo: Record<string, number>): Record<string, number> {
@@ -810,6 +813,7 @@ export function wordBagDigest(text: string): number {
  *  ids against 1.3k inbound messages) held the event loop past the 300 s
  *  watchdog. Buckets keep candidate order, so a scan of the bucket finds the
  *  same first match a scan of every candidate would. */
+const MAX_MEMO_TEXT = 16_384;
 const WORD_BAG_MEMO_MAX = 4096;
 const wordBagMemo = new Map<string, { text: string; wh: number }>();
 const POS_FP_MEMO_MAX = 4096;
@@ -840,7 +844,7 @@ function cachedPositionalFingerprint(m: CoreMessage): string {
         }
     }
     const fp = positionalFingerprint(m);
-    if (id !== undefined && text.length <= 16_384) {
+    if (id !== undefined && text.length <= MAX_MEMO_TEXT) {
         if (posFpMemo.size >= POS_FP_MEMO_MAX) {
             const oldest = oldestPosFp.next().value;
             if (oldest !== undefined) posFpMemo.delete(oldest);
@@ -854,7 +858,25 @@ function cachedPositionalFingerprint(m: CoreMessage): string {
 // for every previously checked id on every bounded recovery pass.
 const checkedNonRebaseBySession = new WeakMap<Session, Map<string, Set<string>>>();
 
-function candidateWordEvidence<C extends { message: CoreMessage }>(candidates: readonly C[]) {
+// Displaced tools force Pass 0 to revisit a head much larger than the FIFO.
+// Responses reuses core objects across appends. Cache only pure digests, not
+// matches: even the same object must still have every digest input verbatim.
+type DriftDigests = Pick<CoreMessage, "id" | "role" | "contentType" | "toolName" | "toolCallId" | "text"> & {
+    fp?: string; norm?: string; twin?: string; wh?: number;
+};
+const driftDigests = new WeakMap<CoreMessage, DriftDigests>();
+
+function digestsFor(m: CoreMessage): DriftDigests {
+    const { id, role, contentType, toolName, toolCallId, text } = m;
+    const hit = driftDigests.get(m);
+    if (hit !== undefined && hit.id === id && hit.role === role && hit.contentType === contentType
+        && hit.toolName === toolName && hit.toolCallId === toolCallId && hit.text === text) return hit;
+    const entry = { id, role, contentType, toolName, toolCallId, text };
+    if ((text?.length ?? 0) <= MAX_MEMO_TEXT) driftDigests.set(m, entry);
+    return entry;
+}
+
+function candidateWordEvidence<C extends { message: CoreMessage }>(candidates: readonly C[], reuseDigests: boolean) {
     const canon = new WeakMap<CoreMessage, string>();
     const bags = new WeakMap<CoreMessage, number>();
     const sketches = new WeakMap<CoreMessage, string>();
@@ -864,6 +886,9 @@ function candidateWordEvidence<C extends { message: CoreMessage }>(candidates: r
         return text;
     };
     const wordBag = (m: CoreMessage): number => {
+        if (reuseDigests && (m.text?.length ?? 0) <= MAX_MEMO_TEXT) {
+            return digestsFor(m).wh ??= wordBagDigest(canonicalOf(m));
+        }
         let wh = bags.get(m);
         if (wh !== undefined) return wh;
         const id = m.id;
@@ -877,7 +902,7 @@ function candidateWordEvidence<C extends { message: CoreMessage }>(candidates: r
         }
         wh = wordBagDigest(canonicalOf(m));
         bags.set(m, wh);
-        if (id !== undefined && raw.length <= 16_384) {
+        if (id !== undefined && raw.length <= MAX_MEMO_TEXT) {
             if (wordBagMemo.size >= WORD_BAG_MEMO_MAX) {
                 const oldest = oldestWordBag.next().value;
                 if (oldest !== undefined) wordBagMemo.delete(oldest);
@@ -1247,7 +1272,10 @@ export function planReconciliation(
         candidates.push({ id, message, pos: i });
     }
     const claimedCandidates = new Set<string>();
-    const evidence = candidateWordEvidence(candidates);
+    const reuseDigests = sessionPlan === "write-back" && displaced.size > 0 && deferredHeadCanon > 0;
+    const evidence = candidateWordEvidence(candidates, reuseDigests);
+    const twinOf = (m: CoreMessage): string => reuseDigests
+        ? (digestsFor(m).twin ??= normalizedIdentityNoToolCallId(m)) : normalizedIdentityNoToolCallId(m);
 
     // Missing covered ids inside the churn region, in previous-pass order.
     const missingMiddle: string[] = [];
@@ -1275,7 +1303,8 @@ export function planReconciliation(
         for (let i = 0; i < newOrder.length; i++) {
             if (canon[i] === "") {
                 const m = byId.get(newOrder[i]!);
-                if (m !== undefined) canon[i] = cachedPositionalFingerprint(m);
+                if (m !== undefined) canon[i] = reuseDigests
+                    ? (digestsFor(m).fp ??= cachedPositionalFingerprint(m)) : cachedPositionalFingerprint(m);
             }
         }
     }
@@ -1406,6 +1435,14 @@ export function planReconciliation(
         }
     }
 
+    // A displaced lite anchor may have only a tool id. Don't index every
+    // candidate for a pass that has no remaining consumer of its lookup key.
+    const needsIndex = (eligible: (anchor: FoldAnchor) => boolean): boolean =>
+        candidates.length > 0 && missingMiddle.length > 0 && (!reuseDigests || missingMiddle.some(id => {
+            const anchor = anchors[id];
+            return !plan.claims.has(id) && anchor !== undefined && eligible(anchor);
+        }));
+
     // Pass 1.5 — tool-id twins (#2915, promoting #2396's detection-only
     // buckets to a claim pass — owner rule 2026-10-12: order/content first,
     // the id is a fast path, never a death sentence). A provider
@@ -1423,13 +1460,13 @@ export function planReconciliation(
     // persisted before #2396 lack `m` and skip this pass (backfilled while
     // present verbatim — see the seed loop; pre-#2396 residue otherwise, an
     // empty set in practice).
-    if (missingMiddle.length > 0 && candidates.length > 0) {
+    if (needsIndex(a => a.t !== undefined && a.m !== undefined)) {
         const twinBuckets = new Map<string, { k: number; ids: string[]; messages: CoreMessage[] }>();
         for (const cand of candidates) {
             if (claimedCandidates.has(cand.id)) continue;
             const t = cand.message.toolCallId;
             if (t === undefined || t === "") continue;
-            const nt = normalizedIdentityNoToolCallId(cand.message);
+            const nt = twinOf(cand.message);
             cand.noToolNorm = nt;
             const b = twinBuckets.get(nt);
             if (b === undefined) twinBuckets.set(nt, { k: 0, ids: [cand.id], messages: [cand.message] });
@@ -1464,11 +1501,12 @@ export function planReconciliation(
     // Historical losses can all be outside the retained order window. Only
     // missingMiddle consumes these buckets; the residual census below still
     // examines the whole missing set, including ids outside the window.
-    if (missingMiddle.length > 0) {
+    if (needsIndex(a => a.n !== undefined)) {
         const normGroups = new Map<string, { ids: string[]; anchors: FoldAnchor[] }>();
         for (const cand of candidates) {
             if (claimedCandidates.has(cand.id)) continue;
-            const norm = normalizedIdentity(cand.message);
+            const norm = reuseDigests ? (digestsFor(cand.message).norm ??= normalizedIdentity(cand.message))
+                : normalizedIdentity(cand.message);
             const g = normGroups.get(norm);
             if (g === undefined) normGroups.set(norm, { ids: [cand.id], anchors: [] });
             else g.ids.push(cand.id);
@@ -1499,7 +1537,7 @@ export function planReconciliation(
     // pair→merged (both member ids claim the one witness) and merged→pair
     // (one old id claims both new ids). Exact normalized equality of the
     // FULL turn — never fuzzy; ambiguous keys (duplicated turns) skip.
-    if (missingMiddle.length > 0 && candidates.length > 0) {
+    if (needsIndex(a => a.p !== undefined)) {
         const byPos = new Map<number, (typeof candidates)[number]>();
         for (const cand of candidates) byPos.set(cand.pos, cand);
         const singleTurnKeys = new Map<string, string[]>();
@@ -1594,7 +1632,7 @@ export function planReconciliation(
     // appended, against the anchor's normalized identity. User cores only:
     // tool results carry a toolCallId and pass 1 already re-anchors them
     // without a length guard.
-    if (missingMiddle.length > 0 && candidates.length > 0) {
+    if (needsIndex(a => a.t === undefined && a.n !== undefined)) {
         const stripVariants = new Map<string, string[]>();
         const appendVariants = new Map<string, string[]>();
         for (const cand of candidates) {
@@ -1942,7 +1980,7 @@ export function planReconciliation(
             if (claimedCandidates.has(cand.id)) continue;
             const t = cand.message.toolCallId;
             if (t === undefined || t === "") continue;
-            const nt = cand.noToolNorm ?? normalizedIdentityNoToolCallId(cand.message);
+            const nt = cand.noToolNorm ?? twinOf(cand.message);
             const bucket = noToolWitnesses.get(nt);
             if (bucket === undefined) noToolWitnesses.set(nt, [t]);
             else bucket.push(t);
@@ -2609,7 +2647,9 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                         || content.includes("\"imageBase64\":\"")
                         || content.includes("\"text\":\"[image]\"")
                         || content.includes("data:image/");
-                    const hasCarrierMarker = classifyCarrier !== undefined && dshCarrierRawMarkers.some((mk) => content.includes(mk));
+                    const hasCarrierMarker = classifyCarrier !== undefined
+                        && (!carrierNeedsSpaceOrTag || content.includes(" ") || content.includes("\x3c"))
+                        && dshCarrierRawMarkers.some((mk) => content.includes(mk));
                     if (hasCarrierMarker) {
                         let parsed: unknown;
                         try { parsed = JSON.parse(content); } catch { continue; }

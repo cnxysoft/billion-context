@@ -2190,8 +2190,10 @@ export class UnifiedStore {
                 // the boot watermark reset still re-establishes delta trust).
                 if (opts?.completeLog === true && !this.hasLaneExt(s.sessionId)) {
                     const incomingIds = new Set<string>();
-                    for (const m of messages) {
-                        incomingIds.add(`${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`);
+                    if (!full.presentedSeqs) {
+                        for (const m of messages) {
+                            incomingIds.add(`${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`);
+                        }
                     }
                     const staleRows = fullExistingRows ?? (this.db
                         .prepare("SELECT seq, msg_id, identity, retired_at FROM messages WHERE session_id = ?")
@@ -2201,7 +2203,7 @@ export class UnifiedStore {
                     let selectMedia: ReturnType<SqliteDatabase["prepare"]> | undefined;
                     let deleteMedia: ReturnType<SqliteDatabase["prepare"]> | undefined;
                     for (const row of staleRows) {
-                        if (incomingIds.has(`${row.msg_id}\u0000${row.identity}`)) {
+                        if (full.presentedSeqs?.has(row.seq) ?? incomingIds.has(`${row.msg_id}\u0000${row.identity}`)) {
                             // #4390 rewind-redo: the identity came back —
                             // reactivate the tombstone at its original seq.
                             if (row.retired_at !== null) {
@@ -2383,14 +2385,39 @@ export class UnifiedStore {
                       AND m.msg_id = json_extract(j.value, '$[1]') AND m.content_hash = json_extract(j.value, '$[2]')
                       AND c.hash = m.content_hash AND typeof(c.refcount) = 'integer' AND c.refcount BETWEEN 1 AND 2147483647
                 `) : undefined;
+                // Long cold replays are mostly ordered. Read a bounded seq range instead of
+                // parsing nested JSON and doing a PK seek per row. Still prove the full triple
+                // and live CAS refcount in this transaction; gaps fall back to point probes.
+                const rangeProof = batchProof && fullExistingRows?.length
+                    ? this.db.prepare(`SELECT m.seq, m.msg_id, m.content_hash
+                        FROM messages m CROSS JOIN content c ON c.hash = m.content_hash
+                        WHERE m.session_id = ? AND m.seq BETWEEN ? AND ?
+                          AND instr(m.msg_id, char(0)) = 0 AND instr(m.content_hash, char(0)) = 0
+                          AND typeof(c.refcount) = 'integer' AND c.refcount BETWEEN 1 AND 2147483647`)
+                    : undefined;
                 let provenOffsets: Set<number> | undefined;
                 let insertMedia: ReturnType<SqliteDatabase["prepare"]> | undefined;
                 for (let i = 0; i < messages.length; i++) {
                     const offset = i % REPLAY_PROOF_BATCH;
                     if (batchProof && offset === 0) {
-                        const keys = messages.slice(i, i + REPLAY_PROOF_BATCH).map(m => [m.seq, m.msgId, m.contentHash]);
-                        const matches = batchProof.all(JSON.stringify(keys), s.sessionId) as { offset: number }[];
-                        provenOffsets = new Set(matches.map(row => row.offset));
+                        const page = messages.slice(i, i + REPLAY_PROOF_BATCH);
+                        const base = page[0]!.seq;
+                        if (rangeProof && page.every((m, j) => Number.isSafeInteger(m.seq) && m.seq === base + j)) {
+                            const matches = rangeProof.all(s.sessionId, base, base + page.length - 1) as
+                                { seq: number; msg_id: string; content_hash: string }[];
+                            provenOffsets = new Set();
+                            for (const row of matches) {
+                                const j = row.seq - base;
+                                const m = page[j];
+                                if (m && m.seq === row.seq && m.msgId === row.msg_id && m.contentHash === row.content_hash) {
+                                    provenOffsets.add(j);
+                                }
+                            }
+                        } else {
+                            const keys = page.map(m => [m.seq, m.msgId, m.contentHash]);
+                            const matches = batchProof.all(JSON.stringify(keys), s.sessionId) as { offset: number }[];
+                            provenOffsets = new Set(matches.map(row => row.offset));
+                        }
                     }
                     const m = messages[i]!;
                     if (m.contentHash === undefined || (!provenOffsets?.has(offset) && !existingMessage?.get(s.sessionId, m.seq, m.msgId, m.contentHash))) {
@@ -4057,6 +4084,7 @@ export class UnifiedStore {
     ): {
         messages: MessageRow[];
         watermark: number | null;
+        presentedSeqs?: Set<number>;
         existingRows?: { seq: number; msg_id: string; identity: string; retired_at: number | null }[];
     } {
         const s = input.session;
@@ -4079,9 +4107,9 @@ export class UnifiedStore {
                 `${select} INDEXED BY idx_messages_msg_id WHERE session_id = ? AND msg_id IN (${messageIds.map(() => "?").join(", ")}) ORDER BY seq`,
             ).all(s.sessionId, ...messageIds)
         ) as { seq: number; msg_id: string; identity: string; content_hash: string; retired_at: number | null; ref: string | null }[];
-        const seqByIdentity = new Map<string, number>();
-        const hashBySeq = new Map<number, string>();
-        const storedRefBySeq = new Map<number, string | null>();
+        // One index instead of three on cold replay: numbers denote newly allocated rows.
+        type Stored = (typeof existing)[number];
+        const byIdentity = new Map<string, Stored | number>();
         const retiredSeqs: number[] = [];
         const max = messageIds?.length
             ? this.db.prepare("SELECT MAX(seq) AS seq FROM messages WHERE session_id = ?").get(s.sessionId) as { seq: number | null }
@@ -4094,9 +4122,7 @@ export class UnifiedStore {
             // silently drop a re-mint over their PK) and reactivation below
             // clears the tombstone when the identity comes back.
             if (row.retired_at !== null) retiredSeqs.push(row.seq);
-            seqByIdentity.set(`${row.msg_id}\u0000${row.identity}`, row.seq);
-            hashBySeq.set(row.seq, row.content_hash);
-            storedRefBySeq.set(row.seq, row.ref);
+            byIdentity.set(`${row.msg_id}\u0000${row.identity}`, row);
             if (row.seq + 1 > nextSeq) nextSeq = row.seq + 1;
         }
         // #3133 watermark gate (full path): the watermark names the abs seq
@@ -4105,8 +4131,11 @@ export class UnifiedStore {
         // delta appends anchor at max(seq)+1, never at watermark+1. NULL
         // when the plan carries no tail (envelope-only imports): the next
         // save runs the full ingest.
-        const planToAbs = new Map<number, number>();
-        const repairs: { seq: number; msgId: string; from: string; to: string; content: string }[] = [];
+        // Only a one-to-one stored identity index makes seq membership equivalent to the sweep's identity test.
+        const uniqueStored = byIdentity.size === existing.length;
+        const dense = input.messages.every((m, i) => m.seq === i);
+        const planToAbs = dense ? undefined : new Map<number, number>();
+        const repairs: { row: Stored; seq: number; msgId: string; from: string; to: string; content: string }[] = [];
         // #6947: rows written by the turn-final handoff write-back carry
         // ref=NULL — their ref is minted only when a LATER request re-sends
         // the message. This join hit is the first moment the minted ref can
@@ -4117,11 +4146,11 @@ export class UnifiedStore {
             // #3133: plan rows carry the intern-pass hash; only direct
             // callers without a planner pay the sha256 here.
             const key = `${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`;
-            let abs = seqByIdentity.get(key);
-            if (abs === undefined) {
-                abs = nextSeq++;
-                seqByIdentity.set(key, abs);
-            } else {
+            const match = byIdentity.get(key);
+            const abs = match === undefined ? nextSeq++ : typeof match === "number" ? match : match.seq;
+            if (match === undefined) {
+                byIdentity.set(key, abs);
+            } else if (typeof match !== "number") {
                 // #4390 review: identity match + changed bytes (a wireIndex
                 // re-mint after head truncation, sidecar drift, or external
                 // CAS corruption) — INSERT OR IGNORE would silently keep the
@@ -4132,17 +4161,17 @@ export class UnifiedStore {
                 // the replay matches the authoritative view again, and a
                 // corrupted row heals on the next full ingest.
                 const fresh = m.contentHash ?? sha256Hex(m.content);
-                const stored = hashBySeq.get(abs);
-                if (stored !== undefined && stored !== fresh) repairs.push({ seq: abs, msgId: m.msgId, from: stored, to: fresh, content: m.content });
+                const stored = match.content_hash;
+                if (stored !== fresh) repairs.push({ row: match, seq: abs, msgId: m.msgId, from: stored, to: fresh, content: m.content });
                 // #6947: minted-ref backfill for turn-final write-back rows.
                 // Never "BLOCKED" (a byRaw-only token, #ingest note) and never
                 // over an already-stored ref.
-                if (m.ref !== null && m.ref !== "BLOCKED" && m.refNum !== null && storedRefBySeq.get(abs) === null) {
+                if (m.ref !== null && m.ref !== "BLOCKED" && m.refNum !== null && match.ref === null) {
                     refBackfills.push({ seq: abs, ref: m.ref, refNum: m.refNum });
                 }
             }
-            planToAbs.set(m.seq, abs);
-            return { ...m, seq: abs };
+            planToAbs?.set(m.seq, abs);
+            return abs === m.seq ? m : { ...m, seq: abs };
         });
         let backfillRef: ReturnType<SqliteDatabase["prepare"]> | undefined;
         for (const b of refBackfills) {
@@ -4215,21 +4244,15 @@ export class UnifiedStore {
             this.putContent(r.content, r.to);
             updateHash ??= this.db.prepare("UPDATE messages SET content_hash = ? WHERE session_id = ? AND seq = ?");
             updateHash.run(r.to, s.sessionId, r.seq);
-            if (messageIds === undefined) {
-                for (const row of existing) {
-                    if (row.seq === r.seq) {
-                        row.content_hash = r.to;
-                        break;
-                    }
-                }
-            }
+            if (messageIds === undefined) r.row.content_hash = r.to;
             this.releaseContent(r.from);
         }
         // #4390: a rewound message that comes back reactivates in place —
         // the tombstone clears, the original seq is reused, and the view
         // heals without a duplicate row even on completeLog-less saves.
-        if (retiredSeqs.length > 0) {
-            const presentedSeqs = new Set(messages.map((m) => m.seq));
+        const presentedSeqs = retiredSeqs.length > 0 || (!allowSparseLookup && uniqueStored)
+            ? new Set(messages.map((m) => m.seq)) : undefined;
+        if (retiredSeqs.length > 0 && presentedSeqs) {
             let reactivatedSeqs: Set<number> | undefined;
             let reactivate: ReturnType<SqliteDatabase["prepare"]> | undefined;
             for (const seq of retiredSeqs) {
@@ -4248,7 +4271,7 @@ export class UnifiedStore {
             }
         }
         const remapSeqs = (seqs: number[] | null | undefined): number[] | null | undefined =>
-            seqs === null || seqs === undefined ? seqs : seqs.map((p) => planToAbs.get(p) ?? p);
+            seqs === null || seqs === undefined ? seqs : seqs.map((p) => (planToAbs ? planToAbs.get(p) : messages[p]?.seq) ?? p);
         const pluginSnapshotSeqs = remapSeqs(input.pluginSnapshotSeqs);
         const tailSeqs = remapSeqs(input.tailSeqs);
         const watermark = tailSeqs !== null && tailSeqs !== undefined && tailSeqs.length > 0 ? tailSeqs[tailSeqs.length - 1] : null;
@@ -4260,7 +4283,7 @@ export class UnifiedStore {
         const existingRows = messageIds === undefined
             ? (deletedSeqs ? existing.filter((row) => !deletedSeqs!.has(row.seq)) : existing)
             : undefined;
-        return { messages, watermark, existingRows };
+        return { messages, watermark, existingRows, presentedSeqs: uniqueStored ? presentedSeqs : undefined };
     }
 
     /** #3133: the session's ingest watermark — the absolute seq backing the
@@ -6358,6 +6381,42 @@ export class UnifiedStore {
             refNum: r.ref_num as number,
             recordedAt: r.recorded_at as number,
         }));
+    }
+
+    // No statement or read transaction survives a yield. Never verify a mix of revisions:
+    // on any local write, external commit, schema change or uncertain stamp, reread once.
+    *getVerificationRefs(sessionId: string): Generator<undefined, RefRow[]> {
+        if (!this.legacyTablesPresent) return [];
+        const stamp = (): string | undefined => {
+            try {
+                const values = [
+                    (this.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n,
+                    (this.db.prepare("PRAGMA data_version").get() as { data_version: number }).data_version,
+                    (this.db.prepare("PRAGMA main.schema_version").get() as { schema_version: number }).schema_version,
+                    (this.db.prepare("PRAGMA temp.schema_version").get() as { schema_version: number }).schema_version,
+                ];
+                return values.every(Number.isSafeInteger) ? values.join(":") : undefined;
+            } catch { return undefined; }
+        };
+        const initial = stamp();
+        if (initial === undefined) return this.getRefs(sessionId);
+        const refs: RefRow[] = [];
+        const limit = 2048;
+        const select = "SELECT ord, raw_id, ref, ref_num FROM refs WHERE session_id = ?";
+        let cursor: number | undefined;
+        for (;;) {
+            const query = select + (cursor === undefined ? "" : " AND ord > ?") + " ORDER BY ord LIMIT ?";
+            const page = this.db.prepare(query).all(sessionId, ...(cursor === undefined ? [limit] : [cursor, limit])) as
+                { ord: number; raw_id: string; ref: string; ref_num: number | null }[];
+            for (const row of page) {
+                if (!Number.isSafeInteger(row.ord) || (cursor !== undefined && row.ord <= cursor)) return this.getRefs(sessionId);
+                cursor = row.ord;
+                refs.push({ ord: row.ord, rawId: row.raw_id, ref: row.ref, refNum: row.ref_num ?? null });
+            }
+            if (page.length < limit) return stamp() === initial ? refs : this.getRefs(sessionId);
+            yield undefined;
+            if (stamp() !== initial) return this.getRefs(sessionId);
+        }
     }
 
     getRefs(sessionId: string): RefRow[] {

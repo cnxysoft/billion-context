@@ -31,7 +31,7 @@
  */
 
 import { log as loggerLog } from "../logger.js";
-import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
+import { planIngest, planIngestDelta, planIngestReanchor, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
 import { splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
@@ -145,12 +145,11 @@ const VERIFY_BATCH_SIZE = 32;
 
 /** Thresholds above which background saves run BatchedViewVerification in
  *  time-sliced event-loop ticks instead of one synchronous blocking pass.
- *  Small sessions finish inline in <5ms; mega-sessions (tens of thousands of
- *  messages) yield every ASYNC_VERIFY_SLICE_MS so incoming requests are never
- *  stalled behind a multi-second post-response verification sweep. */
+ *  Budgets are soft: a single SQLite read, JSON parse or comparison can overrun. */
 const ASYNC_VERIFY_MIN_MESSAGES = 256;
 const ASYNC_VERIFY_MIN_BLOCKS = 64;
 const ASYNC_VERIFY_SLICE_MS = 8;
+const DSH_VERIFY_BLOCK_BATCH = 16;
 
 /** Bound transient CAS strings during normal cold loads, not the retained history. */
 const VIEW_READ_BATCH_SIZE = 256;
@@ -387,6 +386,8 @@ export class UnifiedShadow {
     private readonly pendingVerifySessions = new Set<string>();
     private readonly activeAsyncVerify = new Map<string, { gen: number; timer: ReturnType<typeof setTimeout> | null }>();
     private asyncVerifyGen = 0;
+    private readonly readyDshVerifiers = new Map<string, () => void>();
+    private dshVerifyTimer: ReturnType<typeof setTimeout> | null = null;
     private closed = false;
     /** Warn-dedup key of the last logged failure — the error message itself
      *  (#5140: one warn per distinct message, no per-turn spam). #5627 makes
@@ -840,9 +841,7 @@ export class UnifiedShadow {
                     this.scheduleAsyncVerify(legacy, opts?.isStale);
                 } else {
                     this.stats.verifySamples++;
-                    const sessionRow = this.sync.getSessionRow(legacy.id);
-                    if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                    const verifier = new BatchedViewVerification(legacy, sessionRow, this.sync.getRefs(legacy.id), this.sync.getDeadRefs(legacy.id), this.sync.getCcrEntries(legacy.id), this.sync.getStateFields(legacy.id), this.sync.getOrphanViews(legacy.id) ?? {});
+                    const verifier = drainVerification(readVerifyHeader(this.sync, legacy, false));
                     for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
                         const rows = this.sync.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
                         verifier.addBlocks(rows);
@@ -851,7 +850,7 @@ export class UnifiedShadow {
                     for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
                         verifier.addMessages(this.sync.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE) }));
                     }
-                    const verified = verifier.finish();
+                    const verified = drainVerification(verifier.finish());
                     this.applyVerificationOutcome(legacy, verified);
                 }
             }
@@ -865,8 +864,27 @@ export class UnifiedShadow {
         const job = this.activeAsyncVerify.get(sessionId);
         if (!job) return;
         if (job.timer !== null) clearTimeout(job.timer);
+        if (this.readyDshVerifiers.delete(sessionId) && !this.readyDshVerifiers.size && this.dshVerifyTimer) {
+            clearTimeout(this.dshVerifyTimer);
+            this.dshVerifyTimer = null;
+        }
         this.activeAsyncVerify.delete(sessionId);
         if (rearmPending) this.pendingVerifySessions.add(sessionId);
+    }
+
+    // One long DSH slice per timers turn, not one per active session. A
+    // continuation rejoins at the back; cancelled jobs retain no snapshots.
+    private armDshVerifier(): void {
+        if (this.dshVerifyTimer || !this.readyDshVerifiers.size) return;
+        this.dshVerifyTimer = setTimeout(() => {
+            this.dshVerifyTimer = null;
+            const next = this.readyDshVerifiers.entries().next();
+            if (next.done) return;
+            const [id, run] = next.value;
+            this.readyDshVerifiers.delete(id);
+            try { run(); } finally { this.armDshVerifier(); }
+        }, 0);
+        this.dshVerifyTimer.unref?.();
     }
 
     private scheduleAsyncVerify(legacy: LegacySessionLike, isStale?: () => boolean): void {
@@ -895,125 +913,76 @@ export class UnifiedShadow {
         const job: { gen: number; timer: ReturnType<typeof setTimeout> | null } = { gen, timer: null };
         this.activeAsyncVerify.set(id, job);
 
-        // The first "slice" formerly read the whole metadata/ledger, all refs,
-        // side tables and compared both headers synchronously. On long DSH
-        // turns that timer can already be due before the next HTTP poll. Give
-        // queued sockets one poll first, then preempt between the expensive
-        // reads. Every re-entry uses the same generation and staleness gates
-        // as the existing block/message slices; never keep a transaction open.
-        const splitHeader = snapshot.metadata?.pluginAgent === "dsh" && (snapshot.lastMessages?.length ?? 0) >= 1024;
-        const queuedAt = performance.now();
-        let pollPending = splitHeader;
-        let sessionRow: SessionRow | undefined;
-        let refs: RefRow[] | undefined;
-        let verifier: BatchedViewVerification | null = null;
-        let blockOffset = 0;
-        let blocksDone = false;
-        let msgOffset = 0;
-
+        const split = snapshot.metadata?.pluginAgent === "dsh" && (snapshot.lastMessages?.length ?? 0) >= 1024;
+        const queuedAtMs = Date.now();
+        const work = verifyAsyncSteps(this.sync!, snapshot, split);
+        let phase = split ? "poll" : "header";
+        const current = () => !this.closed && this.activeAsyncVerify.get(id)?.gen === gen;
         const scheduleNext = (): void => {
-            if (this.closed || this.activeAsyncVerify.get(id)?.gen !== gen) return;
-            const timer = setTimeout(step, 0);
-            timer.unref?.();
-            job.timer = timer;
+            if (!current()) return;
+            if (split) {
+                this.readyDshVerifiers.set(id, step);
+                this.armDshVerifier();
+            } else {
+                job.timer = setTimeout(step, 0);
+                job.timer.unref?.();
+            }
         };
-
-        const abortIfStale = (): boolean => {
-            if (!isStale?.()) return false;
-            this.activeAsyncVerify.delete(id);
-            this.pendingVerifySessions.add(id);
-            return true;
+        const canContinue = (): boolean => {
+            if (!current()) return false;
+            const stale = isStale?.();
+            if (!current()) return false;
+            if (stale) this.cancelAsyncVerify(id, true);
+            return !stale;
         };
-
         const step = (): void => {
             job.timer = null;
-            if (this.closed || this.sync === null || this.activeAsyncVerify.get(id)?.gen !== gen) return;
-            if (abortIfStale()) return;
-            if (pollPending) {
-                pollPending = false;
-                scheduleNext();
-                return;
-            }
-            const sliceStart = performance.now();
-            let phase = "blocks";
+            const sliceAtMs = Date.now();
+            const start = performance.now();
+            const slicePhase = phase;
             try {
-                if (verifier === null) {
-                    if (!sessionRow) {
+                while (canContinue()) {
+                    if (phase === "poll") {
                         phase = "session";
-                        sessionRow = this.sync.getSessionRow(id) ?? undefined;
-                        if (!sessionRow) throw new Error(`session row missing after ingest: ${id}`);
-                        if (splitHeader) { scheduleNext(); return; }
+                        scheduleNext();
+                        return;
                     }
-                    if (!refs) {
-                        phase = "refs";
-                        refs = this.sync.getRefs(id);
-                        if (splitHeader) { scheduleNext(); return; }
+                    const next = work.next();
+                    if (next.done) {
+                        if (!canContinue()) return;
+                        this.stats.verifySamples++;
+                        this.applyVerificationOutcome(snapshot, next.value);
+                        if (current()) this.activeAsyncVerify.delete(id);
+                        return;
                     }
-                    phase = "header";
-                    verifier = new BatchedViewVerification(snapshot, sessionRow, refs, this.sync.getDeadRefs(id), this.sync.getCcrEntries(id), this.sync.getStateFields(id), this.sync.getOrphanViews(id) ?? {});
-                    // Do not pin hydrated ledger JSON or ref rows across bulk verification.
-                    sessionRow = undefined;
-                    refs = undefined;
-                    if (abortIfStale()) return;
-                    scheduleNext();
-                    return;
-                }
-                while (!blocksDone) {
-                    if (abortIfStale()) return;
-                    const rows = this.sync.getBlocks(id, { limit: VERIFY_BATCH_SIZE, offset: blockOffset });
-                    verifier.addBlocks(rows);
-                    blockOffset += VERIFY_BATCH_SIZE;
-                    if (rows.length < VERIFY_BATCH_SIZE) {
-                        blocksDone = true;
-                        break;
-                    }
-                    if (performance.now() - sliceStart >= ASYNC_VERIFY_SLICE_MS) {
+                    if (next.value) phase = next.value;
+                    if (next.value || performance.now() - start >= ASYNC_VERIFY_SLICE_MS) {
                         scheduleNext();
                         return;
                     }
                 }
-                phase = "messages";
-                while (msgOffset < verifier.messageSeqs.length) {
-                    if (abortIfStale()) return;
-                    const seqs = verifier.messageSeqs.slice(msgOffset, msgOffset + VERIFY_BATCH_SIZE);
-                    verifier.addMessages(this.sync.getMessages(id, { seqs }));
-                    msgOffset += VERIFY_BATCH_SIZE;
-                    if (msgOffset < verifier.messageSeqs.length && performance.now() - sliceStart >= ASYNC_VERIFY_SLICE_MS) {
-                        scheduleNext();
-                        return;
-                    }
-                }
-                if (this.closed || this.sync === null || this.activeAsyncVerify.get(id)?.gen !== gen) return;
-                if (abortIfStale()) return;
-                this.activeAsyncVerify.delete(id);
-                this.stats.verifySamples++;
-                phase = "finish";
-                const verified = verifier.finish();
-                this.applyVerificationOutcome(snapshot, verified);
             } catch (err) {
-                this.activeAsyncVerify.delete(id);
-                if (!this.closed) this.noteIngestFailure(err, "verify-sample", id);
+                if (!current()) return;
+                this.cancelAsyncVerify(id, false);
+                this.noteIngestFailure(err, "verify-sample", id);
             } finally {
-                if (splitHeader) {
-                    const took = performance.now() - sliceStart;
-                    // A slow slice may belong to a job cancelled on the very
-                    // next tick. Log it now, not only at successful completion.
-                    if (took >= 50 || phase === "session" || phase === "refs" || phase === "header") {
+                if (split && slicePhase !== "poll") {
+                    const took = performance.now() - start;
+                    if (took >= 50 || slicePhase === "session" || slicePhase === "refs" || slicePhase === "header") {
                         try {
-                            loggerLog("info", `[dsh-verify-ms] phase=${phase} queuedAtMs=${Math.round(performance.timeOrigin + queuedAt)}` +
-                                ` sliceAtMs=${Math.round(performance.timeOrigin + sliceStart)} took=${took.toFixed(1)}`);
+                            loggerLog("info", `[dsh-verify-ms] phase=${slicePhase} queuedAtMs=${queuedAtMs}` +
+                                ` sliceAtMs=${sliceAtMs} took=${took.toFixed(1)}`);
                         } catch { /* diagnostics must not affect verification */ }
                     }
                 }
             }
         };
-
         scheduleNext();
     }
 
     private applyVerificationOutcome(
         legacy: LegacySessionLike,
-        verified: { matches: boolean; activeBlocks: number; tailGaps: number; diagnostics: DriftDiagnostics },
+        verified: VerificationResult,
     ): void {
         warnTailGaps(legacy.id, verified);
         if (!verified.matches) {
@@ -1854,7 +1823,10 @@ export class UnifiedShadow {
                     this.stats.verifySamples++;
                     const sessionRow = await backend.getSessionRow(legacy.id);
                     if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                    const verifier = new BatchedViewVerification(legacy, sessionRow, await backend.getRefs(legacy.id), await backend.getDeadRefs(legacy.id), await backend.getCcrEntries(legacy.id), await backend.getStateFields(legacy.id), (await backend.getOrphanViews(legacy.id)) ?? {});
+                    const verifier = drainVerification(BatchedViewVerification.prepare(
+                        legacy, sessionRow, await backend.getRefs(legacy.id), await backend.getDeadRefs(legacy.id),
+                        await backend.getCcrEntries(legacy.id), await backend.getStateFields(legacy.id), (await backend.getOrphanViews(legacy.id)) ?? {},
+                    ));
                     for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
                         const rows = await backend.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
                         verifier.addBlocks(rows);
@@ -1863,7 +1835,7 @@ export class UnifiedShadow {
                     for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
                         verifier.addMessages(await backend.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE) }));
                     }
-                    const verified = verifier.finish();
+                    const verified = drainVerification(verifier.finish());
                     warnTailGaps(legacy.id, verified);
                     if (!verified.matches) {
                         this.stats.verifyDrift++;
@@ -2146,7 +2118,93 @@ function shadowDigest(view: unknown): string {
 
 type ReadBackHeader = Pick<LegacySessionLike, "metadata"> & { state: Record<string, unknown> };
 
-function matchingReadBackHeader(expect: ReadBackHeader, got: ReadBackHeader): boolean {
+// A named checkpoint starts a new turn; unnamed checkpoints share the
+// current budget. Sync and network readers consume the same comparison inline.
+type VerifySteps<T> = Generator<string | undefined, T>;
+function drainVerification<T>(work: VerifySteps<T>): T {
+    let next = work.next();
+    while (!next.done) next = work.next();
+    return next.value;
+}
+
+function* readVerifyHeader(store: UnifiedStore, snapshot: LegacySessionLike, split: boolean): VerifySteps<BatchedViewVerification> {
+    const { id } = snapshot;
+    const session = store.getSessionRow(id);
+    if (!session) throw new Error(`session row missing after ingest: ${id}`);
+    if (split) yield "refs";
+    const refs = split && (snapshot.lastMessages?.length ?? 0) >= 8192 ? yield* store.getVerificationRefs(id) : store.getRefs(id);
+    if (split) yield "header";
+    const deadRefs = store.getDeadRefs(id);
+    if (split) yield "ccr";
+    const ccr = store.getCcrEntries(id);
+    if (split) yield "fields";
+    const fields = store.getStateFields(id);
+    if (split) yield "orphans";
+    const orphans = store.getOrphanViews(id) ?? {};
+    if (split) yield "replay";
+    return yield* BatchedViewVerification.prepare(snapshot, session, refs, deadRefs, ccr, fields, orphans, split);
+}
+
+function* verifyAsyncSteps(store: UnifiedStore, snapshot: LegacySessionLike, split: boolean): VerifySteps<VerificationResult> {
+    const verifier = yield* readVerifyHeader(store, snapshot, split);
+    yield "blocks";
+    const limit = split ? DSH_VERIFY_BLOCK_BATCH : VERIFY_BATCH_SIZE;
+    for (let offset = 0; ; offset += limit) {
+        const rows = store.getBlocks(snapshot.id, { limit, offset });
+        if (split) {
+            for (const row of rows) {
+                yield;
+                verifier.addBlocks([row]);
+            }
+        } else verifier.addBlocks(rows);
+        if (rows.length < limit) break;
+        yield;
+    }
+    if (split) yield "messages";
+    for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
+        const seqs = verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE);
+        verifier.addMessages(store.getMessages(snapshot.id, { seqs }));
+        if (i + VERIFY_BATCH_SIZE < verifier.messageSeqs.length) yield;
+    }
+    if (split) yield "finish";
+    return yield* verifier.finish(split);
+}
+
+// Exact fast path for cacheLedger.lines and messageRefs.{byRaw,byRef}.
+// Never infer equality from lengths or sampled keys. On any mismatch the
+// original canonical comparison still decides (timestamps, UUIDs, etc.).
+function* equalHeaderValue(a: unknown, b: unknown, depth = 0): VerifySteps<boolean> {
+    if (Array.isArray(a) && Array.isArray(b)) {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            if (i > 0 && i % 64 === 0) yield;
+            if (!isDeepStrictEqual(a[i], b[i])) return false;
+        }
+        return true;
+    }
+    if (!a || !b || typeof a !== "object" || typeof b !== "object" ||
+        Object.getPrototypeOf(a) !== Object.prototype || Object.getPrototypeOf(b) !== Object.prototype) {
+        return isDeepStrictEqual(a, b);
+    }
+    const live = a as Record<string, unknown>;
+    const stored = b as Record<string, unknown>;
+    const keys = Object.keys(stored);
+    yield;
+    if (Object.keys(live).length !== keys.length) return false;
+    yield;
+    for (let i = 0; i < keys.length; i++) {
+        if (i > 0 && i % 1024 === 0) yield;
+        const k = keys[i];
+        if (!Object.prototype.propertyIsEnumerable.call(live, k)) return false;
+        if (Object.is(live[k], stored[k])) continue;
+        if (depth === 0) {
+            if (!(yield* equalHeaderValue(live[k], stored[k], depth + 1))) return false;
+        } else if (!isDeepStrictEqual(live[k], stored[k])) return false;
+    }
+    return true;
+}
+
+function* matchingReadBackHeader(expect: ReadBackHeader, got: ReadBackHeader, split: boolean): VerifySteps<boolean> {
     const liveMetadata = expect.metadata;
     const storedMetadata = got.metadata;
     let liveRemainder = liveMetadata;
@@ -2157,19 +2215,27 @@ function matchingReadBackHeader(expect: ReadBackHeader, got: ReadBackHeader): bo
         storedRemainder = { ...storedMetadata };
         // The stored values come from JSON, so exact equality also preserves canonical equality.
         for (const key of Object.keys(storedMetadata)) {
-            if (Object.hasOwn(liveMetadata, key) && isDeepStrictEqual(liveMetadata[key], storedMetadata[key])) {
+            if (!Object.hasOwn(liveMetadata, key)) continue;
+            const same = split ? yield* equalHeaderValue(liveMetadata[key], storedMetadata[key])
+                : isDeepStrictEqual(liveMetadata[key], storedMetadata[key]);
+            if (same) {
                 delete liveRemainder[key];
                 delete storedRemainder[key];
             }
         }
     }
-    const equalRefs = isDeepStrictEqual(expect.state.messageRefs, got.state.messageRefs);
+    if (split) yield "refCompare";
+    const equalRefs = split ? yield* equalHeaderValue(expect.state.messageRefs, got.state.messageRefs)
+        : isDeepStrictEqual(expect.state.messageRefs, got.state.messageRefs);
+    if (split) yield "digest";
     const remainder = (view: ReadBackHeader, metadata: ReadBackHeader["metadata"]) => ({
         ...view,
         metadata,
         state: equalRefs ? { ...view.state, messageRefs: undefined } : view.state,
     });
-    return shadowDigest(remainder(expect, liveRemainder)) === shadowDigest(remainder(got, storedRemainder));
+    const digest = shadowDigest(remainder(expect, liveRemainder));
+    if (split) yield;
+    return digest === shadowDigest(remainder(got, storedRemainder));
 }
 
 interface DriftSlotFingerprint {
@@ -2190,6 +2256,8 @@ interface DriftDiagnostics {
     tailSlot?: { index: number; expect: DriftSlotFingerprint; got: DriftSlotFingerprint; /** #5677: top-level field names whose values disagree (names only). */ fields?: string[] };
 }
 
+type VerificationResult = { matches: boolean; activeBlocks: number; tailGaps: number; diagnostics: DriftDiagnostics };
+
 /** Compare the replay by component, reading messages and blocks in batches. */
 class BatchedViewVerification {
     readonly messageSeqs: number[];
@@ -2206,12 +2274,26 @@ class BatchedViewVerification {
     private tailGaps = 0;
     private tailSlot: DriftDiagnostics["tailSlot"];
 
-    constructor(private readonly legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[], ccrRows: readonly CcrLedgerRow[] = [], stateFieldsRows: Record<string, string> | null = null, orphanViews: Record<string, { one: unknown; full: unknown }> | null = null, private readonly skipLastMessages = false) {
-        const header = loadLegacyView({ session, refs, deadRefs, messages: [], blocks: [] }, ccrRows, stateFieldsRows, orphanViews ?? undefined);
+    private constructor(private readonly legacy: LegacySessionLike, session: SessionRow, header: ReturnType<LegacyViewBuilder["finish"]>, messageSeqs: number[]) {
         this.orphans = header.blockContents;
         this.remainingContents = new Map(completeBlockContents(legacy.blockContents, legacy.state.blocks));
         this.tail = JSON.parse(session.tailJson);
-        this.messageSeqs = [...new Set([...(this.tail.tailSeqs ?? []), ...(this.tail.pluginSnapshotSeqs ?? [])])];
+        this.messageSeqs = messageSeqs;
+    }
+
+    static *prepare(
+        legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[],
+        ccrRows: readonly CcrLedgerRow[], stateFieldsRows: Record<string, string> | null,
+        orphanViews: Record<string, { one: unknown; full: unknown }>, split = false,
+    ): VerifySteps<BatchedViewVerification> {
+        const builder = new LegacyViewBuilder(session, refs, deadRefs);
+        if (split) yield "hydrate";
+        builder.addCcrEntries(ccrRows);
+        if (stateFieldsRows) builder.addStateFields(stateFieldsRows);
+        builder.addOrphanViews(orphanViews);
+        const header = builder.finish();
+        if (split) yield "compare";
+        const verifier = new BatchedViewVerification(legacy, session, header, builder.messageSeqs);
         const withoutBulk = (view: LegacySessionLike | typeof header) => ({
             ...view,
             state: { ...view.state, blocks: [] },
@@ -2221,18 +2303,20 @@ class BatchedViewVerification {
         });
         const expect = withoutBulk(legacy);
         const got = withoutBulk(header);
-        if (!matchingReadBackHeader(expect, got)) {
-            this.drift = true;
+        if (!(yield* matchingReadBackHeader(expect, got, split))) {
+            if (split) yield "diagnostics";
+            verifier.drift = true;
             try {
                 const diag = describeViewDivergence(expect, got);
                 // #5408: retain the header-level drill-down (state sub-keys) —
                 // the bulk phases below can only name "state" coarsely.
-                this.headerDiag = diag;
-                for (const key of diag.keys) this.keys.add(key);
+                verifier.headerDiag = diag;
+                for (const key of diag.keys) verifier.keys.add(key);
             } catch {
                 // Diagnostic detail must not suppress a proven drift.
             }
         }
+        return verifier;
     }
 
     addBlocks(rows: BlockRow[]): void {
@@ -2268,7 +2352,7 @@ class BatchedViewVerification {
         this.remainingContents.delete(id);
     }
 
-    private compareMessages(key: "lastMessages" | "pluginSnapshot", seqs: number[] | null): void {
+    private *compareMessages(key: "lastMessages" | "pluginSnapshot", seqs: number[] | null, split: boolean): VerifySteps<void> {
         // The two legs intentionally hold different SLICES of the same log. The rows are
         // the raw tail interned at save time (`tailSeqs`, oldest-first, the whole resident
         // window); the envelope carries only `boundedFoldedSnapshot`, which prunes from the
@@ -2294,6 +2378,7 @@ class BatchedViewVerification {
         const offset = expected === undefined ? 0 : Math.max(0, tailLen - expected.length);
         let index = 0;
         for (const seq of seqs ?? []) {
+            if (split && index > 0 && index % VERIFY_BATCH_SIZE === 0) yield;
             const rec = this.messages.get(seq);
             if (!rec) {
                 // A recorded tail pointer with no row: the table leg is shorter than the tail
@@ -2333,9 +2418,12 @@ class BatchedViewVerification {
         }
     }
 
-    finish(): { matches: boolean; activeBlocks: number; tailGaps: number; diagnostics: DriftDiagnostics } {
+    *finish(split = false, skipLastMessages = false): VerifySteps<VerificationResult> {
         if (this.blockCount !== this.legacy.state.blocks.length) this.changed("state");
-        for (const [id, view] of this.orphans) this.compareContents(id, view);
+        for (const [id, view] of this.orphans) {
+            this.compareContents(id, view);
+            if (split) yield;
+        }
         if (this.remainingContents.size > 0) this.changed("blockContents");
         // Ruling 7439 (egress-authority sessions): the message BYTES are
         // authoritative in the egress op log, not in the messages table —
@@ -2346,8 +2434,8 @@ class BatchedViewVerification {
         // onto the O(rows) full-ingest path (observed: 'diverged:
         // lastMessages' → chronic slow full ingests). Marked sessions skip
         // ONLY this dimension; every other check still runs.
-        if (!this.skipLastMessages) this.compareMessages("lastMessages", this.tail.tailSeqs);
-        this.compareMessages("pluginSnapshot", this.tail.pluginSnapshotSeqs);
+        if (!skipLastMessages) yield* this.compareMessages("lastMessages", this.tail.tailSeqs, split);
+        yield* this.compareMessages("pluginSnapshot", this.tail.pluginSnapshotSeqs, split);
         const diagnostics: DriftDiagnostics = { keys: [...this.keys].sort() };
         if (this.headerDiag?.stateKeys) diagnostics.stateKeys = this.headerDiag.stateKeys;
         if (this.tailSlot) diagnostics.tailSlot = this.tailSlot;

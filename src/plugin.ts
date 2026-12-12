@@ -2295,6 +2295,7 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         if (trustedOrigin !== undefined && trustedOrigin.length > 0) h["access-control-allow-origin"] = trustedOrigin;
         return h;
     };
+    const startedAtMs = Date.now();
     const started = performance.now();
     let session = await resolveForkConversation(conversationId);
     const entry = conversations.get(conversationId);
@@ -2557,7 +2558,7 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     const finished = performance.now();
     if (finished - started >= 50 && session.metadata.pluginAgent === "dsh") {
         try {
-            deps.log("info", `[dsh-panel-ms] startedAtMs=${Math.round(performance.timeOrigin + started)}` +
+            deps.log("info", `[dsh-panel-ms] startedAtMs=${startedAtMs}` +
                 ` resolve=${(revisionAt - started).toFixed(1)} revision=${(turnAt - revisionAt).toFixed(1)}` +
                 ` turn=${(auditAt - turnAt).toFixed(1)} audit=${(panelAt - auditAt).toFixed(1)} panel=${(finished - panelAt).toFixed(1)}`);
         } catch { /* status is already on the wire */ }
@@ -4807,6 +4808,7 @@ type ResponsesWriteKind = "text" | "delta" | "completed";
  * Missing observations stay absent (in particular, no invented zero TTFT).
  * Only fixed labels, counters and times ever reach the logger. */
 export class DshResponsesStreamTiming {
+    private readonly fetchAtMs = Date.now();
     private readonly start: number;
     private readonly ms: Record<string, number> = {};
     private failure?: "failed" | "incomplete" | "pipe_error";
@@ -4906,7 +4908,7 @@ export class DshResponsesStreamTiming {
             (m.completedWriteMs !== undefined && m.eofMs !== undefined ? "completed" : "missing_completed");
         for (const key of Object.keys(m)) m[key] = Math.round(m[key] * 100) / 100;
         this.log("info", "[dsh-responses-stream-timing] " + JSON.stringify({
-            outcome, fetchAtMs: Math.round(performance.timeOrigin + this.start), chunks: this.chunks,
+            outcome, fetchAtMs: this.fetchAtMs, chunks: this.chunks,
             deltas: this.deltas, backpressureCount: this.waits, ...m,
         }));
     }

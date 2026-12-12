@@ -197,16 +197,16 @@ const VERTEX_MODEL_LOG_CAP = 64;
 // process counters cover other work too; these are overlap, not CPU charges.
 function observeDshIdle(
     log: (level: string, msg: string) => void,
-    postAt: number,
+    postAtMs: number,
     started: number,
+    idleAtMs: number,
     timing: IdleSpillTiming,
     pending: Promise<void>,
 ): void {
-    const postAtMs = Math.round(performance.timeOrigin + postAt);
     const span = (a?: number, b?: number) => a === undefined || b === undefined ? "-" : (b - a).toFixed(1);
     const finish = (ok: boolean) => {
         try {
-            log("info", `[dsh-idle-ms] postAtMs=${postAtMs} idleAtMs=${Math.round(performance.timeOrigin + started)}` +
+            log("info", `[dsh-idle-ms] postAtMs=${postAtMs} idleAtMs=${idleAtMs}` +
                 ` settled=${Number(ok)} total=${span(started, performance.now())} flushWait=${span(started, timing.flushed)}` +
                 ` weight=${span(timing.flushed, timing.checked)} fold=${span(timing.folding, timing.folded)} drop=${span(timing.folded, timing.dropped)}`);
         } catch { /* observational only */ }
@@ -269,6 +269,8 @@ export async function handle(
     initialWatcherPid: number | null,
     adminCtx: Parameters<typeof handleAdminRoute>[2],
 ): Promise<void> {
+    // Android suspend can skew timeOrigin + now() across processes. Only durations use the monotonic clock.
+    const httpAtMs = Date.now();
     const httpAt = performance.now();
     const admission = new DecodedRequestAdmission();
     const decodingAbort = new AbortController();
@@ -288,7 +290,7 @@ export async function handle(
                 return;
             }
             await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt));
+                handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs));
             return;
         }
         // #3248 capabilities probe: GET on the turn path (loopback-gated like
@@ -380,7 +382,7 @@ export async function handle(
                     return;
                 }
                 await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
+                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
                 return;
             }
             // Marker'd but full-resend: replay through the normal pipeline with
@@ -390,10 +392,10 @@ export async function handle(
             delete replayHeaders[INCREMENTAL_TURN_MARKER_HEADER];
             const replay = Readable.from([raw]) as unknown as http.IncomingMessage;
             Object.assign(replay, { method: req.method, url: req.url, headers: replayHeaders, socket: req.socket });
-            await handleRequest(replay, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt);
+            await handleRequest(replay, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs);
             return;
         }
-        await handleRequest(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt);
+        await handleRequest(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs);
     } finally {
         res.removeListener("close", close);
         admission.release();
@@ -439,7 +441,9 @@ async function handleRequest(
     admission: DecodedRequestAdmission,
     decodingSignal: AbortSignal,
     httpAt: number,
+    httpAtMs: number,
 ): Promise<void> {
+    const handlerAtMs = Date.now();
     const handlerAt = performance.now();
     // #1073/#3245: an absolute-form request addressed to THIS instance's own
     // endpoint is a fetch of us, not a tunnel — strip the authority so every
@@ -464,7 +468,7 @@ async function handleRequest(
                 const kind = path === "/__bili/plugin/status" ? (req.method === "HEAD" ? "prewarm" : "panel")
                     : path === "/__bili/status" ? "status" : "other";
                 try {
-                    log("info", `[admin-slow-ms] kind=${kind} httpAtMs=${Math.round(performance.timeOrigin + httpAt)} total=${elapsed.toFixed(1)}`);
+                    log("info", `[admin-slow-ms] kind=${kind} httpAtMs=${httpAtMs} total=${elapsed.toFixed(1)}`);
                 } catch { /* response is already complete */ }
             }
         }
@@ -3582,7 +3586,7 @@ async function handleRequest(
         // acquireInFlight must precede the lock so evictOldest() cannot flush
         // this session between getSession and lock acquisition (inFlight===0
         // window). Released in the outer finally after forward completes.
-        let dshPost: { start: number; locked?: number; remembered?: number } | undefined;
+        let dshPost: { start: number; postAtMs: number; locked?: number; remembered?: number } | undefined;
         acquireInFlight(session);
         try {
             // #970: lock covers ONLY the fast state-mutating prep (prepare +
@@ -4315,7 +4319,7 @@ async function handleRequest(
                 if (pendingForward.prepared) {
                     const preparedToRemember = pendingForward.prepared;
                     if (opts.log && pluginMode && pluginAgent === "dsh" && protocol === "responses" && preparedToRemember.originalMessages.length >= 1024) {
-                        dshPost = { start: performance.now() };
+                        dshPost = { start: performance.now(), postAtMs: Date.now() };
                     }
                     await withSessionLock(session, () => {
                         if (dshPost) dshPost.locked = performance.now();
@@ -4325,6 +4329,7 @@ async function handleRequest(
                 }
             }
         } finally {
+            const releaseAtMs = dshPost ? Date.now() : 0;
             const releaseAt = dshPost ? performance.now() : 0;
             releaseInFlight(session);
             if (dshPost?.locked !== undefined && dshPost.remembered !== undefined) {
@@ -4332,10 +4337,10 @@ async function handleRequest(
                 // Local clocks only; no session IDs or telemetry headers. A
                 // previous request can still occupy this loop after SSE EOF.
                 try {
-                    log("info", `[dsh-post-ms] handlerAtMs=${Math.round(performance.timeOrigin + handlerAt)} preRead=${(reqT0 - handlerAt).toFixed(1)}` +
-                        ` postAtMs=${Math.round(performance.timeOrigin + dshPost.start)} lock=${(dshPost.locked - dshPost.start).toFixed(1)}` +
-                        ` remember=${(dshPost.remembered - dshPost.locked).toFixed(1)} releaseAtMs=${Math.round(performance.timeOrigin + releaseAt)} release=${(released - releaseAt).toFixed(1)}` +
-                        ` httpAtMs=${Math.round(performance.timeOrigin + httpAt)} entry=${(handlerAt - httpAt).toFixed(1)}`);
+                    log("info", `[dsh-post-ms] handlerAtMs=${handlerAtMs} preRead=${(reqT0 - handlerAt).toFixed(1)}` +
+                        ` postAtMs=${dshPost.postAtMs} lock=${(dshPost.locked - dshPost.start).toFixed(1)}` +
+                        ` remember=${(dshPost.remembered - dshPost.locked).toFixed(1)} releaseAtMs=${releaseAtMs} release=${(released - releaseAt).toFixed(1)}` +
+                        ` httpAtMs=${httpAtMs} entry=${(handlerAt - httpAt).toFixed(1)}`);
                 } catch { /* never skip idle maintenance for a log failure */ }
             }
             // #4788 D2: request-end boundary — nothing in this process holds
@@ -4345,9 +4350,10 @@ async function handleRequest(
             // delay or perturb the response path.
             if (dshPost) {
                 const timing: IdleSpillTiming = {};
+                const idleAtMs = Date.now();
                 const started = performance.now();
                 const pending = getStore().spillBetweenTurns(session, timing);
-                observeDshIdle(log, dshPost.start, started, timing, pending);
+                observeDshIdle(log, dshPost.postAtMs, started, idleAtMs, timing, pending);
             } else {
                 void getStore().spillBetweenTurns(session).catch(() => { /* idle upkeep */ });
             }

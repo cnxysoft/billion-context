@@ -766,7 +766,7 @@ for (const size of [2, 4096]) test(`full replay skips refcount writes only for a
         let batchQueries = 0;
         t.mock.method(db, "prepare", (sql: string) => {
             const statement = prepare(sql);
-            if (sql.includes("FROM json_each(?) AS j")) {
+            if (sql.includes("FROM json_each(?) AS j") || sql.includes("m.seq BETWEEN ? AND ?")) {
                 const all = statement.all.bind(statement);
                 t.mock.method(statement, "all", (...args: unknown[]) => {
                     batchQueries++;
@@ -1045,4 +1045,83 @@ test("delta saves reuse unchanged block coverage bounds and committed ref prefix
         store.close();
         rmBestEffort(dir);
     }
+});
+
+test("cold replay uses bounded dense ranges, checks holes and non-unit CAS counts, and falls back on reminted or shuffled pages", t => {
+    const dir = tmpdir("bili-replay-ranges-");
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => { store.close(); rmBestEffort(dir); });
+    const db = (store as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
+    const id = "cold-replay";
+    const history = Array.from({ length: 4097 }, (_, i) => msg(i));
+    const seed = planIngest(mkLegacy(id, history));
+    assert.ok(store.ingestSession(seed, undefined, { completeLog: true }));
+    const prepare = db.prepare.bind(db);
+    const shared = seed.messages[700]!.contentHash!;
+    prepare("UPDATE content SET refcount = 2 WHERE hash = ?").run(shared);
+    const ranges: number[][] = [];
+    let sparse = 0;
+    const probes: number[] = [];
+    t.mock.method(db, "prepare", (sql: string) => {
+        const stmt = prepare(sql);
+        if (sql.includes("m.seq BETWEEN ? AND ?") || sql.includes("FROM json_each(?) AS j")) {
+            const all = stmt.all.bind(stmt);
+            t.mock.method(stmt, "all", (...args: unknown[]) => {
+                if (sql.includes("m.seq BETWEEN")) ranges.push([Number(args[1]), Number(args[2])]);
+                else sparse++;
+                return all(...args);
+            });
+        }
+        if (sql.includes("SELECT 1 FROM messages m JOIN content c")) {
+            const get = stmt.get.bind(stmt);
+            t.mock.method(stmt, "get", (...args: unknown[]) => { probes.push(Number(args[1])); return get(...args); });
+        }
+        return stmt;
+    });
+    // A row disappearing after remap must not shift proof offsets for the rest of the page.
+    db.exec(`CREATE TEMP TRIGGER remove_one AFTER UPDATE ON sessions WHEN NEW.session_id = 'cold-replay'
+        BEGIN DELETE FROM messages WHERE session_id = NEW.session_id AND seq = 521; END`);
+    const replay = planIngest(mkLegacy(id, history));
+    assert.ok(store.ingestSession(replay, undefined, { completeLog: true }));
+    db.exec("DROP TRIGGER remove_one");
+    assert.equal(ranges.length, 9);
+    assert.deepEqual(ranges[1], [512, 1023]);
+    assert.deepEqual(ranges[8], [4096, 4096]);
+    assert.equal(sparse, 0);
+    assert.deepEqual(probes, [521]);
+    assert.equal(store.liveRowCount(id), history.length);
+    assert.equal((prepare("SELECT refcount FROM content WHERE hash = ?").get(shared) as { refcount: number }).refcount, 2);
+    const moved = history.slice();
+    [moved[1], moved[2]] = [history[2]!, history[1]!];
+    moved[513] = msg(513, "replacement");
+    ranges.length = 0;
+    const shuffle = planIngest(mkLegacy(id, moved));
+    assert.ok(store.ingestSession(shuffle, undefined, { completeLog: true }));
+    assert.equal(sparse, 2);
+    assert.equal(ranges.length, 7);
+    const seqs = store.ingestWatermark(id)!.tailSeqs;
+    assert.deepEqual(seqs.slice(0, 3), [0, 2, 1]);
+    assert.equal(seqs[513], history.length);
+    assert.equal(store.liveRowCount(id), history.length);
+    assert.deepEqual(shuffle.messages.slice(0, 3).map(m => m.seq), [0, 1, 2]);
+    assert.ok(store.ingestSession(planIngest(mkLegacy(id, history)), undefined, { completeLog: true }));
+    assert.equal(store.ingestWatermark(id)!.tailSeqs[513], 513);
+});
+
+test("cold remap retains duplicate stored identity membership and non-dense direct-plan pointers", t => {
+    const dir = tmpdir("bili-replay-duplicates-");
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => { store.close(); rmBestEffort(dir); });
+    const id = "collision";
+    const db = (store as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
+    const original = planIngest(mkLegacy(id, [msg(0), msg(0, "second"), msg(1)]));
+    assert.ok(store.ingestSession(original));
+    db.prepare("UPDATE messages SET identity = ? WHERE session_id = ? AND seq = 0").run(original.messages[1]!.identity, id);
+    const plan = planIngest(mkLegacy(id, [msg(0, "second"), msg(4)]));
+    plan.messages[0]!.seq = 40;
+    plan.messages[1]!.seq = 90;
+    plan.tailSeqs = [40, 90];
+    assert.ok(store.ingestSession(plan, undefined, { completeLog: true }));
+    assert.deepEqual(store.ingestWatermark(id), { seq: 3, tailSeqs: [1, 3] });
+    assert.deepEqual(store.getMessages(id).map(m => m.seq), [0, 1, 3]);
 });

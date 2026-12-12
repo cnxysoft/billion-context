@@ -43,6 +43,24 @@ function capture() {
     } };
 }
 
+test("stream timing captures wall time at fetch even when wall and monotonic clocks diverge", t => {
+    const c = capture();
+    let wall = 1797106960981;
+    let mono = 1_000;
+    t.mock.method(Date, "now", () => wall);
+    const timing = new DshResponsesStreamTiming(c.log, () => mono);
+    wall += 650_500;
+    mono += 23;
+    timing.headers();
+    wall -= 900_000;
+    mono += 57;
+    timing.finish(false);
+    const m = c.result();
+    assert.equal(m.fetchAtMs, 1797106960981);
+    assert.equal(m.headersMs, 23);
+    assert.equal(m.endMs, 80);
+});
+
 // Zero prefetch: scripted arrivals advance a monotonic clock only inside read().
 function stream(parts: string[], tick = () => {}) {
     let i = 0;

@@ -178,3 +178,31 @@ test("slow-ingest subdivides a zero-row delta, including COMMIT, without logging
     assert.match(warnings[0], /deltaWriteMs=560 .*planRows=0 .*dwBeginMs=50 .*dwLedgerMs=0 .*dwBlocksMs=0 .*dwRefsCachedMs=0 .*dwCommitMs=510 dwPublishMs=0 dwWalMs=0/);
     assert.doesNotMatch(warnings[0], /private-message|dwBlockReadMs|dwRefsDiffMs|dwRefsProvenMs/);
 });
+
+test("async verification pages refs by key, rereading a single snapshot on intervening local or peer writes", t => {
+    const { store, db, peer, session } = fixture(t);
+    for (let i = 1; i < 4096; i++) session.state.messageRefs.byRaw[`msg-${i}`] = `m${String(i + 1).padStart(5, "0")}`;
+    assert.ok(store.ingestSession(planIngest(session)));
+    db.exec("UPDATE refs SET ord = -4 WHERE ord = 1; UPDATE refs SET ord = 9999 WHERE ord = 3");
+    const full = store.getRefs.bind(store);
+    const fallback = t.mock.method(store, "getRefs");
+    const stable = store.getVerificationRefs(session.id);
+    assert.equal(stable.next().done, false);
+    assert.equal(stable.next().done, false);
+    assert.deepEqual(stable.next(), { done: true, value: full(session.id) });
+    assert.equal(fallback.mock.callCount(), 0);
+    for (const writer of [db, peer]) {
+        const interrupted = store.getVerificationRefs(session.id);
+        assert.equal(interrupted.next().done, false);
+        writer.exec("UPDATE refs SET ref = ref || 'x' WHERE ord = 0");
+        assert.deepEqual(interrupted.next(), { done: true, value: full(session.id) });
+    }
+    assert.equal(fallback.mock.callCount(), 2);
+    const prepare = db.prepare.bind(db);
+    t.mock.method(db, "prepare", (sql: string) => {
+        if (sql.includes("total_changes()")) throw new Error("counter unavailable");
+        return prepare(sql);
+    });
+    assert.deepEqual(store.getVerificationRefs(session.id).next(), { done: true, value: full(session.id) });
+    assert.equal(fallback.mock.callCount(), 3);
+});
