@@ -295,6 +295,55 @@ test("materialized view: state row count == live row count, flow keeps its full 
     }
 });
 
+test("serving read: the producing-op check seeks by session AND rid", (t) => {
+    const H = open();
+    try {
+        const prepare = H.db.prepare.bind(H.db);
+        let plan = "";
+        t.mock.method(H.db, "prepare", (sql: string) => {
+            if (/MAX\(f2\.op_seq\)/i.test(sql)) {
+                const rows = prepare("EXPLAIN QUERY PLAN " + sql).all("plan") as { detail: string }[];
+                plan = rows.map((r) => r.detail).join("\n");
+            }
+            return prepare(sql);
+        });
+        assert.deepEqual(egressStateRead(H.db, "plan"), []);
+        assert.match(plan, /SEARCH .*\bf2\b.*\bsession_id=\?.*\brid=\?/i, plan);
+    } finally {
+        close(H);
+    }
+});
+
+for (const indexed of [true, false]) {
+    test(`serving read: latest I/U and stale pointer repair ${indexed ? "with" : "without"} the rid index`, () => {
+        const H = open();
+        try {
+            const { db } = H;
+            if (!indexed) db.exec("DROP INDEX idx_egress_flow_rid");
+            const ops: EgressOp[] = [
+                { type: "I", rid: 1, msgid: "a", after: null, tokens: 1, typeTag: "text", bytes: "a" },
+                { type: "I", rid: 2, msgid: "b", after: 1, tokens: 1, typeTag: "text", bytes: "b" },
+                { type: "U", rid: 1, msgid: "a", bytes: "a2" },
+                { type: "U", rid: 1, msgid: "a", bytes: "a3" },
+            ];
+            egressStateAppend(db, "main", ops, 1);
+            egressStateAppend(db, "other", [...ops, { type: "U", rid: 1, msgid: "a", bytes: "other" }], 2);
+            const expected = egressStateAt(db, "main", 4);
+            assert.deepEqual(expected.map((r) => r.opSeq), [4, 2]);
+            const changes = () => db.prepare("SELECT total_changes() AS n").get();
+            const before = changes();
+            assert.deepEqual(egressStateRead(db, "main"), expected);
+            assert.deepEqual(changes(), before, "a valid view must not trigger a rebuild");
+
+            db.exec("UPDATE egress_state SET op_seq = 3 WHERE session_id = 'main' AND rid = 1");
+            assert.deepEqual(egressStateRead(db, "main"), expected);
+            assert.deepEqual(egressStateView(db, "main"), expected, "the stale copy was repaired from the flow");
+        } finally {
+            close(H);
+        }
+    });
+}
+
 test("rollback: every point — from 0 up — stays reconstructible from egress_flow (no base concept, 7773)", () => {
     const H = open();
     try {

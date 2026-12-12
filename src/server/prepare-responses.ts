@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import http from "node:http";
 import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
@@ -19,7 +20,7 @@ import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import type { CanonicalBaseHint } from "acp-kernel/wire";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../loop/adapter-responses.js";
-import { hasCleanFoldReconcileWitness, METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { type ReconcileOptions, hasCleanFoldReconcileWitness, METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0, type Stage0PrefixPinCache } from "../snapshot/stage0.js";
@@ -40,7 +41,7 @@ import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { autoFoldEngaged, autoFoldFloor, conversationPromptSections, externalSummaryEnabled, growthFoldingArmed, messageTimestampSections } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
-import { joinResponsesSystemSections } from "../responses-system-sections.js";
+import { joinResponsesSystemSections, RESPONSES_SYSTEM_SECTION_SEPARATOR } from "../responses-system-sections.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper, estimateResponsesInputArrayTokens } from "../preflight.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
@@ -76,6 +77,49 @@ function setActiveResponsesHints(sessionId: string, hints: (CanonicalBaseHint | 
     }, responsesCacheTtlMs());
     timer.unref?.();
     activeResponsesHints = { sessionId, hints, timer };
+}
+
+// Prepared DSH heads only, not mid-history developer items or settlement. Never
+// put the comparison state in session metadata (even on the legacy store).
+const dshPromptHistory = new WeakMap<Session, {
+    host: string; bili: string; assembled: string; list: string; definitions: string; order: string;
+}>();
+
+function observeDshPrompt(
+    session: Session,
+    host: { fp: string; chars: number },
+    assembled: string,
+    role: string,
+    tools: unknown[] | undefined,
+    catalog: string,
+    log: (level: string, msg: string) => void,
+): void {
+    const prev = dshPromptHistory.get(session);
+    const digest = (text: string) => createHash("sha256").update(text, "utf16le").digest("hex");
+    // Plugin mode never anchors the host. Exclude the joining divider so
+    // adding/removing the host alone cannot look like a bili prompt change.
+    const added = assembled.slice(host.chars + (host.chars ? RESPONSES_SYSTEM_SECTION_SEPARATOR.length : 0));
+    const bili = digest(added);
+    const system = digest(role + ":" + assembled);
+    const list = digest(tools === undefined ? "" : catalog);
+    if (prev && prev.host === host.fp && prev.bili === bili && prev.assembled === system && prev.list === list) return;
+    const rows = Array.isArray(tools) ? tools : [];
+    // Only a changed catalog needs the unordered multiset and ordered identities.
+    const { definitions, order } = prev?.list === list ? prev : {
+        definitions: digest(rows.map(t => digest(JSON.stringify(t))).sort().join("")),
+        order: digest(JSON.stringify(rows.map(t => {
+            const tool = t as { type?: unknown; name?: unknown } | null;
+            return [tool?.type, tool?.name];
+        }))),
+    };
+    dshPromptHistory.set(session, { host: host.fp, bili, assembled: system, list, definitions, order });
+    const changed = (before: string | undefined, after: string) => Number(before !== undefined && before !== after);
+    log("info", `[dsh-prompt] baseline=${Number(!prev)}`
+        + ` host.system=${changed(prev?.host, host.fp)} host.chars=${host.chars}`
+        + ` bili.added=${changed(prev?.bili, bili)} bili.chars=${added.length}`
+        + ` assembled.system=${changed(prev?.assembled, system)} assembled.chars=${assembled.length}`
+        + ` tools.list=${changed(prev?.list, list)} tools.defs=${changed(prev?.definitions, definitions)}`
+        + ` tools.order=${changed(prev?.order, order)} tools.count=${rows.length} tools.chars=${tools === undefined ? 0 : catalog.length}`);
 }
 
 export async function prepareResponses(
@@ -201,6 +245,7 @@ export async function prepareResponses(
     let tImgInEnd = tStripEnd;
     let tReconcileEnd = tStripEnd;
     let tTurnEnd = tStripEnd;
+    let dshDetail = "";
     let tFlushEnd = tStripEnd;
     let tRebuildEnd = tStripEnd;
     let seedMode: "hit" | "deferred" | "sync" | "none" = fastpathHit !== undefined ? "hit" : "none";
@@ -227,6 +272,7 @@ export async function prepareResponses(
     let toolsOut = parsed.tools;
     let transformOk = false;
     let responsesDevContent: string | undefined;
+    let dshHost: { fp: string; chars: number } | undefined;
     let sysNotes: string[] = [];
     // #3713: billed tokens of the #1638-masked mid-history sys/dev items — they
     // ride the rebuilt input verbatim yet enter neither projection.msgs nor
@@ -698,6 +744,8 @@ export async function prepareResponses(
             inboundImageReserve = imageReserveFromTotals(session, opts, imgOrigin, pPrior, pCount);
         }
         tImgInEnd = performance.now();
+        // The prefix guard and reconcile witness have different gates; a prefix HIT proves neither.
+        const trace = opts.log && pluginMode && (pluginAgentHeader(req.headers) ?? session.metadata.pluginAgent) === "dsh";
         let precomputedUpperChars: number | undefined;
         if (inc !== null && fastpathHit !== undefined && renderMsgs === msgs) {
             let prefixChars = fastpathHit.entry.prefixUpperChars;
@@ -747,6 +795,7 @@ export async function prepareResponses(
         // processTurn assigns fresh refs onto the compacted view instead of
         // poisoning anchors first.
         // #3686: host policy — a declared plugin host with a codex-shaped UA is not codex.
+        const tRecPrep = trace ? performance.now() : 0;
         const codexLane = !isCompactionTrigger && isCodexHost(req.headers);
         const dshLane = !isCompactionTrigger && laneDecisions.profile.compactsClientSide; // #3417 registry property (dsh native compaction, #2432)
         const pureAppendPrevLen = pureAppendTail !== undefined ? msgs.length - pureAppendTail : 0;
@@ -772,6 +821,7 @@ export async function prepareResponses(
                 return true;
             })();
         const pureAppendPrefixClean = pureAppendStrictClean || pureAppendResidualSafe;
+        const tRecGuard = trace ? performance.now() : 0;
         if ((codexLane || dshLane) && !pureAppendPrefixClean && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
             const localGap = foldCoverage(coveredBeforeLocalCompact, msgs.map((m) => m.id));
@@ -808,6 +858,7 @@ export async function prepareResponses(
         // post-turn archive below consumes the announced /__bili/plugin/compact
         // boundary (#395) against this pre-turn set. Mirrors the anthropic/openai/
         // google lanes — the responses lane was the only one missing the consumer.
+        const tRecCoverage = trace ? performance.now() : 0;
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         // #3587: keep native Pi compress carrier identity — plugin lanes re-send
         // their own compress call pairs; reconcile their ids before the re-anchor.
@@ -816,10 +867,36 @@ export async function prepareResponses(
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts).
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
-        reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessagesLazy: foldMode === "off" ? undefined : () => storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId), pureAppendTail: isCompactionTrigger ? undefined : pureAppendTail, suppressWitness: isCompactionTrigger });
+        const tRecCalls = trace ? performance.now() : 0;
+        const diagnostics: ReconcileOptions["diagnostics"] = trace ? {} : undefined;
+        let storedMs = 0, storedCalls = 0, rowsMs = 0, rowsCalls = 0;
+        const lazy = foldMode === "off" ? undefined : () => storedMessagesFor(session, sessionId, msgs);
+        const rows = foldMode === "off" ? undefined : storedRowLookupFor(sessionId);
+        const rec = reconcileFoldCoverage(session, msgs, {
+            mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount,
+            pureAppendTail: isCompactionTrigger ? undefined : pureAppendTail, suppressWitness: isCompactionTrigger,
+            diagnostics,
+            // Both are nested in recFold, not additive phases. Keep sources lazy
+            // and preserve unavailable (null/undefined) vs empty results.
+            storedMessagesLazy: !trace || !lazy ? lazy : () => {
+                const start = performance.now();
+                const result = lazy();
+                storedMs += performance.now() - start;
+                storedCalls++;
+                return result;
+            },
+            storedRowLookup: !trace || !rows ? rows : ids => {
+                const start = performance.now();
+                const result = rows(ids);
+                rowsMs += performance.now() - start;
+                rowsCalls++;
+                return result;
+            },
+        });
         tReconcileEnd = performance.now();
         if (!isCompactionTrigger) {
-            noteSystemPromptFingerprint(session, responsesClientSystem, { sessionId, log });
+            const hostFp = noteSystemPromptFingerprint(session, responsesClientSystem, { sessionId, log });
+            if (trace && hostFp !== undefined) dshHost = { fp: hostFp, chars: responsesClientSystem.length };
             // #2867: the mode-independent twin — lets the ledger classify a
             // forwarded-system flip as host-side vs proxy-projection-side.
             noteCanonicalSystemFingerprint(session, canonicalSysDev);
@@ -836,15 +913,34 @@ export async function prepareResponses(
         // #4528: processTurn is the largest single synchronous pass over the
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
+        const tTurnPlan = trace ? performance.now() : 0;
         await yieldToEventLoop();
+        const tTurnYield = trace ? performance.now() : 0;
         // #5293: re-anchor the nudge growth reference after a user-aborted turn (no-op otherwise).
         absorbAbortedTurnGrowth(session, tokenCount);
         // #6531: snapshot before the kernel pass so a 4xx reject of the
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
+        const contentStore = contentStoreOf(session);
+        const tTurnSetup = trace ? performance.now() : 0;
+        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore });
         tTurnEnd = performance.now();
+        if (diagnostics) {
+            const guard = pureAppendStrictClean ? "clean" : pureAppendResidualSafe ? "residual" : "miss";
+            dshDetail =
+                ` recPrep=${Math.round(tRecPrep - tImgInEnd)} recGuard=${Math.round(tRecGuard - tRecPrep)}`
+                + ` recCoverage=${Math.round(tRecCoverage - tRecGuard)} recCalls=${Math.round(tRecCalls - tRecCoverage)} recFold=${Math.round(tReconcileEnd - tRecCalls)}`
+                + ` recPlan=${Math.round(diagnostics.planMs ?? 0)} recArm=${diagnostics.arm ?? "none"} recSkippedAnchors=${diagnostics.skippedAnchors ?? 0} recSkippedHeadCanon=${diagnostics.skippedHeadCanon ?? 0}`
+                + ` recStored=${Math.round(storedMs)} recStoredN=${storedCalls} recRows=${Math.round(rowsMs)} recRowsN=${rowsCalls}`
+                + ` recHeadCanon=${diagnostics.headCanonReason ?? "none"} recRowIds=${diagnostics.rowIds ?? 0} recRowHits=${diagnostics.rowHits ?? 0}`
+                + ` recRowChars=${diagnostics.rowChars ?? 0} recImagesOutsideOrder=${diagnostics.imagesOutsideOrder ?? 0}`
+                + ` recTail=${pureAppendTail ?? "none"} recProof=${guard} recPath=${diagnostics.path} recMiss=${diagnostics.witnessMiss ?? "none"}`
+                + ` recKind=${rec.kind} recMissing=${rec.missing} recClaims=${rec.claims} recUnmatched=${rec.unmatched}`
+                + ` turnPlan=${Math.round(tTurnPlan - tReconcileEnd)} turnYield=${Math.round(tTurnYield - tTurnPlan)}`
+                + ` turnSetup=${Math.round(tTurnSetup - tTurnYield)} turnKernel=${Math.round(tTurnEnd - tTurnSetup)}`
+                + ` turnMsgs=${renderMsgs.length} turnBlocks=${activeBefore.size}`;
+        }
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
@@ -1269,7 +1365,16 @@ export async function prepareResponses(
         : 0;
     if (transformOk) {
         session.metadata.systemPromptTokens = sysToolsTokens + loadedToolTokens;
-        const catalogTokens = defaultCountTokens(JSON.stringify(toolsOut ?? []));
+        const catalog = JSON.stringify(toolsOut ?? []);
+        if (dshHost && !codexForge) {
+            try {
+                observeDshPrompt(session, dshHost, responsesDevContent ?? "", responsesProjection?.headRole ?? "developer", toolsOut, catalog, log);
+            } catch {
+                // Neither observation nor its logger may affect forwarding. Re-baseline after a gap.
+                dshPromptHistory.delete(session);
+            }
+        }
+        const catalogTokens = defaultCountTokens(catalog);
         const visibleTokens = defaultCountTokens(JSON.stringify(modelVisibleTools(toolsOut)));
         if (catalogTokens >= 50_000 || catalogTokens !== visibleTokens || loadedToolTokens > 0) {
             log("info", `[${sessionId}] tool-budget catalog~${catalogTokens} visible~${visibleTokens} loaded~${loadedToolTokens} instruction~${defaultCountTokens(responsesDevContent ?? "")} tokens (estimates; definitions preserved)`);
@@ -1342,7 +1447,7 @@ export async function prepareResponses(
     );
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     const tPostEnd = performance.now();
-    const phaseTimingSummary = `strip=${Math.round(tStripEnd - tPrep0)} proj=${Math.round(tProjEnd - tStripEnd)} s0=${Math.round(tStage0End - tProjEnd)} imgIn=${Math.round(tImgInEnd - tStage0End)} rec=${Math.round(tReconcileEnd - tImgInEnd)} turn=${Math.round(tTurnEnd - tReconcileEnd)} flush=${Math.round(tFlushEnd - tTurnEnd)} reb=${Math.round(tRebuildEnd - tFlushEnd)} post=${Math.round(tPostEnd - tRebuildEnd)} seed=${seedMode}`;
+    const phaseTimingSummary = `strip=${Math.round(tStripEnd - tPrep0)} proj=${Math.round(tProjEnd - tStripEnd)} s0=${Math.round(tStage0End - tProjEnd)} imgIn=${Math.round(tImgInEnd - tStage0End)} rec=${Math.round(tReconcileEnd - tImgInEnd)} turn=${Math.round(tTurnEnd - tReconcileEnd)} flush=${Math.round(tFlushEnd - tTurnEnd)} reb=${Math.round(tRebuildEnd - tFlushEnd)} post=${Math.round(tPostEnd - tRebuildEnd)} seed=${seedMode}${dshDetail}`;
     return {
         body: sentBodyStr,
         parsedBody: rebuilt,

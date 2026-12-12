@@ -46,7 +46,7 @@ import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
-import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
+import type { DeltaBlockTrace, DeltaWriteMarks, MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
 import type { CoreMessage, MessageContentStore } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
@@ -172,6 +172,51 @@ export const VERIFY_EVERY_INGESTS = 20;
  *  request-level warn keyed on message count, which cannot separate a fast
  *  big session from a slow small one. */
 const SLOW_INGEST_WARN_MS = 500;
+
+type IngestStage = "trust" | "watermark" | "probe" | "deltaPlan" | "deltaWrite" | "reanchorPlan" | "reanchorWrite" | "fullPlan" | "fullWrite";
+
+/** Each stage starts at most once. The next start closes even a refused or
+ *  throwing attempt; no per-row clocks or extra store reads. */
+class SyncIngestTrace {
+    private readonly starts: Partial<Record<IngestStage, number>> = {};
+    private plan?: ReturnType<typeof planIngest>;
+    readonly writeMarks: DeltaWriteMarks = {};
+    readonly blockTrace: DeltaBlockTrace = {};
+    trusted = 0;
+
+    enter(stage: IngestStage, plan?: ReturnType<typeof planIngest>): void {
+        this.starts[stage] = performance.now();
+        this.plan = plan;
+    }
+
+    describe(end: number, raw: boolean): string {
+        const stages = Object.entries(this.starts);
+        const times = stages.map(([name, start], i) => `${name}Ms=${Math.round((stages[i + 1]?.[1] ?? end) - start)}`).join(" ");
+        const p = this.plan;
+        if (!p) return times;
+        let writeTimes = "";
+        if (this.starts.deltaWrite !== undefined && this.starts.fullPlan === undefined) {
+            const start = this.starts.deltaWrite;
+            let prev = 0;
+            for (const [name, finish] of Object.entries(this.writeMarks)) {
+                const elapsed = Math.round(finish - start);
+                writeTimes += ` dw${name}Ms=${elapsed - prev}`;
+                prev = elapsed;
+            }
+            // The dw*Ms fields partition deltaWriteMs (not additional time).
+            // Keep the fixed enums/counts out of the ordered timestamp map.
+            writeTimes += ` dwExitMs=${Math.round(end - start) - prev}`;
+            const { decision, source, publish, proof, changedPayloads } = this.blockTrace;
+            if (decision) writeTimes += ` dwBlockDecision=${decision} dwBlockSource=${source} dwBlockProof=${proof} dwBlockPublish=${publish}`;
+            if (changedPayloads !== undefined) writeTimes += ` dwChangedPayloads=${changedPayloads}`;
+        }
+        // Only the final plan's existing lengths. session.metadataJson can be
+        // a lazy getter that serializes the entire cache ledger.
+        return `${times} raw=${Number(raw)} trusted=${this.trusted} tail=${p.tailSeqs?.length ?? 0} snapshot=${p.pluginSnapshotSeqs?.length ?? 0}` +
+            ` planRows=${p.messages.length} refs=${p.refs.length} blocks=${p.blocks.length} ccr=${p.ccrEntries.length}` +
+            ` ledgerLines=${p.metadataSplit?.cacheLedgerLinesLen ?? 0} slimMetaChars=${p.metadataSplit?.slimMetadataJson.length ?? 0}${writeTimes}`;
+    }
+}
 
 /** #4323: consecutive sampled drifts required before escalating. A one-off
  *  drift is transient external churn (the watermark clear below heals it);
@@ -700,6 +745,7 @@ export class UnifiedShadow {
             // a bad proxy (one reporter session: 0.8s and 14.5s saves at the
             // SAME ~3k msgs). Names the path so a spike is attributable
             // (delta fast path vs full fallback) without a profiler.
+            const trace = new SyncIngestTrace();
             const tIngestStart = performance.now();
             let ingestPath = "delta";
             phase = "ingest-delta";
@@ -716,10 +762,11 @@ export class UnifiedShadow {
             // latch releases, the delta resumes. Bounded cost (full ingest per
             // save) paid only by sessions whose views are already proven
             // divergent; healthy sessions never see it.
-            const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail);
+            const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail, trace);
             if (!deltaApplied) {
                 ingestPath = "full";
                 phase = "plan-ingest";
+                trace.enter("fullPlan");
                 const plan = planIngest(legacy);
                 phase = "ingest-session";
                 // #3285: only a raw-tail plan is the complete log — that is
@@ -733,16 +780,19 @@ export class UnifiedShadow {
                 // clear on its own (the incident behind #5408 sat frozen for
                 // 8h on exactly this shape).
                 const completeLog = hasRawTail || this.driftedSessions.has(legacy.id);
+                trace.enter("fullWrite", plan);
                 this.sync.ingestSession(plan, undefined, { completeLog });
             }
             this.stats.ingests++;
-            const ingestMs = Math.round(performance.now() - tIngestStart);
+            const tIngestEnd = performance.now();
+            const ingestMs = Math.round(tIngestEnd - tIngestStart);
             if (ingestMs > SLOW_INGEST_WARN_MS) {
                 // #5744: attach WAL forensics so a stall spike can be attributed
                 // to a checkpoint burst (multi-second tick inside the window)
                 // instead of per-row statement cost — read-only, warn path only.
                 const walSuffix = this.sync.walDiagnosticsSuffix() ?? "";
-                loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms${walSuffix} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (watermark missing/cleared or tail shape changed)`);
+                const verify = opts?.deferVerify ? "deferred" : opts?.asyncVerify ? "async" : "default";
+                loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms${walSuffix} ${trace.describe(tIngestEnd, hasRawTail)} verifyMode=${verify} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (watermark missing/cleared or tail shape changed)`);
             }
             // #3133 sampled verification: ingest integrity is already guarded
             // by the SQLite write path; the read-back digest is a migration
@@ -845,6 +895,17 @@ export class UnifiedShadow {
         const job: { gen: number; timer: ReturnType<typeof setTimeout> | null } = { gen, timer: null };
         this.activeAsyncVerify.set(id, job);
 
+        // The first "slice" formerly read the whole metadata/ledger, all refs,
+        // side tables and compared both headers synchronously. On long DSH
+        // turns that timer can already be due before the next HTTP poll. Give
+        // queued sockets one poll first, then preempt between the expensive
+        // reads. Every re-entry uses the same generation and staleness gates
+        // as the existing block/message slices; never keep a transaction open.
+        const splitHeader = snapshot.metadata?.pluginAgent === "dsh" && (snapshot.lastMessages?.length ?? 0) >= 1024;
+        const queuedAt = performance.now();
+        let pollPending = splitHeader;
+        let sessionRow: SessionRow | undefined;
+        let refs: RefRow[] | undefined;
         let verifier: BatchedViewVerification | null = null;
         let blockOffset = 0;
         let blocksDone = false;
@@ -868,12 +929,31 @@ export class UnifiedShadow {
             job.timer = null;
             if (this.closed || this.sync === null || this.activeAsyncVerify.get(id)?.gen !== gen) return;
             if (abortIfStale()) return;
+            if (pollPending) {
+                pollPending = false;
+                scheduleNext();
+                return;
+            }
+            const sliceStart = performance.now();
+            let phase = "blocks";
             try {
-                const sliceStart = performance.now();
                 if (verifier === null) {
-                    const sessionRow = this.sync.getSessionRow(id);
-                    if (!sessionRow) throw new Error(`session row missing after ingest: ${id}`);
-                    verifier = new BatchedViewVerification(snapshot, sessionRow, this.sync.getRefs(id), this.sync.getDeadRefs(id), this.sync.getCcrEntries(id), this.sync.getStateFields(id), this.sync.getOrphanViews(id) ?? {});
+                    if (!sessionRow) {
+                        phase = "session";
+                        sessionRow = this.sync.getSessionRow(id) ?? undefined;
+                        if (!sessionRow) throw new Error(`session row missing after ingest: ${id}`);
+                        if (splitHeader) { scheduleNext(); return; }
+                    }
+                    if (!refs) {
+                        phase = "refs";
+                        refs = this.sync.getRefs(id);
+                        if (splitHeader) { scheduleNext(); return; }
+                    }
+                    phase = "header";
+                    verifier = new BatchedViewVerification(snapshot, sessionRow, refs, this.sync.getDeadRefs(id), this.sync.getCcrEntries(id), this.sync.getStateFields(id), this.sync.getOrphanViews(id) ?? {});
+                    // Do not pin hydrated ledger JSON or ref rows across bulk verification.
+                    sessionRow = undefined;
+                    refs = undefined;
                     if (abortIfStale()) return;
                     scheduleNext();
                     return;
@@ -892,6 +972,7 @@ export class UnifiedShadow {
                         return;
                     }
                 }
+                phase = "messages";
                 while (msgOffset < verifier.messageSeqs.length) {
                     if (abortIfStale()) return;
                     const seqs = verifier.messageSeqs.slice(msgOffset, msgOffset + VERIFY_BATCH_SIZE);
@@ -906,11 +987,24 @@ export class UnifiedShadow {
                 if (abortIfStale()) return;
                 this.activeAsyncVerify.delete(id);
                 this.stats.verifySamples++;
+                phase = "finish";
                 const verified = verifier.finish();
                 this.applyVerificationOutcome(snapshot, verified);
             } catch (err) {
                 this.activeAsyncVerify.delete(id);
                 if (!this.closed) this.noteIngestFailure(err, "verify-sample", id);
+            } finally {
+                if (splitHeader) {
+                    const took = performance.now() - sliceStart;
+                    // A slow slice may belong to a job cancelled on the very
+                    // next tick. Log it now, not only at successful completion.
+                    if (took >= 50 || phase === "session" || phase === "refs" || phase === "header") {
+                        try {
+                            loggerLog("info", `[dsh-verify-ms] phase=${phase} queuedAtMs=${Math.round(performance.timeOrigin + queuedAt)}` +
+                                ` sliceAtMs=${Math.round(performance.timeOrigin + sliceStart)} took=${took.toFixed(1)}`);
+                        } catch { /* diagnostics must not affect verification */ }
+                    }
+                }
             }
         };
 
@@ -1008,19 +1102,23 @@ export class UnifiedShadow {
      *  routes to `false` (→ the caller's full ingest); failures here must
      *  never throw into record(), whose catch counts toward disabling the
      *  shadow — a watermark hiccup is not a storage health problem. */
-    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean): boolean {
+    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean, trace: SyncIngestTrace): boolean {
         if (this.sync === null) return false;
         try {
             // #3285 (2026-11-21 per-session): prime THIS session's trust
             // before reading the watermark — a foreign-set watermark
             // (previous process) must not vouch for its rows; own watermarks
             // stay trusted (idempotent, no second write).
+            trace.enter("trust");
             this.sync.primeIngestTrust(legacy.id);
+            trace.enter("watermark");
             const mark = this.sync.ingestWatermark(legacy.id);
             if (!mark) return false;
+            trace.trusted = mark.tailSeqs.length;
             // The pre-transaction probe is an optimization (skip building a
             // doomed plan); ingestSession re-verifies the boundary inside
             // BEGIN IMMEDIATE, which is the authoritative check.
+            trace.enter("probe");
             const boundary = this.sync.probeIngestBoundary(legacy.id, mark.seq);
             if (!boundary) return false;
             // #3919: the head slot of the trusted prefix rides the same
@@ -1035,9 +1133,13 @@ export class UnifiedShadow {
                 if (headMsgId === null) return false;
                 head = { msgId: headMsgId };
             }
+            trace.enter("deltaPlan");
             const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head);
             if (plan) {
+                trace.enter("deltaWrite", plan);
                 const applied = this.sync.ingestSession(plan, {
+                    writeMarks: trace.writeMarks,
+                    blockTrace: trace.blockTrace,
                     trustedSeq: mark.seq,
                     boundaryMsgId: boundary.msgId,
                     boundaryHash: boundary.contentHash,
@@ -1053,8 +1155,10 @@ export class UnifiedShadow {
             // gates stay authoritative there); any in-txn doubt returns the
             // caller to the exact full path.
             if (!hasRawTail) {
+                trace.enter("reanchorPlan");
                 const rp = planIngestReanchor(legacy);
                 if (rp) {
+                    trace.enter("reanchorWrite", rp);
                     const applied = this.sync.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs });
                     if (applied) this.stats.deltaIngests++;
                     return applied;

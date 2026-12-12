@@ -665,11 +665,14 @@ function assertStateTwinOfFlow(db: SqliteDatabase, sessionId: string): void {
     // newest U applied to it). (Correlated subquery on purpose: a bare
     // aggregate over the join would emit one NULL-rid "empty aggregate"
     // row for a session with NO rows — a phantom the old check tripped on.)
+    // The equality fixes one rid. Grouping by it prevents SQLite's MAX shortcut
+    // from walking the session's op_seq index backwards for every live row.
     const seqPairs = db
         .prepare(
             `SELECT s.rid, s.op_seq AS so,
                     COALESCE((SELECT MAX(f2.op_seq) FROM egress_flow f2
-                               WHERE f2.session_id = s.session_id AND f2.rid = s.rid AND f2.row_type IN ('I','U')), 0) AS fo
+                               WHERE f2.session_id = s.session_id AND f2.rid = s.rid AND f2.row_type IN ('I','U')
+                               GROUP BY f2.rid), 0) AS fo
                FROM egress_state s
               WHERE s.session_id = ?`,
         )

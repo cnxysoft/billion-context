@@ -107,7 +107,7 @@ const SPARSE_REMAP_MAX_ROWS = 128;
  *  still ship with — see sqlite3.MAX_BIND_PARAMS. */
 const REF_STMT_MAX_PARAMS = 700;
 const REF_PREFIX_MIN_ROWS = 8192;
-const REF_PREFIX_MAX_ROWS = 65536;
+const REF_PREFIX_PAGE_ROWS = 16384;
 
 /** #4796: rows per batch of gc()'s zero-ref CAS sweep. Sized so one batch's
  *  page churn stays modest even when the store is dominated by multi-MB
@@ -437,6 +437,59 @@ export interface GcPlan {
     pageSize: number;
 }
 
+interface BlockStamp {
+    token: number;
+    mainSchema: number;
+    tempSchema: number;
+}
+
+// Each certified session owns one transactional TEMP row. Invalidate BOTH
+// sides of moves, including REPLACE's implicit victim (its DELETE triggers
+// need not fire). All ordinary unique keys include session_id; an explicit
+// rowid conflict can cross sessions, so look up the victim BEFORE the write.
+// An ignored insert may over-invalidate, which only costs an exact read.
+const BLOCK_PROOF_DDL = [
+    "CREATE TEMP TABLE bili_block_proof (session_id TEXT PRIMARY KEY, token INTEGER NOT NULL) WITHOUT ROWID",
+    ...["blocks", "messages"].flatMap(table => {
+        const victim = `(SELECT session_id FROM main.${table} WHERE rowid = NEW.rowid)`;
+        const watch = (event: string, keys: string) =>
+            `CREATE TEMP TRIGGER bili_watch_${table}_${event} BEFORE ${event} ON main.${table} ` +
+            `BEGIN DELETE FROM bili_block_proof WHERE session_id IN (${keys}); END`;
+        return [
+            watch("INSERT", `NEW.session_id, ${victim}`),
+            watch("UPDATE", `OLD.session_id, NEW.session_id, ${victim}`),
+            watch("DELETE", "OLD.session_id"),
+        ];
+    }),
+];
+// sqlite_temp_master normalizes away TEMP. Check definitions, not just names.
+const BLOCK_PROOF_SQL = new Set(BLOCK_PROOF_DDL.map(sql => sql.replace("CREATE TEMP ", "CREATE ")));
+
+type StoredBlockRow = {
+    block_id: string; ord: number; start_seq: number; end_seq: number;
+    start_ref: number | null; end_ref: number | null; tier: number;
+    summary_hash: string; one_hash: string | null; supersedes_block_id: string | null;
+    active: number; created_at: number; covered_hash: string; payload_json: string;
+    has_summary: number; start_msgid: string | null; end_msgid: string | null;
+};
+
+type BlockDecision = "hit" | "egress" | "envelope" | "cold" | "external" | "versionUnknown" | "count" | "covered" |
+    "order" | "bounds" | "refs" | "summary" | "metadata" | "coverage" | "payload" | "aggregate";
+export interface DeltaBlockTrace {
+    decision?: BlockDecision;
+    source?: "skip" | "snapshot" | "sql";
+    proof?: "none" | "unstamped" | "unavailable" | "localChange" | "valid";
+    changedPayloads?: number;
+    publish?: "keep" | "replace" | "clear";
+}
+
+type RefDiffPath = "Cached" | "Proven" | "Diff";
+export type DeltaWriteMarks = Partial<Record<
+    "Begin" | "Check" | "Session" | "Fields" | "Ledger" | "Messages" |
+    "BlockMeta" | "BlockCheck" | "BlockProbe" | "BlockRead" | "BlockMap" | "BlockDiff" | "BlockSpans" | "Blocks" |
+    "DeadRefs" | `Refs${RefDiffPath}` | "Ccr" | "BlockStamp" | "Commit" | "Publish" | "Wal", number
+>>;
+
 export interface IngestSessionInput {
     session: SessionRow;
     messages: MessageRow[];
@@ -720,6 +773,7 @@ export class UnifiedStore {
     private readonly messageReadStatements = new Map<string, ReturnType<SqliteDatabase["prepare"]>>();
     private readonly committedRefPrefixes = new Map<string, { rawIds: string[]; refs: string[]; refNums: (number | null)[] }>();
     private lastDataVersion: number | null = null;
+    private nextBlockToken = 0;
     private static readonly MAX_FIELD_CACHE_SESSIONS = 64;
     /** Compact per-session committed fingerprints (len + sha256 hex, ~70 B/field)
      *  so steady-state saves skip redundant SQLite reads/writes without retaining
@@ -728,22 +782,8 @@ export class UnifiedStore {
     private readonly committedMetadataFields = new Map<string, Map<string, { len: number; hash: string }>>();
     private readonly committedLedgerLines = new Map<string, { len: number; firstHash: string; midHash: string; lastHash: string }>();
     private readonly committedBlockSnapshots = new Map<string, {
-        entries: Array<{
-            blockId: string;
-            ord: number;
-            startSeq: number;
-            endSeq: number;
-            startRef: number | null;
-            endRef: number | null;
-            tier: number;
-            summaryHash: string;
-            oneHash: string | null;
-            supersedesBlockId: string | null;
-            active: boolean;
-            createdAt: number;
-            coveredHash: string;
-            payloadJson: string;
-        }>;
+        entries: StoredBlockRow[];
+        stamp?: BlockStamp;
         coveredIds: Set<string>;
         count: number;
         maxOrd: number;
@@ -1440,22 +1480,70 @@ export class UnifiedStore {
     /** SQLite increments PRAGMA data_version whenever another connection
      *  commits a write to this database. MUST be called INSIDE BEGIN IMMEDIATE
      *  so no concurrent process can commit between the check and our writes. */
-    private syncDataVersionCaches(): void {
+    private syncDataVersionCaches(): "external" | "versionUnknown" | undefined {
         try {
             const row = this.db.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined;
             const ver = typeof row?.data_version === "number" ? row.data_version : null;
-            if (ver === null || (this.lastDataVersion !== null && ver !== this.lastDataVersion)) {
+            const invalidation = ver === null ? "versionUnknown" : this.lastDataVersion !== null && ver !== this.lastDataVersion ? "external" : undefined;
+            if (invalidation) {
                 this.clearFieldCaches();
                 this.committedRefPrefixes.clear();
                 this.committedBlockSnapshots.clear();
             }
             this.lastDataVersion = ver;
+            return invalidation;
         } catch {
             this.clearFieldCaches();
             this.committedRefPrefixes.clear();
             this.committedBlockSnapshots.clear();
             this.lastDataVersion = null;
+            return "versionUnknown";
         }
+    }
+
+    /** Inside the ingest transaction, alongside the external data_version
+     *  fence. total_changes() cannot distinguish an unrelated write from an
+     *  edit to a covered row. TEMP watchers can, including for direct SQL.
+     *  A fresh token on EVERY publication (even keep) means outer rollback
+     *  restores an older token, never a match for the released savepoint. */
+    private blockChangeStamp(sessionId: string, publish: boolean): BlockStamp | undefined {
+        try {
+            // Even an unrelated trigger could mutate blocks AFTER their diff.
+            // Never certify with one installed, or with shadowed main tables.
+            if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' LIMIT 1").get()) return undefined;
+            const objects = this.db.prepare(
+                "SELECT name, sql FROM sqlite_temp_master WHERE type='trigger' OR name COLLATE NOCASE IN ('bili_block_proof','blocks','messages')",
+            ).all() as { name: string; sql: string }[];
+            if (!objects.length && publish) {
+                // All or none, even when an engine refuses TEMP triggers.
+                this.db.transaction(() => this.db.exec(BLOCK_PROOF_DDL.join("; ")));
+            } else if (objects.length !== BLOCK_PROOF_SQL.size || objects.some(o => !BLOCK_PROOF_SQL.has(o.sql))) {
+                // Dropping just the TEMP table leaves its watchers attached to
+                // main. Restore their empty target BEFORE preparing any DML.
+                if (!objects.some(o => o.name === "bili_block_proof") && objects.some(o => BLOCK_PROOF_SQL.has(o.sql))) {
+                    this.db.exec(BLOCK_PROOF_DDL[0]);
+                }
+                return undefined;
+            }
+            const mainSchema = (this.db.prepare("PRAGMA main.schema_version").get() as { schema_version: number }).schema_version;
+            const tempSchema = (this.db.prepare("PRAGMA temp.schema_version").get() as { schema_version: number }).schema_version;
+            if (!Number.isSafeInteger(mainSchema) || !Number.isSafeInteger(tempSchema)) return undefined;
+            if (publish) {
+                // A custom UNIQUE index could make REPLACE evict another
+                // session without a rowid conflict or a DELETE callback.
+                const crossSession = this.db.prepare(`SELECT 1 FROM pragma_index_list(?, 'main') AS i
+                    WHERE i."unique" AND NOT EXISTS (SELECT 1 FROM pragma_index_xinfo(i.name, 'main')
+                        WHERE key AND name='session_id' AND coll='BINARY') LIMIT 1`);
+                if (crossSession.get("messages") || crossSession.get("blocks")) return undefined;
+                const token = ++this.nextBlockToken;
+                if (!Number.isSafeInteger(token)) return undefined;
+                this.db.prepare("INSERT OR REPLACE INTO temp.bili_block_proof VALUES (?, ?)").run(sessionId, token);
+                return { token, mainSchema, tempSchema };
+            }
+            const row = this.db.prepare("SELECT token FROM temp.bili_block_proof WHERE session_id=?").get(sessionId) as { token: number } | undefined;
+            return { token: row?.token ?? 0, mainSchema, tempSchema };
+        } catch { /* unavailable proof (including rolled-back TEMP DDL): read the rows */ }
+        return undefined;
     }
 
     /** #6785 step 8: row-backed CompressionState fields — one row per field,
@@ -1883,14 +1971,13 @@ export class UnifiedStore {
      *  keep the authoritative-set discipline.
      */
 
-    /** Retired-row count per session, recorded by the last ingest —
-     *  a change means a covered id's live span may have moved, so the
-     *  steady-state shortcut must not apply. */
-    private retiredCountMemo = new Map<string, number>();
+    /** Egress does not use the legacy block snapshot. Preserve its existing
+     *  retirement guard separately from the transactional legacy proof. */
+    private readonly retiredCountMemo = new Map<string, number>();
 
     ingestSession(
         input: IngestSessionInput,
-        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
+        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[]; writeMarks?: DeltaWriteMarks; blockTrace?: DeltaBlockTrace },
         opts?: { completeLog?: boolean; envelopeImport?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
@@ -1913,6 +2000,8 @@ export class UnifiedStore {
             // non-armed sessions have no egress op log either).
             return this.ingestCoreSessionOnly(s, input, opts);
         }
+        const marks = delta?.writeMarks;
+        const blockTrace = delta?.blockTrace;
         let refCacheUpdate: { mode: "append"; added: RefRow[] } | { mode: "replace"; rows: RefRow[] } | null = null;
         type BlockSnapshotValue = NonNullable<ReturnType<UnifiedStore["committedBlockSnapshots"]["get"]>>;
         let blockCacheUpdate: BlockSnapshotValue | "keep" | "clear" = "clear";
@@ -1920,13 +2009,23 @@ export class UnifiedStore {
         let metadataFieldsCacheUpdate: Map<string, { len: number; hash: string }> | "clear" = "clear";
         let ledgerLinesCacheUpdate: { len: number; firstHash: string; midHash: string; lastHash: string } | null | "clear" = "clear";
         let retiredCountUpdate: number | undefined;
+        let nextBlockStamp: BlockStamp | undefined;
         const metadataSplit =
             this.metadataSplitTablesPresent && input.metadataSplit && !input.metadataSplit.invalidated
                 ? input.metadataSplit
                 : undefined;
         const metadataJsonToStore = metadataSplit ? metadataSplit.slimMetadataJson : s.metadataJson;
         const runIngest = (): boolean => this.db.transaction((): boolean => {
-            this.syncDataVersionCaches();
+            if (marks) marks.Begin = performance.now();
+            const invalidation = this.syncDataVersionCaches();
+            // Fence local changes at BEGIN IMMEDIATE, before any ingest writes.
+            const prior = this.committedBlockSnapshots.get(s.sessionId);
+            const expected = prior?.stamp;
+            const stamp = this.nextBlockToken > 0 ? this.blockChangeStamp(s.sessionId, false) : undefined;
+            const localProof = stamp !== undefined && expected !== undefined && stamp.token === expected.token &&
+                stamp.mainSchema === expected.mainSchema && stamp.tempSchema === expected.tempSchema;
+            if (blockTrace) blockTrace.proof = !prior ? "none" : !expected ? "unstamped" :
+                !stamp ? "unavailable" : localProof ? "valid" : "localChange";
             let messages: MessageRow[];
             let watermark: number | null;
             let fullExistingRows: { seq: number; msg_id: string; identity: string; retired_at: number | null }[] | undefined;
@@ -2151,6 +2250,7 @@ export class UnifiedStore {
                     }
                 }
             }
+            if (marks) marks.Check = performance.now();
             // Lineage belongs to the first parent, including its nullable fork
             // point. Later metadata must not reparent or mix the stored pair.
             this.db
@@ -2235,17 +2335,22 @@ export class UnifiedStore {
                     orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null),
                 });
 
+            if (marks) marks.Session = performance.now();
             // #6785 step 8: row-backed kstate fields ride the same tx (the
             // column keeps only the bounded fields — see splitKstate).
             stateFieldsCacheUpdate = this.applyStateFields(s.sessionId, input.stateFields ?? {}, input.stateFieldHashes);
             if (metadataSplit) {
                 metadataFieldsCacheUpdate = this.applyMetadataFields(s.sessionId, metadataSplit.fields, metadataSplit.fieldHashes);
+                if (marks) marks.Fields = performance.now();
                 ledgerLinesCacheUpdate = this.applyCacheLedgerLines(s.sessionId, metadataSplit);
             } else {
+                if (marks) marks.Fields = performance.now();
                 this.clearMetadataSplitRows(s.sessionId);
                 metadataFieldsCacheUpdate = "clear";
                 ledgerLinesCacheUpdate = "clear";
             }
+
+            if (marks) marks.Ledger = performance.now();
 
             // Identity index (#2960 R2.1): claim (namespace, conversation_id)
             // → session_id. ON CONFLICT DO NOTHING — first claimant wins; while
@@ -2308,6 +2413,8 @@ export class UnifiedStore {
                 }
             }
 
+            if (marks) marks.Messages = performance.now();
+
             // blocks: the incoming set is AUTHORITATIVE. Upsert alone leaves
             // rows for blocks that no longer exist (e.g. #2695 zombie reaping
             // via reapDestroyedSubstrate) — they would resurrect on every
@@ -2321,30 +2428,37 @@ export class UnifiedStore {
             // block matches our committed snapshot, no newly appended delta
             // message falls inside any block's coverage, and the DB row summary
             // matches, skip loading multi-MiB payload_json rows altogether.
-            if (!egressOn && delta !== undefined && opts?.envelopeImport !== true && this.blocksUnchangedOnDelta(s.sessionId, input.blocks, messages)) {
+            if (marks) marks.BlockMeta = performance.now();
+            const decision = egressOn ? "egress" : opts?.envelopeImport ? "envelope" : !delta ? "full" :
+                invalidation ?? this.deltaBlockDecision(s.sessionId, input.blocks, messages, marks, blockTrace);
+            if (blockTrace && decision !== "full") blockTrace.decision = decision;
+            if (marks) {
+                if (marks.BlockCheck === undefined) marks.BlockCheck = performance.now();
+                else marks.BlockProbe = performance.now();
+            }
+            // Never re-certify a dirty snapshot via aggregate-only equality.
+            // For zero blocks COUNT(*) alone proves there is nothing to reuse.
+            if (decision === "hit" && (localProof || input.blocks.length === 0)) {
+                if (blockTrace) blockTrace.source = "skip";
                 blockCacheUpdate = "keep";
             } else {
-            // #5744: ONE full-row read serves both the stale sweep and the
-            // unchanged-row skip below (previously: 1 hash-only sweep read +
-            // 1 point read per block per save).
-            type StoredBlockRow = {
-                block_id: string; ord: number; start_seq: number; end_seq: number;
-                start_ref: number | null; end_ref: number | null; tier: number;
-                summary_hash: string; one_hash: string | null; supersedes_block_id: string | null;
-                active: number; created_at: number; covered_hash: string; payload_json: string;
-                summary_bytes: Buffer | null; start_msgid: string | null; end_msgid: string | null;
-            };
-            const storedBlocks = new Map<string, StoredBlockRow>();
-            for (const row of this.db
+            // Active blocks can change just survivedCount on every turn. Reuse
+            // only the proven prior ROWS, not the decision: the exact diff,
+            // coordinate resolution, CAS accounting and writes still run below.
+            const reuse = decision === "payload" && localProof && prior !== undefined;
+            if (blockTrace) blockTrace.source = reuse ? "snapshot" : "sql";
+            const rows = reuse ? prior.entries : this.db
                 .prepare(
                     "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, " +
                     "summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, " +
-                    "summary_bytes, start_msgid, end_msgid " +
+                    "summary_bytes IS NOT NULL AS has_summary, start_msgid, end_msgid " +
                     "FROM blocks WHERE session_id = ?",
                 )
-                .all(s.sessionId) as StoredBlockRow[]) {
-                storedBlocks.set(row.block_id, row);
-            }
+                .all(s.sessionId) as StoredBlockRow[];
+            if (marks && !reuse) marks.BlockRead = performance.now();
+            const storedBlocks = new Map<string, StoredBlockRow>();
+            for (const row of rows) storedBlocks.set(row.block_id, row);
+            if (marks) marks.BlockMap = performance.now();
             // #5898 review (P3): rebuild the O(1) membership set the
             // pre-#5744 code had — a per-stored-block Array.some over the
             // incoming blocks is O(stored×incoming) string compares on the
@@ -2383,13 +2497,18 @@ export class UnifiedStore {
             // session, 400-600 ms) and the per-block re-stamp loop are both
             // pure overhead. Compared here (one memcmp per block) instead of
             // after the fact, because the span work runs BEFORE the loop.
-            let blocksUnchanged = !skipIncomingBlocks && storedBlocks.size === input.blocks.length;
+            // #4801: equal retired counts do not prove equal live spans (two
+            // generations can swap). Full saves can retire/reactivate DURING
+            // ingest, so recheck the token here. Deltas already took the hit
+            // above or must resolve at least the newly covered ids below.
+            let blocksUnchanged = !skipIncomingBlocks && storedBlocks.size === input.blocks.length &&
+                (egressOn || (!delta && localProof && this.blockChangeStamp(s.sessionId, false)?.token === expected.token));
             if (blocksUnchanged) {
                 for (const b of input.blocks) {
                     const ex = storedBlocks.get(b.blockId);
                     if (
                         !ex ||
-                        ex.summary_bytes === null ||
+                        ex.has_summary === 0 ||
                         ex.ord !== b.ord ||
                         ex.tier !== b.tier ||
                         ex.summary_hash !== b.summaryHash ||
@@ -2407,10 +2526,7 @@ export class UnifiedStore {
                     }
                 }
             }
-            // #4801 guard: a retirement re-demotes covered ids (the stored
-            // bound may no longer be the live one), so any change in the
-            // retired-row count since the last ingest forces the exact path.
-            if (blocksUnchanged) {
+            if (egressOn && blocksUnchanged) {
                 const retiredRow = this.db
                     .prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ? AND retired_at IS NOT NULL")
                     .get(s.sessionId) as { c: number };
@@ -2418,6 +2534,7 @@ export class UnifiedStore {
                 if (this.retiredCountMemo.get(s.sessionId) !== retiredCount) blocksUnchanged = false;
                 retiredCountUpdate = retiredCount;
             }
+            if (marks) marks.BlockDiff = performance.now();
             // The span map is read ONLY by boundsForCovered — the
             // non-egress path. An egress-on session binds its bounds to the
             // flow view instead, so resolving every covered id through
@@ -2438,7 +2555,7 @@ export class UnifiedStore {
                         } catch { /* malformed payload: no covered ids to resolve */ }
                     }
                     if (!ids) continue;
-                    if (delta !== undefined) {
+                    if (delta !== undefined && localProof) {
                         const ex = storedBlocks.get(b.blockId);
                         if (ex !== undefined && ex.covered_hash === b.coveredHash && ex.start_seq >= 0 && ex.end_seq >= 0) {
                             let touched = false;
@@ -2490,6 +2607,7 @@ export class UnifiedStore {
                     }
                 }
             }
+            if (marks) marks.BlockSpans = performance.now();
             const boundsForCovered = (block: BlockRow): [number, number] => {
                 const reused = reusedBounds.get(block);
                 if (reused !== undefined) return reused;
@@ -2523,6 +2641,9 @@ export class UnifiedStore {
                         egressPos = new Map();
                     }
                 }
+                // No possible match, including when the gate is off. Don't
+                // decode every payload just to look it up in an empty map.
+                if (egressPos.size === 0) return [null, null];
                 let lo = -1;
                 let hi = -1;
                 let loId: string | null = null;
@@ -2593,9 +2714,8 @@ export class UnifiedStore {
             const blockCoords = new Map<string, { startSeq: number; endSeq: number; startMsgid: string | null; endMsgid: string | null }>();
             const nextBlockEntries: BlockSnapshotValue["entries"] = [];
             const nextCoveredIds = new Set<string>();
-            const keepCachedBlocksOnUnchanged = blocksUnchanged && !skipIncomingBlocks && !egressOn && this.committedBlockSnapshots.has(s.sessionId);
-            if (keepCachedBlocksOnUnchanged) blockCacheUpdate = "keep";
-            let canCacheBlocks = !skipIncomingBlocks && !egressOn && !keepCachedBlocksOnUnchanged;
+            if (blocksUnchanged && !egressOn) blockCacheUpdate = "keep";
+            let canCacheBlocks = !skipIncomingBlocks && !egressOn && !blocksUnchanged;
             let nextMaxOrd = -1;
             let nextActiveSum = 0;
             let nextMaxCreatedAt = -1;
@@ -2603,53 +2723,14 @@ export class UnifiedStore {
                 if (skipIncomingBlocks) continue;
                 const unchangedRow = blocksUnchanged ? storedBlocks.get(b.blockId) : undefined;
                 if (unchangedRow) {
-                    // Nothing to re-stamp (see blocksUnchanged): the stored
-                    // coordinates ARE the resolved ones. Still warm
-                    // committedBlockSnapshots when absent so subsequent delta
-                    // saves stay on the zero-SQL blocksUnchangedOnDelta path.
+                    // Legacy unchanged rows already have a certified snapshot.
+                    // Egress needs the stored coordinates for its flow diff.
                     blockCoords.set(b.blockId, {
                         startSeq: unchangedRow.start_seq,
                         endSeq: unchangedRow.end_seq,
                         startMsgid: unchangedRow.start_msgid,
                         endMsgid: unchangedRow.end_msgid,
                     });
-                    if (canCacheBlocks) {
-                        if (unchangedRow.start_seq < 0 || unchangedRow.end_seq < 0) {
-                            canCacheBlocks = false;
-                        } else {
-                            let covIds: readonly string[] | undefined = b.coveredIds;
-                            if (covIds === undefined) {
-                                try {
-                                    const cov = JSON.parse(b.payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                                    covIds = [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])];
-                                } catch { /* malformed payload */ }
-                            }
-                            if (covIds !== undefined) {
-                                nextBlockEntries.push({
-                                    blockId: b.blockId,
-                                    ord: b.ord,
-                                    startSeq: unchangedRow.start_seq,
-                                    endSeq: unchangedRow.end_seq,
-                                    startRef: b.startRef ?? null,
-                                    endRef: b.endRef ?? null,
-                                    tier: b.tier,
-                                    summaryHash: unchangedRow.summary_hash,
-                                    oneHash: unchangedRow.one_hash ?? null,
-                                    supersedesBlockId: b.supersedesBlockId ?? null,
-                                    active: b.active,
-                                    createdAt: b.createdAt,
-                                    coveredHash: b.coveredHash,
-                                    payloadJson: b.payloadJson,
-                                });
-                                if (b.ord > nextMaxOrd) nextMaxOrd = b.ord;
-                                if (b.active) nextActiveSum += 1;
-                                if (b.createdAt > nextMaxCreatedAt) nextMaxCreatedAt = b.createdAt;
-                                for (const id of covIds) nextCoveredIds.add(id);
-                            } else {
-                                canCacheBlocks = false;
-                            }
-                        }
-                    }
                     continue;
                 }
                 let bStartSeq: number;
@@ -2688,8 +2769,9 @@ export class UnifiedStore {
                 // #7439-2 self-contained columns: a row already stamped with
                 // UNCHANGED coverage carries its stored values forward (no
                 // view read, no rewrite); anything else is (re-)computed.
-                const selfContainedStale = ex !== undefined && ex.payload_json === b.payloadJson
-                    && ex.summary_bytes !== null && ex.start_msgid !== null && ex.end_msgid !== null;
+                const samePayload = ex !== undefined && ex.payload_json === b.payloadJson;
+                const selfContainedStale = ex !== undefined && samePayload
+                    && ex.has_summary === 1 && ex.start_msgid !== null && ex.end_msgid !== null;
                 let bStartMsgid: string | null;
                 let bEndMsgid: string | null;
                 if (selfContainedStale) {
@@ -2717,11 +2799,11 @@ export class UnifiedStore {
                     ex.active === (b.active ? 1 : 0) &&
                     ex.created_at === b.createdAt &&
                     ex.covered_hash === b.coveredHash &&
-                    ex.payload_json === b.payloadJson &&
+                    samePayload &&
                     // summary_hash is the content address of these bytes (putContent
                     // hashes them), so a matching hash already proves equality — decoding
                     // 118 MB of stored summary text per save was the block phase's cost.
-                    ex.summary_bytes !== null &&
+                    ex.has_summary === 1 &&
                     (ex.start_msgid ?? null) === bStartMsgid &&
                     (ex.end_msgid ?? null) === bEndMsgid) {
                     // unchanged row
@@ -2782,21 +2864,16 @@ export class UnifiedStore {
                     if (finalSummaryHash === undefined || effStartSeq < 0 || effEndSeq < 0) {
                         canCacheBlocks = false;
                     } else {
+                        // Mirror the effective UPSERT, including COALESCE on
+                        // each coordinate independently (partial legacy stamps).
                         nextBlockEntries.push({
-                            blockId: b.blockId,
-                            ord: b.ord,
-                            startSeq: effStartSeq,
-                            endSeq: effEndSeq,
-                            startRef: b.startRef ?? null,
-                            endRef: b.endRef ?? null,
-                            tier: b.tier,
-                            summaryHash: finalSummaryHash,
-                            oneHash: finalOneHash,
-                            supersedesBlockId: b.supersedesBlockId ?? null,
-                            active: b.active,
-                            createdAt: b.createdAt,
-                            coveredHash: b.coveredHash,
-                            payloadJson: b.payloadJson,
+                            block_id: b.blockId, ord: b.ord, start_seq: effStartSeq, end_seq: effEndSeq,
+                            start_ref: b.startRef ?? null, end_ref: b.endRef ?? null, tier: b.tier,
+                            summary_hash: finalSummaryHash, one_hash: finalOneHash, has_summary: 1,
+                            supersedes_block_id: b.supersedesBlockId ?? null, active: b.active ? 1 : 0,
+                            created_at: b.createdAt, covered_hash: b.coveredHash, payload_json: b.payloadJson,
+                            start_msgid: bStartMsgid ?? ex?.start_msgid ?? null,
+                            end_msgid: bEndMsgid ?? ex?.end_msgid ?? null,
                         });
                         if (b.ord > nextMaxOrd) nextMaxOrd = b.ord;
                         if (b.active) nextActiveSum += 1;
@@ -2870,7 +2947,7 @@ export class UnifiedStore {
                 }
             }
             }
-
+            if (marks) marks.Blocks = performance.now();
 
             // dead_refs: tombstones can be LIFTED (backing message
             // reappears) — the array is authoritative, so rows at ords the
@@ -2884,6 +2961,8 @@ export class UnifiedStore {
                     upsertDeadRef.run(s.sessionId, d.ord, d.ref, d.refNum, d.recordedAt);
                 }
             }
+
+            if (marks) marks.DeadRefs = performance.now();
 
             // refs: the incoming array is AUTHORITATIVE — native compaction
             // and the #2695 zombie reap renumber byRaw/byRef (survivors move
@@ -2914,8 +2993,8 @@ export class UnifiedStore {
             // mid-batch and rolls the whole ingest back. If a future producer
             // can reorder survivors upward, add a delete-all fallback around
             // the write phase below.
-            const { goneRefIds, touchedRefs, prefixMatched } = this.diffRefs(s.sessionId, input.refs, delta !== undefined);
-            refCacheUpdate = prefixMatched && goneRefIds.length === 0
+            const { goneRefIds, touchedRefs, refPath } = this.diffRefs(s.sessionId, input.refs, delta !== undefined);
+            refCacheUpdate = refPath === "Cached" && goneRefIds.length === 0
                 ? { mode: "append", added: touchedRefs }
                 : { mode: "replace", rows: input.refs };
             if (goneRefIds.length > 0) {
@@ -2945,6 +3024,8 @@ export class UnifiedStore {
                         .run(...params);
                 }
             }
+
+            if (marks) marks[`Refs${refPath}`] = performance.now();
 
             // ccr_entries: the content store is a map whose keys can be
             // dropped — the final state must be EXACTLY the incoming set.
@@ -3001,6 +3082,12 @@ export class UnifiedStore {
                     .prepare("INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)")
                     .run(s.sessionId, e.ord, e.key, hash, orig);
             }
+            if (marks) marks.Ccr = performance.now();
+            if (input.blocks.length && this.lastDataVersion !== null &&
+                (typeof blockCacheUpdate !== "string" || (blockCacheUpdate === "keep" && localProof))) {
+                nextBlockStamp = this.blockChangeStamp(s.sessionId, true);
+            }
+            if (marks) marks.BlockStamp = performance.now();
             return true;
         });
         let ok = false;
@@ -3016,9 +3103,13 @@ export class UnifiedStore {
             }
         }
         if (ok) {
+            if (marks) marks.Commit = performance.now();
             this.updateCommittedRefPrefix(s.sessionId, refCacheUpdate);
             if (blockCacheUpdate === "clear") this.committedBlockSnapshots.delete(s.sessionId);
             else if (blockCacheUpdate !== "keep") this.committedBlockSnapshots.set(s.sessionId, blockCacheUpdate);
+            const committed = this.committedBlockSnapshots.get(s.sessionId);
+            if (committed) committed.stamp = nextBlockStamp;
+            if (blockTrace) blockTrace.publish = typeof blockCacheUpdate === "string" ? blockCacheUpdate : "replace";
             if (stateFieldsCacheUpdate !== null) UnifiedStore.setBoundedCache(this.committedStateFields, s.sessionId, stateFieldsCacheUpdate);
             if (metadataFieldsCacheUpdate === "clear") this.committedMetadataFields.delete(s.sessionId);
             else UnifiedStore.setBoundedCache(this.committedMetadataFields, s.sessionId, metadataFieldsCacheUpdate);
@@ -3026,39 +3117,38 @@ export class UnifiedStore {
             else UnifiedStore.setBoundedCache(this.committedLedgerLines, s.sessionId, ledgerLinesCacheUpdate);
             if (retiredCountUpdate !== undefined) UnifiedStore.setBoundedCache(this.retiredCountMemo, s.sessionId, retiredCountUpdate);
             else this.retiredCountMemo.delete(s.sessionId);
+            if (marks) marks.Publish = performance.now();
             this.maybeCheckpointWal();
+            if (marks) marks.Wal = performance.now();
         }
         return ok;
     }
 
-    private blocksUnchangedOnDelta(sessionId: string, blocks: readonly BlockRow[], deltaMessages: readonly MessageRow[]): boolean {
+    private deltaBlockDecision(
+        sessionId: string, blocks: readonly BlockRow[], deltaMessages: readonly MessageRow[],
+        marks?: DeltaWriteMarks, trace?: DeltaBlockTrace,
+    ): BlockDecision {
         const cached = this.committedBlockSnapshots.get(sessionId);
-        if (cached === undefined || cached.entries.length !== blocks.length) return false;
+        if (!cached) return "cold";
+        if (cached.entries.length !== blocks.length) return "count";
         for (const m of deltaMessages) {
-            if (cached.coveredIds.has(m.msgId)) return false;
+            if (cached.coveredIds.has(m.msgId)) return "covered";
         }
+        let changedPayloads = 0;
         for (let i = 0; i < blocks.length; i++) {
             const b = blocks[i]!;
             const c = cached.entries[i]!;
-            if (
-                c.blockId !== b.blockId ||
-                c.ord !== b.ord ||
-                c.startSeq < 0 ||
-                c.endSeq < 0 ||
-                c.startRef !== (b.startRef ?? null) ||
-                c.endRef !== (b.endRef ?? null) ||
-                c.tier !== b.tier ||
-                c.summaryHash !== b.summaryHash ||
-                c.oneHash !== (b.oneHash ?? null) ||
-                c.supersedesBlockId !== (b.supersedesBlockId ?? null) ||
-                c.active !== b.active ||
-                c.createdAt !== b.createdAt ||
-                c.coveredHash !== b.coveredHash ||
-                c.payloadJson !== b.payloadJson
-            ) {
-                return false;
-            }
+            if (c.block_id !== b.blockId || c.ord !== b.ord) return "order";
+            if (c.start_seq < 0 || c.end_seq < 0) return "bounds";
+            if (c.start_ref !== (b.startRef ?? null) || c.end_ref !== (b.endRef ?? null)) return "refs";
+            if (c.summary_hash !== b.summaryHash || c.one_hash !== (b.oneHash ?? null) || c.has_summary !== 1) return "summary";
+            if (c.tier !== b.tier || c.supersedes_block_id !== (b.supersedesBlockId ?? null) ||
+                c.active !== (b.active ? 1 : 0) || c.created_at !== b.createdAt) return "metadata";
+            if (c.covered_hash !== b.coveredHash) return "coverage";
+            if (c.payload_json !== b.payloadJson) changedPayloads++;
         }
+        if (trace) trace.changedPayloads = changedPayloads;
+        if (marks) marks.BlockCheck = performance.now();
         const summary = this.db
             .prepare(
                 "SELECT COUNT(*) AS n, COALESCE(MAX(ord), -1) AS max_ord, COALESCE(SUM(active), 0) AS active_sum, COALESCE(MAX(created_at), -1) AS max_created FROM blocks WHERE session_id = ?",
@@ -3069,7 +3159,7 @@ export class UnifiedStore {
             summary.max_ord === cached.maxOrd &&
             summary.active_sum === cached.activeSum &&
             summary.max_created === cached.maxCreatedAt
-        );
+        ) ? (changedPayloads ? "payload" : "hit") : "aggregate";
     }
 
     private updateCommittedRefPrefix(
@@ -3114,7 +3204,35 @@ export class UnifiedStore {
         this.committedRefPrefixes.set(sessionId, { rawIds, refs, refNums });
     }
 
-    private diffRefs(sessionId: string, refs: RefRow[], isDelta = false): { goneRefIds: string[]; touchedRefs: RefRow[]; prefixMatched: boolean } {
+    // Prove the entire stored prefix in the write transaction, including EOF.
+    // Seek only past ords already proven contiguous; never skip a gap or an extra row.
+    private provenRefPrefixLength(sessionId: string, refs: readonly RefRow[]): number {
+        let matched = 0;
+        for (;;) {
+            const limit = Math.min(REF_PREFIX_PAGE_ROWS, refs.length - matched + 1);
+            const stmt = this.db.prepare(
+                `SELECT count(*) AS n, json_group_array(json_array(ord, raw_id, ref, ref_num)) AS prefix
+                 FROM (SELECT ord, raw_id, ref, ref_num FROM refs WHERE session_id = ?${matched ? " AND ord > ?" : ""} ORDER BY ord LIMIT ?)`,
+            );
+            let proof: { n: number; prefix: string };
+            try {
+                proof = (matched ? stmt.get(sessionId, matched - 1, limit) : stmt.get(sessionId, limit)) as typeof proof;
+            } catch (err) {
+                // SQLite can read a BLOB in a TEXT column, but JSON cannot represent it.
+                if (/JSON cannot hold BLOB values|string or blob too big/i.test(String(err))) return 0;
+                throw err;
+            }
+            if (matched + proof.n > refs.length) return 0;
+            const page = refs.slice(matched, matched + proof.n);
+            if (!page.every((r, i) => r.ord === matched + i && (r.refNum === null || Number.isSafeInteger(r.refNum))) ||
+                JSON.stringify(page.map((r) => [r.ord, r.rawId, r.ref, r.refNum])) !== proof.prefix) return 0;
+            matched += proof.n;
+            if (proof.n < limit) return matched;
+        }
+    }
+
+    private diffRefs(sessionId: string, refs: RefRow[], isDelta = false): { goneRefIds: string[]; touchedRefs: RefRow[]; refPath: RefDiffPath } {
+        let cachedMismatch = false;
         if (isDelta) {
             const cached = this.committedRefPrefixes.get(sessionId);
             if (cached !== undefined && cached.rawIds.length > 0 && refs.length >= cached.rawIds.length) {
@@ -3130,33 +3248,21 @@ export class UnifiedStore {
                         last.raw_id === cached.rawIds[n - 1] &&
                         last.ref === cached.refs[n - 1] &&
                         last.ref_num === cached.refNums[n - 1]) {
-                        let same = true;
                         for (let i = 0; i < n; i++) {
                             const r = refs[i]!;
                             if (r.ord !== i || r.rawId !== cached.rawIds[i] || r.ref !== cached.refs[i] || r.refNum !== cached.refNums[i]) {
-                                same = false;
+                                cachedMismatch = true;
                                 break;
                             }
                         }
-                        if (same) return { goneRefIds: [], touchedRefs: refs.slice(n), prefixMatched: true };
+                        if (!cachedMismatch) return { goneRefIds: [], touchedRefs: refs.slice(n), refPath: "Cached" };
                     }
                 }
             }
         }
-        // Compare the complete ordered prefix inside the write transaction.
-        // One aggregate avoids allocating a JS object for every unchanged row.
-        if (refs.length >= REF_PREFIX_MIN_ROWS && refs.length <= REF_PREFIX_MAX_ROWS) {
-            const proof = this.db.prepare(
-                `SELECT count(*) AS n, json_group_array(json_array(ord, raw_id, ref, ref_num)) AS prefix
-                 FROM (SELECT ord, raw_id, ref, ref_num FROM refs WHERE session_id = ? ORDER BY ord LIMIT ?)`,
-            ).get(sessionId, refs.length + 1) as { n: number; prefix: string };
-            if (proof.n > 0 && proof.n <= refs.length) {
-                const prefix = refs.slice(0, proof.n);
-                if (prefix.every((r) => r.refNum === null || Number.isSafeInteger(r.refNum)) &&
-                    JSON.stringify(prefix.map((r) => [r.ord, r.rawId, r.ref, r.refNum])) === proof.prefix) {
-                    return { goneRefIds: [], touchedRefs: refs.slice(proof.n), prefixMatched: false };
-                }
-            }
+        if (!cachedMismatch && refs.length >= REF_PREFIX_MIN_ROWS) {
+            const n = this.provenRefPrefixLength(sessionId, refs);
+            if (n > 0) return { goneRefIds: [], touchedRefs: refs.slice(n), refPath: "Proven" };
         }
         const oldRefs = new Map<string, { ord: number; ref: string; refNum: number | null }>();
         for (const row of this.db
@@ -3175,7 +3281,7 @@ export class UnifiedStore {
             }
         }
         for (const rawId of oldRefs.keys()) goneRefIds.push(rawId);
-        return { goneRefIds, touchedRefs, prefixMatched: false };
+        return { goneRefIds, touchedRefs, refPath: "Diff" };
     }
 
     /** L1 witness probe: a sampled fingerprint of the FIRST live ids (the

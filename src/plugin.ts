@@ -6,6 +6,7 @@ import type { ServerResponse } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { isProxy } from "node:util/types";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { stampEgressSeqs } from "./server/egress-lane-io.js";
@@ -24,7 +25,7 @@ import { hasDecompressImageRef } from "./decompress-shared.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 import { composeStreamFilters, containsBiliInternalText, containsDsmlLeakText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createDsmlLeakFilter, createIdentityStreamFilter, createLeadingNewlineFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartDsmlLeak, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
-import { log as loggerLog } from "./logger.js";
+import { log as loggerLog, type Logger } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
 import { ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "./store.js";
 import { formatProtectedMass, uncoveredAudit, type ProtectedMassLedger } from "./uncovered.js";
@@ -729,7 +730,11 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
         };
         let changed = false;
         const prev = session.pluginSnapshot;
-        if (!prev || session.metadata.publicSnapshotCapped === true) {
+        const capped = session.metadata.publicSnapshotCapped === true;
+        if (capped && cap > 0 && snapshotProvesOverCap(original, cap)) {
+            dropOverCap();
+            changed = true;
+        } else if (!prev || capped) {
             // First write (fresh session, lazy-persist restore gap) or recovery
             // after a cap-drop. Measure BEFORE cloning so an over-cap history
             // pays one serialize, not clone + serialize.
@@ -1386,6 +1391,53 @@ type ForkRequest = {
     // Only rides WITH prefixMsgIds; >= messageCount normalizes to "no drift".
     driftFrom?: number;
 };
+
+// Prove a cap drop from this request alone. stableJson counts UTF-16 units,
+// not UTF-8 bytes; escaping can only increase string/key lengths. Never store
+// this lower bound. An inconclusive or non-data prefix needs the exact path.
+function snapshotProvesOverCap(messages: CoreMessage[], cap: number): boolean {
+    let units = 0;
+    let budget = 1_048_576;
+    function visit(value: unknown, depth: number): boolean {
+        if (typeof value === "string") {
+            units += value.length + 2;
+            return true;
+        }
+        if (value === null || typeof value === "boolean" || typeof value === "number") {
+            units += 1;
+            return true;
+        }
+        if (typeof value !== "object" || depth > 16 || isProxy(value)) return false;
+        const prototype = Object.getPrototypeOf(value);
+        if (Array.isArray(value)) {
+            if (prototype !== Array.prototype || Object.hasOwn(value, "map") || Object.hasOwn(value, "constructor")) return false;
+            units += 2 + Math.max(0, value.length - 1);
+            for (let i = 0; i < value.length; i++) {
+                if (--budget < 0) return false;
+                const item = Object.getOwnPropertyDescriptor(value, i);
+                if (!item || !Object.hasOwn(item, "value") || !visit(item.value, depth + 1)) return false;
+                // Finish the entire row first: stableJson filters all keys
+                // before reading the sorted values, so a getter could rewrite them.
+                if (depth === 0 && units > cap) break;
+            }
+            return true;
+        }
+        if (prototype !== Object.prototype && prototype !== null) return false;
+        units += 2;
+        let comma = 0;
+        for (const key of Object.keys(value)) {
+            if (--budget < 0) return false;
+            const field = Object.getOwnPropertyDescriptor(value, key);
+            if (!field || !Object.hasOwn(field, "value")) return false;
+            if (field.value === undefined) continue;
+            units += comma + key.length + 3;
+            comma = 1;
+            if (!visit(field.value, depth + 1)) return false;
+        }
+        return true;
+    }
+    return visit(messages, 0) && units > cap;
+}
 
 function stableJson(value: unknown): string {
     if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
@@ -2243,6 +2295,7 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         if (trustedOrigin !== undefined && trustedOrigin.length > 0) h["access-control-allow-origin"] = trustedOrigin;
         return h;
     };
+    const started = performance.now();
     let session = await resolveForkConversation(conversationId);
     const entry = conversations.get(conversationId);
     let viaFallback = false;
@@ -2300,8 +2353,10 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     const observation = currentContextObservation(session);
     const contextTokensSource = observation?.source ?? "unavailable";
     const contextTokens = observation?.tokens ?? null;
+    const revisionAt = performance.now();
     let sessionRevision: string | null = null;
     try { sessionRevision = sessionRevisionOf(session); } catch {}
+    const turnAt = performance.now();
     const mem = session.transient?.pluginMessages;
     const modelContextLimit = typeof limit === "number" && limit > 0 ? limit : 0;
     // #387: the remembered nudge is a prepare-time snapshot. A compress tool
@@ -2349,6 +2404,7 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     // ledger opt-in (protectedMass param); this panel is on-demand, so the
     // one extra relaxed offer pass is paid only when a human asks for /acp.
     // Advisory: any failure just omits the line.
+    const auditAt = performance.now();
     let protectedMass: ProtectedMassLedger | undefined;
     let protectedMassLine: string | undefined;
     if (messages.length > 0) {
@@ -2373,6 +2429,7 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     // #532/#3862: host-measured system+tools overhead (prepare-time, same
     // source as estimateInputTokens) — shared by the panel text below AND the
     // structured context view, so both surfaces classify identically.
+    const panelAt = performance.now();
     const sysTokRaw = session.metadata.systemPromptTokens;
     const systemPromptTokens = typeof sysTokRaw === "number" && Number.isFinite(sysTokRaw) && sysTokRaw > 0 ? sysTokRaw : 0;
     const contextView = buildContextView({ nudge, systemPromptTokens, limit: modelContextLimit, session, protectedMass });
@@ -2497,6 +2554,14 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         webUrl: webUrl ?? null,
         lastSeen: session.lastSeen,
     }));
+    const finished = performance.now();
+    if (finished - started >= 50 && session.metadata.pluginAgent === "dsh") {
+        try {
+            deps.log("info", `[dsh-panel-ms] startedAtMs=${Math.round(performance.timeOrigin + started)}` +
+                ` resolve=${(revisionAt - started).toFixed(1)} revision=${(turnAt - revisionAt).toFixed(1)}` +
+                ` turn=${(auditAt - turnAt).toFixed(1)} audit=${(panelAt - auditAt).toFixed(1)} panel=${(finished - panelAt).toFixed(1)}`);
+        } catch { /* status is already on the wire */ }
+    }
 }
 
 export async function handlePluginTool(
@@ -4733,6 +4798,120 @@ function googleFrameHasNonText(ev: Record<string, unknown>): boolean {
     return false;
 }
 
+type ResponsesWriteKind = "text" | "delta" | "completed";
+
+/** One normal DSH Responses attempt. All offsets are monotonic milliseconds from
+ * dispatch, not from prepare/forward. Observe the existing reader AFTER the
+ * runaway guard, never tee or parse again. Chunk gaps include local processing
+ * and downstream stalls; read waits and drain waits help distinguish them.
+ * Missing observations stay absent (in particular, no invented zero TTFT).
+ * Only fixed labels, counters and times ever reach the logger. */
+export class DshResponsesStreamTiming {
+    private readonly start: number;
+    private readonly ms: Record<string, number> = {};
+    private failure?: "failed" | "incomplete" | "pipe_error";
+    private chunks = 0;
+    private deltas = 0;
+    private waits = 0;
+    private waitTotal = 0;
+    private textTail = false;
+
+    constructor(private readonly log: Logger, private readonly now = () => performance.now()) {
+        this.start = now();
+    }
+
+    elapsed(): number { return this.now() - this.start; }
+    headers(): void { this.ms.headersMs = this.elapsed(); }
+
+    // The 250ms timer races the response. Measure the synchronous relay call,
+    // not just SQLite: a prior durability flush can make this a no-op. Never
+    // count the idempotent finally call a second time. A timer overlap is NOT
+    // a measure of upstream latency lost (headers are observed on this loop).
+    commit(start: number, timerDue?: number): void {
+        const m = this.ms;
+        if (m.commitStartMs !== undefined) return;
+        m.commitStartMs = start;
+        m.commitEndMs = this.elapsed();
+        if (timerDue !== undefined) m.commitTimerLagMs = Math.max(0, start - timerDue);
+    }
+    eof(): void { this.ms.eofMs = this.elapsed(); }
+    pipeError(): void { this.failure = "pipe_error"; }
+    releasingTextTail(): void { this.textTail = true; }
+
+    chunk(readStart: number): void {
+        const t = this.elapsed();
+        const m = this.ms;
+        m.firstChunkMs ??= t;
+        if (this.chunks > 0) m.maxChunkGapMs = Math.max(m.maxChunkGapMs ?? 0, t - m.lastChunkMs);
+        this.chunks++;
+        m.lastChunkMs = t;
+        m.maxReadWaitMs = Math.max(m.maxReadWaitMs ?? 0, t - readStart);
+    }
+
+    event(ev: Record<string, unknown>): ResponsesWriteKind | undefined {
+        const type = ev.type;
+        if (type === "error" || type === "response.failed" || ev.error) this.failure = "failed";
+        if (type === "response.incomplete") this.failure = "incomplete";
+        if (type === "response.completed") {
+            const response = ev.response as Record<string, unknown> | undefined;
+            if (response?.error || (response?.status != null && response.status !== "completed")) this.failure = "failed";
+            this.ms.completedMs ??= this.elapsed();
+            return "completed";
+        }
+        if (typeof ev.delta !== "string" || !ev.delta.length) return;
+        const text = type === "response.output_text.delta";
+        if (!text && type !== "response.reasoning_summary_text.delta" && type !== "response.reasoning_text.delta" &&
+            type !== "response.function_call_arguments.delta" && type !== "response.custom_tool_call_input.delta" && type !== "response.refusal.delta") return;
+        const t = this.elapsed();
+        const m = this.ms;
+        m.firstDeltaMs ??= t;
+        if (text) m.firstTextDeltaMs ??= t;
+        if (this.deltas > 0) m.maxDeltaGapMs = Math.max(m.maxDeltaGapMs ?? 0, t - m.lastDeltaMs);
+        this.deltas++;
+        m.lastDeltaMs = t;
+        return text ? "text" : "delta";
+    }
+
+    // A false return from write still accepted this frame. It is the NEXT
+    // write that must wait. This is not a claim of socket delivery.
+    wrote(kind?: ResponsesWriteKind): void {
+        const t = this.elapsed();
+        const m = this.ms;
+        m.firstWriteMs ??= t;
+        if (kind === "completed") m.completedWriteMs ??= t;
+        if (kind === "text" || this.textTail) m.firstTextWriteMs ??= t;
+        if (kind === "text" || kind === "delta" || this.textTail) {
+            m.firstDeltaWriteMs ??= t;
+            m.lastDeltaWriteMs = t;
+        }
+        this.textTail = false;
+    }
+
+    backpressure(wait: Promise<void>): void {
+        const start = this.elapsed();
+        this.waits++;
+        // Observe the existing drain/close/error wait, without extending it.
+        void wait.then(() => {
+            const duration = this.elapsed() - start;
+            this.waitTotal += duration;
+            this.ms.maxBackpressureMs = Math.max(this.ms.maxBackpressureMs ?? 0, duration);
+        });
+    }
+
+    finish(closed: boolean): void {
+        const m = this.ms;
+        m.endMs = this.elapsed();
+        m.backpressureMs = this.waitTotal;
+        const outcome = closed ? "client_closed" : this.failure ??
+            (m.completedWriteMs !== undefined && m.eofMs !== undefined ? "completed" : "missing_completed");
+        for (const key of Object.keys(m)) m[key] = Math.round(m[key] * 100) / 100;
+        this.log("info", "[dsh-responses-stream-timing] " + JSON.stringify({
+            outcome, fetchAtMs: Math.round(performance.timeOrigin + this.start), chunks: this.chunks,
+            deltas: this.deltas, backpressureCount: this.waits, ...m,
+        }));
+    }
+}
+
 /**
  * Plugin-mode Responses passthrough with render-tag stripping (#206 parity
  * for VERBATIM plugin streams). In plugin mode the native tool loop owns the
@@ -4774,6 +4953,7 @@ export async function pipePluginResponsesWithStrip(
     // #7666: degenerate-terminal retry budget (compress.degenerateRetry.
     // maxAttempts, three-level resolved by the caller). See the chat-pipe twin.
     degenerateRetryMaxAttempts?: number,
+    timing?: DshResponsesStreamTiming,
 ): Promise<void> {
     let reader = stream.getReader();
     let decoder = new TextDecoder("utf-8");
@@ -4930,6 +5110,7 @@ export async function pipePluginResponsesWithStrip(
         if (res.destroyed || res.writableEnded) return false;
         let next: ReadableStream<Uint8Array> | null = null;
         try {
+            timing = undefined; // Even a failed refetch would mix attempts.
             next = await refetch();
         } catch (e) {
             log?.(`[plugin] zero-byte cut retry failed (${e instanceof Error ? e.message : String(e)}); falling through to the truncation signal (#2171)`);
@@ -4957,11 +5138,15 @@ export async function pipePluginResponsesWithStrip(
         buf = "";
         return true;
     };
-    const write = (s: string): Promise<void> => {
+    const write = (s: string, kind?: ResponsesWriteKind): Promise<void> => {
         if (res.destroyed || res.writableEnded) return Promise.resolve();
         forwardedAny = true;
-        if (!res.write(Buffer.from(s, "utf8"))) {
-            return awaitDrain(res);
+        const ready = res.write(Buffer.from(s, "utf8"));
+        timing?.wrote(kind);
+        if (!ready) {
+            const wait = awaitDrain(res);
+            timing?.backpressure(wait);
+            return wait;
         }
         return Promise.resolve();
     };
@@ -5026,6 +5211,7 @@ export async function pipePluginResponsesWithStrip(
             answerProse += tail;
             const meta = inRetry && heldItemId !== undefined ? { ...lastDeltaMeta, item_id: heldItemId, output_index: heldOutputIndex } : (lastDeltaMeta ?? {});
             appendReplyDelta(meta, tail);
+            timing?.releasingTextTail();
             return `data: ${JSON.stringify({ type: "response.output_text.delta", ...meta, delta: tail })}\n\n` + after;
         }
         return after;
@@ -5203,6 +5389,7 @@ export async function pipePluginResponsesWithStrip(
               : `[plugin] degenerate terminal turn (no visible output); retrying${attemptNote} with a continuation nudge (#732/#821)`);
         let next: ReadableStream<Uint8Array> | null = null;
         try {
+            timing = undefined; // Even a failed refetch would mix attempts.
             next = await refetch();
         } catch (e) {
             log?.(`[plugin] degenerate-terminal retry failed (${e instanceof Error ? e.message : String(e)}); passing the empty turn through`);
@@ -5267,11 +5454,14 @@ export async function pipePluginResponsesWithStrip(
         }
         return out;
     };
+    let closed = false;
     try {
         let pendingFinal: string | null = null;
         for (;;) {
+            const readStart = timing?.elapsed() ?? 0;
             const { done, value } = await reader.read();
             if (done) {
+                timing?.eof();
                 // #2171: an EOF with nothing client-visible yet is safely
                 // re-issuable — try the one-shot retry before giving up.
                 if (!hostOwnsTruncationRecovery && !sawTerminal && !res.destroyed && !res.writableEnded && (await retryZeroByteCut())) continue;
@@ -5283,7 +5473,10 @@ export async function pipePluginResponsesWithStrip(
                 buf = "";
                 pendingFinal = resolved;
             } else {
-                if (value && value.length > 0) diagBytes += value.byteLength;
+                if (value && value.length > 0) {
+                    timing?.chunk(readStart);
+                    diagBytes += value.byteLength;
+                }
                 pendingFinal = value && value.length > 0 ? decoder.decode(value, { stream: true }) : null;
             }
             if (pendingFinal !== null) {
@@ -5318,6 +5511,7 @@ export async function pipePluginResponsesWithStrip(
                     }
                     diagEvents++;
                     if (typeof ev["type"] === "string") diagPushType(ev["type"] as string);
+                    const kind = timing?.event(ev);
                     const sample = usageFromSseEvent(ev);
                     if (sample) mergeUsageSample(acc, sample);
                     const type = ev["type"];
@@ -5468,13 +5662,13 @@ export async function pipePluginResponsesWithStrip(
                             const credit = session.stats.compressCreditTokens ?? 0;
                             recordContextObservation(session, Math.max(0, acc.inputTokens - credit), credit > 0 ? "estimate" : "usage");
                         }
-                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n");
+                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n", kind);
                         continue;
                     }
                     if (type === "response.output_text.delta" && typeof ev["delta"] === "string") {
                         const delta = ev["delta"] as string;
                         if (delta.length === 0) {
-                            await write(rawEvent + "\n\n");
+                            await write(rawEvent + "\n\n", kind);
                             continue;
                         }
                         // Whole-field emission head (m00885): the filter's
@@ -5490,7 +5684,7 @@ export async function pipePluginResponsesWithStrip(
                             appendReplyDelta(ev, delta);
                             // #2190: residue audit — see the twin above.
                             if (delta.length > 0 && containsEchoResidue(delta)) loggerLog("warn", `[tag-echo] fast path forwarded echo-residue-shaped bytes (#2190): ${delta.slice(0, 80).replace(/\n/g, " ")}`);
-                            await write(rawEvent + "\n\n");
+                            await write(rawEvent + "\n\n", kind);
                             continue;
                         }
                         const clean = tagFilter.push(delta);
@@ -5509,12 +5703,12 @@ export async function pipePluginResponsesWithStrip(
                         answerProse += clean;
                         appendReplyDelta(ev, clean);
                         if (clean === delta && !retryRewritePending()) {
-                            await write(rawEvent + "\n\n");
+                            await write(rawEvent + "\n\n", kind);
                             continue;
                         }
                         const rebuilt = { ...ev, delta: clean };
                         rewriteRetryIds(rebuilt);
-                        await write(rebuildEvent(rawEvent, rebuilt));
+                        await write(rebuildEvent(rawEvent, rebuilt), kind);
                         continue;
                     }
                     // Reasoning summary deltas are the thinking channel —
@@ -5526,14 +5720,14 @@ export async function pipePluginResponsesWithStrip(
                         const v = ev["delta"] as string;
                         appendReplyDelta(ev, v, true);
                         if (v.length > 0) proseAcc += v;
-                        await write(rawEvent + "\n\n");
+                        await write(rawEvent + "\n\n", kind);
                         continue;
                     }
                     // #2248: raw exit — unrecognized event types never enter the
                     // filter. Tool-call argument streams are user intent (#1039)
                     // and are excluded from the audit.
                     if (!responsesFrameHasToolCalls(ev)) auditRawForward(rawEvent);
-                    await write(rawEvent + "\n\n");
+                    await write(rawEvent + "\n\n", kind);
                 }
             }
             if (done) break;
@@ -5556,12 +5750,16 @@ export async function pipePluginResponsesWithStrip(
         // #721 → #2563: never leave the stream hanging on a missing done-family
         // event. Permitlist hosts (pi) get the raw cut for their native
         // classifier; everyone else gets the in-band error frame.
-        if (!sawTerminal && !res.destroyed && !res.writableEnded) {
+        // The truncation emitter ends the response itself; sample before that.
+        closed = res.destroyed || res.writableEnded;
+        if (!sawTerminal && !closed) {
             if (session) noteTruncatedUpstream(session, "responses", "eof");
             emitUpstreamTruncation(res, "responses", false, log, buildTruncationDiag("eof"), transparentTruncationApplies(session));
             return;
         }
     } catch (e) {
+        closed = res.destroyed || res.writableEnded;
+        timing?.pipeError();
         settleUsage();
         maybeSummarizeStrips();
         settleWitnesses();
@@ -5590,6 +5788,7 @@ export async function pipePluginResponsesWithStrip(
     } finally {
         reader.releaseLock();
         res.end();
+        try { timing?.finish(closed); } catch { /* diagnostics cannot fail a completed stream */ }
     }
 }
 
