@@ -4202,19 +4202,12 @@ export class UnifiedStore {
             retireSibling ??= this.db.prepare(
                 "UPDATE messages SET retired_at = ? WHERE session_id = ? AND msg_id = ? AND content_hash = ? AND seq <> ? AND retired_at IS NULL",
             );
-            const retiredAt = Date.now();
-            const retiredRes = retireSibling.run(retiredAt, s.sessionId, r.msgId, r.to, r.seq);
-            if (messageIds === undefined && retiredRes.changes > 0) {
-                for (const row of existing) {
-                    if (row.msg_id === r.msgId && row.content_hash === r.to && row.seq !== r.seq && row.retired_at === null) {
-                        row.retired_at = retiredAt;
-                    }
-                }
-            }
-            // A retired duplicate still occupies the triple (the constraint
-            // is not partial): it is byte-identical, so dropping the row and
-            // its media mappings loses nothing. Rare path; common case stays
-            // single-statement above.
+            retireSibling.run(Date.now(), s.sessionId, r.msgId, r.to, r.seq);
+            // A retired duplicate still occupies the triple. The same indexed
+            // lookup below finds both already-retired rows and rows just retired
+            // above. They are deleted in this transaction and excluded from the
+            // returned snapshot by deletedSeqs, so no in-memory retirement or
+            // per-repair scan of the existing ledger is needed.
             selectLeftovers ??= this.db.prepare(
                 "SELECT seq FROM messages WHERE session_id = ? AND msg_id = ? AND content_hash = ? AND seq <> ? AND retired_at IS NOT NULL",
             );

@@ -20,7 +20,7 @@ import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IncomingImageCandidate, type IndexedImage } from "../image-restore.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
-import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
+import { acquireInFlight, flushPendingDurability, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { buildCompressSystemPrompt } from "../compress-tool.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
 import { externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
@@ -3616,6 +3616,12 @@ async function handleRequest(
                 respondFailFast: boolean,
                 overflowWindow?: number,
             ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow) => {
+                // Capture under the session lock, before the first prepare stamps the new lane.
+                const previousLane = session.metadata.lastLaneKey;
+                const dshWireSwitch = pluginMode && pluginAgent === "dsh" && (
+                    (previousLane === "responses" && protocol === "anthropic") ||
+                    (previousLane === "anthropic" && protocol === "responses")
+                );
                 let projectedIncomingImages: IncomingImageCandidate[] | undefined;
                 let projectedIncomingImagesIndexed = false;
                 const runPrepareInner = async (): Promise<Prepared> => {
@@ -4139,6 +4145,15 @@ async function handleRequest(
                         fs.writeFileSync(path.join(rawDir, `${Date.now()}-${safeSessionId(session.id)}-INCOMING.txt`), `${DUMP_PLAINTEXT_BANNER}\n${req.method} ${maskUrlsInText(req.url ?? "")}\n${hdrText}\n\n${bodyBuffer.toString("utf8")}`);
                         gcDumpDirIfConfigured(rawDir);
                     } catch (err) { logDumpFailure("INCOMING dump", err); }
+                }
+                // A cross-wire rewrite can remap the whole ledger. Don't start a
+                // billable fetch and then block its stream on the RTT commit.
+                if (dshWireSwitch && prepared?.deferredDurabilityCommit) {
+                    const start = performance.now();
+                    log("info", `[dsh-switch-commit] begin ${previousLane} -> ${protocol} rows=${prepared.originalMessages.length}`);
+                    flushPendingDurability(session);
+                    prepared.deferredDurabilityCommit = undefined;
+                    log("info", `[dsh-switch-commit] end took=${Math.round(performance.now() - start)}ms`);
                 }
                 // #4528: last local-processing yield before the upstream
                 // forward — anything that queued during the turn is served

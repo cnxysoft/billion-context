@@ -171,6 +171,7 @@ export const VERIFY_EVERY_INGESTS = 20;
  *  request-level warn keyed on message count, which cannot separate a fast
  *  big session from a slow small one. */
 const SLOW_INGEST_WARN_MS = 500;
+const FULL_INGEST_DIAGNOSTIC_MESSAGES = 10_000;
 
 type IngestStage = "trust" | "watermark" | "probe" | "deltaPlan" | "deltaWrite" | "reanchorPlan" | "reanchorWrite" | "fullPlan" | "fullWrite";
 
@@ -766,9 +767,17 @@ export class UnifiedShadow {
             const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail, trace);
             if (!deltaApplied) {
                 ingestPath = "full";
+                const messageCount = legacy.lastMessages?.length ?? 0;
+                const diagnoseFull = messageCount >= FULL_INGEST_DIAGNOSTIC_MESSAGES;
                 phase = "plan-ingest";
                 trace.enter("fullPlan");
+                const fullStarted = diagnoseFull ? performance.now() : 0;
+                if (diagnoseFull) loggerLog("warn", `[storage] full-ingest-diagnostic: phase=start messages=${messageCount}`);
                 const plan = planIngest(legacy);
+                if (diagnoseFull) {
+                    const planMs = Math.round(performance.now() - fullStarted);
+                    loggerLog("warn", `[storage] full-ingest-diagnostic: phase=planned planMs=${planMs} messages=${messageCount} rows=${plan.messages.length} refs=${plan.refs.length} blocks=${plan.blocks.length} store=pending`);
+                }
                 phase = "ingest-session";
                 // #3285: only a raw-tail plan is the complete log — that is
                 // what lets the full path sweep foreign rows as stale.
