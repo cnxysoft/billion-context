@@ -47,7 +47,7 @@ import { pickAdapter, runCompressLoop } from "../loop/index.js";
 import { ABSORB_INSTRUCTION_MARKER, containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
-import { DshResponsesStreamTiming, pluginAgentHeader, pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
+import { DshAnthropicStreamTiming, DshResponsesStreamTiming, pluginAgentHeader, pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
 import { extractWsOversizeError } from "../responses-ws.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
 import { reasoningGuardEngages, runReasoningGuard } from "../reasoning-guard.js";
@@ -1339,14 +1339,22 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // response can be replaced by a compatibility/refold resend below.
     const timeDsh = opts.log && prepared?.pluginMode && prepared.stream && prepared.protocol === "responses" && !prepared.sidePassthrough &&
         (pluginAgentHeader(req.headers) ?? prepared.session.metadata.pluginAgent) === "dsh";
+    const timeDshAnthropic = opts.log && prepared?.pluginMode && prepared.stream && prepared.protocol === "anthropic" &&
+        !prepared.sidePassthrough && !prepared.compressInjected &&
+        (pluginAgentHeader(req.headers) ?? prepared.session.metadata.pluginAgent) === "dsh";
     let streamTiming: DshResponsesStreamTiming | undefined;
+    let anthropicTiming: DshAnthropicStreamTiming | undefined;
     let upstreamResult: Awaited<ReturnType<typeof fetchWithTimeout>>;
     try {
         const lane = prepared?.sidePassthrough ? "side" : prepared ? "main" : "passthrough";
         const fetchPromise = fetchWithCodexCatalogCache(signal => {
-            if (timeDsh) streamTiming = new DshResponsesStreamTiming(log);
+            if (timeDsh) {
+                streamTiming = new DshResponsesStreamTiming(log);
+            }
+            if (timeDshAnthropic) anthropicTiming = new DshAnthropicStreamTiming(log);
             return fetchWithTransportRetry(upstreamUrl, init, undefined, signal, (info) => {
                 streamTiming = undefined; // transport retry includes backoff
+                anthropicTiming = undefined;
                 log("warn", `[${prepared?.session.id ?? "unknown"}] [acp-proxy] upstream ${info.detail}; retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})`);
             });
         }, upstreamUrl, init, clientAbort.signal, log);
@@ -1362,8 +1370,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const commit = (run: () => void, timerDue?: number) => {
             const timing = streamTiming;
             const start = timing?.elapsed();
+            const anthropicStart = anthropicTiming?.elapsed();
             run();
             if (start !== undefined) timing?.commit(start, timerDue);
+            if (anthropicStart !== undefined) anthropicTiming?.commit(anthropicStart);
         };
         if (deferredCommit !== undefined) {
             const due = streamTiming ? streamTiming.elapsed() + delayMs : undefined;
@@ -1376,8 +1386,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const firstByteTimer = armFirstByteWatchdog({ url: upstreamUrl, method: req.method ?? "UNKNOWN", lane, sessionId: prepared?.session.id ?? "passthrough", log, signal: clientAbort.signal });
         try {
             upstreamResult = await fetchPromise;
-            if (upstreamResult.response.ok) streamTiming?.headers();
-            else streamTiming = undefined;
+            if (upstreamResult.response.ok) { streamTiming?.headers(); anthropicTiming?.headers(); }
+            else { streamTiming = undefined; anthropicTiming = undefined; }
         } finally {
             clearTimeout(firstByteTimer);
             if (durabilityTimer !== undefined) {
@@ -1983,6 +1993,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     releaseRequestInput = undefined;
     overflowRefold = undefined;
     const { response: upstream, clearTimer: clearUpstreamTimer } = upstreamResult;
+    const streamAttemptTiming = upstream.ok && prepared?.protocol === "anthropic" && !prepared.compressInjected ? anthropicTiming : undefined;
     // [#1343] delivery decided: the attached full text rode THIS request's body, so settle
     // its lifecycle here — delivered on a 2xx, dropped-and-logged otherwise. The ack is
     // already out to the agent, so a failure must be observable + correctable, not silent.
@@ -2288,6 +2299,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // its finish event IS the terminal frame.
             if (prepared.stream && !prepared.commandcode && maxFakeCompletionRetries() > 0) {
                 streamTiming = undefined; // buffered replay is not live upstream timing
+                anthropicTiming?.invalidate(); // buffered/retried output is a different observation boundary
                 // #1900: retry from wireBody — the exact bytes this request's main
                 // attempt shipped (post wireTransform and any same-request re-send),
                 // never the raw client body: upstream may have rejected those raw
@@ -2410,6 +2422,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         hostOwnsTruncationRecovery,
                         degenerateRetryCfg?.maxAttempts,
                         opts.degenerateTurn,
+                        streamAttemptTiming,
                     );
                 }
             } else {

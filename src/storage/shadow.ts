@@ -35,7 +35,7 @@ import { planIngest, planIngestDelta, planIngestReanchor, LegacyViewBuilder, app
 import type { CcrLedgerRow } from "./slim.ts";
 import { splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
-import type { BlockView } from "../session.js";
+import { totalInFlight, type BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
@@ -150,6 +150,9 @@ const ASYNC_VERIFY_MIN_MESSAGES = 256;
 const ASYNC_VERIFY_MIN_BLOCKS = 64;
 const ASYNC_VERIFY_SLICE_MS = 8;
 const DSH_VERIFY_BLOCK_BATCH = 16;
+const DSH_VERIFY_BUSY_BLOCK_BATCH = 4;
+const DSH_VERIFY_BUSY_INTERVAL_MS = 100;
+const DSH_VERIFY_BUSY_POLL_MS = 20;
 
 /** Bound transient CAS strings during normal cold loads, not the retained history. */
 const VIEW_READ_BATCH_SIZE = 256;
@@ -172,6 +175,10 @@ export const VERIFY_EVERY_INGESTS = 20;
  *  big session from a slow small one. */
 const SLOW_INGEST_WARN_MS = 500;
 const FULL_INGEST_DIAGNOSTIC_MESSAGES = 10_000;
+
+type FullIngestReason = "drift-latched" | "watermark-missing" | "boundary-missing" | "head-missing"
+    | "delta-plan-refused" | "delta-write-refused" | "reanchor-plan-refused" | "reanchor-write-refused"
+    | "delta-error" | "store-unavailable";
 
 type IngestStage = "trust" | "watermark" | "probe" | "deltaPlan" | "deltaWrite" | "reanchorPlan" | "reanchorWrite" | "fullPlan" | "fullWrite";
 
@@ -387,7 +394,8 @@ export class UnifiedShadow {
     private readonly pendingVerifySessions = new Set<string>();
     private readonly activeAsyncVerify = new Map<string, { gen: number; timer: ReturnType<typeof setTimeout> | null }>();
     private asyncVerifyGen = 0;
-    private readonly readyDshVerifiers = new Map<string, () => void>();
+    private readonly readyDshVerifiers = new Map<string, { blocks: boolean; run: (foregroundBusy: boolean) => void }>();
+    private nextBusyBlockSliceAt: number | undefined;
     private dshVerifyTimer: ReturnType<typeof setTimeout> | null = null;
     private closed = false;
     /** Warn-dedup key of the last logged failure — the error message itself
@@ -764,19 +772,19 @@ export class UnifiedShadow {
             // latch releases, the delta resumes. Bounded cost (full ingest per
             // save) paid only by sessions whose views are already proven
             // divergent; healthy sessions never see it.
-            const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail, trace);
-            if (!deltaApplied) {
+            const fullReason = this.driftedSessions.has(legacy.id) ? "drift-latched" : this.ingestDelta(legacy, hasRawTail, trace);
+            if (fullReason) {
                 ingestPath = "full";
                 const messageCount = legacy.lastMessages?.length ?? 0;
                 const diagnoseFull = messageCount >= FULL_INGEST_DIAGNOSTIC_MESSAGES;
                 phase = "plan-ingest";
                 trace.enter("fullPlan");
                 const fullStarted = diagnoseFull ? performance.now() : 0;
-                if (diagnoseFull) loggerLog("warn", `[storage] full-ingest-diagnostic: phase=start messages=${messageCount}`);
+                if (diagnoseFull) loggerLog("warn", `[storage] full-ingest-diagnostic: phase=start messages=${messageCount} fullReason=${fullReason}`);
                 const plan = planIngest(legacy);
                 if (diagnoseFull) {
                     const planMs = Math.round(performance.now() - fullStarted);
-                    loggerLog("warn", `[storage] full-ingest-diagnostic: phase=planned planMs=${planMs} messages=${messageCount} rows=${plan.messages.length} refs=${plan.refs.length} blocks=${plan.blocks.length} store=pending`);
+                    loggerLog("warn", `[storage] full-ingest-diagnostic: phase=planned planMs=${planMs} messages=${messageCount} rows=${plan.messages.length} refs=${plan.refs.length} blocks=${plan.blocks.length} store=pending fullReason=${fullReason}`);
                 }
                 phase = "ingest-session";
                 // #3285: only a raw-tail plan is the complete log — that is
@@ -802,7 +810,7 @@ export class UnifiedShadow {
                 // instead of per-row statement cost — read-only, warn path only.
                 const walSuffix = this.sync.walDiagnosticsSuffix() ?? "";
                 const verify = opts?.deferVerify ? "deferred" : opts?.asyncVerify ? "async" : "default";
-                loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms${walSuffix} ${trace.describe(tIngestEnd, hasRawTail)} verifyMode=${verify} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (watermark missing/cleared or tail shape changed)`);
+                loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms${walSuffix} ${trace.describe(tIngestEnd, hasRawTail)} verifyMode=${verify}${fullReason ? ` fullReason=${fullReason}` : ""} — synchronous per-save storage work is starving the event loop (#5744)`);
             }
             // #3133 sampled verification: ingest integrity is already guarded
             // by the SQLite write path; the read-back digest is a migration
@@ -876,23 +884,48 @@ export class UnifiedShadow {
         if (this.readyDshVerifiers.delete(sessionId) && !this.readyDshVerifiers.size && this.dshVerifyTimer) {
             clearTimeout(this.dshVerifyTimer);
             this.dshVerifyTimer = null;
+            this.nextBusyBlockSliceAt = undefined;
         }
         this.activeAsyncVerify.delete(sessionId);
         if (rearmPending) this.pendingVerifySessions.add(sessionId);
     }
 
-    // One long DSH slice per timers turn, not one per active session. A
-    // continuation rejoins at the back; cancelled jobs retain no snapshots.
-    private armDshVerifier(): void {
-        if (this.dshVerifyTimer || !this.readyDshVerifiers.size) return;
+    // One long DSH slice per timers turn. During a live request, give it
+    // priority over expensive block work but grant one FIFO block slice per
+    // cooldown. The same timer polls for an earlier idle turn.
+    private armDshVerifier(delay = 0): void {
+        if (this.closed || this.dshVerifyTimer || !this.readyDshVerifiers.size) return;
         this.dshVerifyTimer = setTimeout(() => {
             this.dshVerifyTimer = null;
             const next = this.readyDshVerifiers.entries().next();
             if (next.done) return;
-            const [id, run] = next.value;
+            const [id, job] = next.value;
+            const foregroundBusy = job.blocks && totalInFlight() > 0;
+            if (job.blocks) {
+                if (foregroundBusy) {
+                    const now = performance.now();
+                    this.nextBusyBlockSliceAt ??= now + DSH_VERIFY_BUSY_INTERVAL_MS;
+                    const remaining = this.nextBusyBlockSliceAt - now;
+                    if (remaining > 0) {
+                        this.armDshVerifier(Math.min(DSH_VERIFY_BUSY_POLL_MS, Math.ceil(remaining)));
+                        return;
+                    }
+                } else {
+                    this.nextBusyBlockSliceAt = undefined;
+                }
+            }
             this.readyDshVerifiers.delete(id);
-            try { run(); } finally { this.armDshVerifier(); }
-        }, 0);
+            try {
+                job.run(foregroundBusy);
+            } finally {
+                if (foregroundBusy && this.readyDshVerifiers.size) {
+                    this.nextBusyBlockSliceAt = performance.now() + DSH_VERIFY_BUSY_INTERVAL_MS;
+                } else if (!this.readyDshVerifiers.size) {
+                    this.nextBusyBlockSliceAt = undefined;
+                }
+                this.armDshVerifier();
+            }
+        }, delay);
         this.dshVerifyTimer.unref?.();
     }
 
@@ -922,15 +955,17 @@ export class UnifiedShadow {
         const job: { gen: number; timer: ReturnType<typeof setTimeout> | null } = { gen, timer: null };
         this.activeAsyncVerify.set(id, job);
 
-        const split = snapshot.metadata?.pluginAgent === "dsh" && (snapshot.lastMessages?.length ?? 0) >= 1024;
+        const split = snapshot.metadata?.pluginAgent === "dsh" &&
+            ((snapshot.lastMessages?.length ?? 0) >= 1024 || snapshot.state.blocks.length > ASYNC_VERIFY_MIN_BLOCKS);
         const queuedAtMs = Date.now();
-        const work = verifyAsyncSteps(this.sync!, snapshot, split);
+        let foregroundBusy = false;
+        const work = verifyAsyncSteps(this.sync!, snapshot, split, () => foregroundBusy);
         let phase = split ? "poll" : "header";
         const current = () => !this.closed && this.activeAsyncVerify.get(id)?.gen === gen;
         const scheduleNext = (): void => {
             if (!current()) return;
             if (split) {
-                this.readyDshVerifiers.set(id, step);
+                this.readyDshVerifiers.set(id, { blocks: phase === "blocks-read" || phase === "blocks-compare", run: step });
                 this.armDshVerifier();
             } else {
                 job.timer = setTimeout(step, 0);
@@ -944,7 +979,8 @@ export class UnifiedShadow {
             if (stale) this.cancelAsyncVerify(id, true);
             return !stale;
         };
-        const step = (): void => {
+        const step = (busy = false): void => {
+            foregroundBusy = busy;
             job.timer = null;
             const sliceAtMs = Date.now();
             const start = performance.now();
@@ -979,8 +1015,11 @@ export class UnifiedShadow {
                     const took = performance.now() - start;
                     if (took >= 50 || slicePhase === "session" || slicePhase === "refs" || slicePhase === "header") {
                         try {
-                            loggerLog("info", `[dsh-verify-ms] phase=${slicePhase} queuedAtMs=${queuedAtMs}` +
-                                ` sliceAtMs=${sliceAtMs} took=${took.toFixed(1)}`);
+                            const blockOp = slicePhase === "blocks-read" ? "read" : slicePhase === "blocks-compare" ? "compare" : undefined;
+                            const phaseLabel = blockOp ? "blocks" : slicePhase;
+                            loggerLog("info", `[dsh-verify-ms] phase=${phaseLabel} queuedAtMs=${queuedAtMs}` +
+                                ` sliceAtMs=${sliceAtMs} took=${took.toFixed(1)}` +
+                                (blockOp ? ` blockOp=${blockOp} foreground=${busy ? "busy" : "idle"}` : ""));
                         } catch { /* diagnostics must not affect verification */ }
                     }
                 }
@@ -1075,13 +1114,10 @@ export class UnifiedShadow {
         }
     }
 
-    /** #3133 delta ingest attempt for one record's legacy view — returns
-     *  true when the O(new-messages) fast path committed. Every doubt
-     *  routes to `false` (→ the caller's full ingest); failures here must
-     *  never throw into record(), whose catch counts toward disabling the
-     *  shadow — a watermark hiccup is not a storage health problem. */
-    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean, trace: SyncIngestTrace): boolean {
-        if (this.sync === null) return false;
+    /** undefined means the delta or re-anchor committed. Each refusal names
+     *  the existing gate that led to full ingest, with no diagnostic reads. */
+    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean, trace: SyncIngestTrace): FullIngestReason | undefined {
+        if (this.sync === null) return "store-unavailable";
         try {
             // #3285 (2026-11-21 per-session): prime THIS session's trust
             // before reading the watermark — a foreign-set watermark
@@ -1091,14 +1127,14 @@ export class UnifiedShadow {
             this.sync.primeIngestTrust(legacy.id);
             trace.enter("watermark");
             const mark = this.sync.ingestWatermark(legacy.id);
-            if (!mark) return false;
+            if (!mark) return "watermark-missing";
             trace.trusted = mark.tailSeqs.length;
             // The pre-transaction probe is an optimization (skip building a
             // doomed plan); ingestSession re-verifies the boundary inside
             // BEGIN IMMEDIATE, which is the authoritative check.
             trace.enter("probe");
             const boundary = this.sync.probeIngestBoundary(legacy.id, mark.seq);
-            if (!boundary) return false;
+            if (!boundary) return "boundary-missing";
             // #3919: the head slot of the trusted prefix rides the same
             // positional assumption as every slot below the boundary — probe
             // its stored identity too so prefix rewrites fail the delta NOW
@@ -1108,7 +1144,7 @@ export class UnifiedShadow {
             let head: { msgId: string } | undefined;
             if (mark.tailSeqs.length > 1) {
                 const headMsgId = this.sync.headRowMsgId(legacy.id, mark.tailSeqs[0]);
-                if (headMsgId === null) return false;
+                if (headMsgId === null) return "head-missing";
                 head = { msgId: headMsgId };
             }
             trace.enter("deltaPlan");
@@ -1124,7 +1160,7 @@ export class UnifiedShadow {
                     trustedTailSeqs: mark.tailSeqs,
                 });
                 if (applied) this.stats.deltaIngests++;
-                return applied;
+                return applied ? undefined : "delta-write-refused";
             }
             // #7474 window re-anchor: envelope (folded-render) shapes that
             // violate strict-append — the pf-window lane's sliding tail
@@ -1132,19 +1168,16 @@ export class UnifiedShadow {
             // O(all rows) full remap. Raw lineage never enters (its delta
             // gates stay authoritative there); any in-txn doubt returns the
             // caller to the exact full path.
-            if (!hasRawTail) {
-                trace.enter("reanchorPlan");
-                const rp = planIngestReanchor(legacy);
-                if (rp) {
-                    trace.enter("reanchorWrite", rp);
-                    const applied = this.sync.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs });
-                    if (applied) this.stats.deltaIngests++;
-                    return applied;
-                }
-            }
-            return false;
+            if (hasRawTail) return "delta-plan-refused";
+            trace.enter("reanchorPlan");
+            const rp = planIngestReanchor(legacy);
+            if (!rp) return "reanchor-plan-refused";
+            trace.enter("reanchorWrite", rp);
+            const applied = this.sync.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs });
+            if (applied) this.stats.deltaIngests++;
+            return applied ? undefined : "reanchor-write-refused";
         } catch {
-            return false;
+            return "delta-error";
         }
     }
 
@@ -2154,20 +2187,25 @@ function* readVerifyHeader(store: UnifiedStore, snapshot: LegacySessionLike, spl
     return yield* BatchedViewVerification.prepare(snapshot, session, refs, deadRefs, ccr, fields, orphans, split);
 }
 
-function* verifyAsyncSteps(store: UnifiedStore, snapshot: LegacySessionLike, split: boolean): VerifySteps<VerificationResult> {
+function* verifyAsyncSteps(
+    store: UnifiedStore, snapshot: LegacySessionLike, split: boolean, foregroundBusy: () => boolean,
+): VerifySteps<VerificationResult> {
     const verifier = yield* readVerifyHeader(store, snapshot, split);
-    yield "blocks";
-    const limit = split ? DSH_VERIFY_BLOCK_BATCH : VERIFY_BATCH_SIZE;
-    for (let offset = 0; ; offset += limit) {
+    if (!split) yield "blocks";
+    for (let offset = 0; ;) {
+        if (split) yield "blocks-read";
+        const limit = !split ? VERIFY_BATCH_SIZE : foregroundBusy() ? DSH_VERIFY_BUSY_BLOCK_BATCH : DSH_VERIFY_BLOCK_BATCH;
         const rows = store.getBlocks(snapshot.id, { limit, offset });
         if (split) {
+            if (rows.length > 0) yield "blocks-compare";
             for (const row of rows) {
-                yield;
                 verifier.addBlocks([row]);
+                yield;
             }
         } else verifier.addBlocks(rows);
         if (rows.length < limit) break;
-        yield;
+        offset += rows.length;
+        if (!split) yield;
     }
     if (split) yield "messages";
     for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {

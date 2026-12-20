@@ -14,7 +14,8 @@ import { recordNudgeObservation } from "../context-analysis.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
-import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode, type ReconcileOptions } from "../fold-reconcile.js";
+import { projectAnthropicForPrepare, type AnthropicImagePass } from "../image-restore.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
@@ -78,6 +79,7 @@ export async function prepareAnthropic(
     resolvedModel?: string,
     decide?: DecideConfig,
     deferDurabilityIngest?: boolean,
+    imagePass?: AnthropicImagePass,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -239,6 +241,9 @@ export async function prepareAnthropic(
 
     // The classifier passthrough above and prepareResponsesCompact return before
     // this strip; no client emits an ACP panel on those paths, so that's safe.
+    const dsh = pluginMode && (pluginAgentHeader(req.headers) ?? session.metadata.pluginAgent) === "dsh";
+    const trace = dsh && opts.log;
+    let phaseTimingSummary: string | undefined;
     const markerCounts = stripRawStage(parsed, "anthropic");
     logRawStripCounts(markerCounts, log, sessionId);
 
@@ -290,7 +295,11 @@ export async function prepareAnthropic(
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.messages as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
-        const converted = anthropicToCore(parsed);
+        const tProjection = trace ? performance.now() : 0;
+        const unchanged = env === undefined && markerArtifactCount(markerCounts) === 0 && !markerCounts.assistantNudgeBlanked;
+        const reusable = unchanged && imagePass?.projection !== undefined;
+        const converted = projectAnthropicForPrepare(parsed, imagePass, unchanged);
+        const tPin = trace ? performance.now() : 0;
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         const cacheControls = converted.cacheControls;
         originalMessages = msgs;
@@ -371,6 +380,7 @@ export async function prepareAnthropic(
         // (fold-time ids, immune to identity re-mints); live tail keeps the
         // client's bytes. No-op when the lane is inactive/degraded; the
         // reconcile call below still observes the CLIENT view.
+        const tSnapshot = trace ? performance.now() : 0;
         let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP — the
         // outbound messages carry the exact numbers the egress log will give
@@ -484,7 +494,14 @@ export async function prepareAnthropic(
         // placement and conditions as the Responses lane (#3587).
         if (pluginMode && !anthropicTitleGen) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
-        const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
+        const tReconcile = trace ? performance.now() : 0;
+        const diagnostics: ReconcileOptions["diagnostics"] = trace ? {} : undefined;
+        const reconcileOutcome = reconcileFoldCoverage(session, msgs, {
+            mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, diagnostics,
+            storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs),
+            storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId),
+        });
+        const tReconciled = trace ? performance.now() : 0;
         noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
         // #1195: pre-turn snapshot of the fold's covered ids — syncBlocks inside
         // processTurn may deactivate fully-drifted blocks, erasing them.
@@ -502,7 +519,13 @@ export async function prepareAnthropic(
         // #5293: re-anchor the nudge growth reference after a user-aborted turn (no-op otherwise).
         absorbAbortedTurnGrowth(session, tokenCount);
         nudgeStampsBefore = nudgeStampsOf(session);
+        const tTurn = trace ? performance.now() : 0;
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
+        if (diagnostics) {
+            phaseTimingSummary = `strip=${markerCounts.strippedMs} proj=${Math.round(tPin - tProjection)} imageReuse=${Number(!!reusable)} pin=${Math.round(tSnapshot - tPin)}`
+                + ` setup=${Math.round(tReconcile - tSnapshot)} rec=${Math.round(tReconciled - tReconcile)} recPath=${diagnostics.path} recArm=${diagnostics.arm ?? "-"} recMiss=${diagnostics.witnessMiss ?? "-"}`
+                + ` turnPrep=${Math.round(tTurn - tReconciled)} turn=${Math.round(performance.now() - tTurn)}`;
+        }
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
@@ -925,7 +948,7 @@ export async function prepareAnthropic(
         const ack = buildAck(sessionId);
         if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId), ...(deferredDurabilityCommit !== undefined ? { deferredDurabilityCommit } : {}) } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, phaseTimingSummary, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId), ...(deferredDurabilityCommit !== undefined ? { deferredDurabilityCommit } : {}) } as Prepared;
 }
 
 export const TRAILING_ASSISTANT_NUDGE = "[bili] Earlier context was compressed above. Continue the task.";

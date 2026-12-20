@@ -257,6 +257,22 @@ export function bodyMightCarryImages(bodyText: string, protocol: WireProtocol): 
  * shapes, which is a handful per process. */
 const conversionWarned = new Set<string>();
 
+/** Request-local only. Entry-time indexing precedes marker stripping and id pinning. */
+export interface AnthropicImagePass {
+    projection?: ReturnType<typeof anthropicToCore>;
+    candidates?: IncomingImageCandidate[];
+}
+
+export function projectAnthropicForPrepare(body: AnthropicRequestBody, pass: AnthropicImagePass | undefined, unchanged: boolean) {
+    const projection = (unchanged && pass?.projection) || anthropicToCore(body);
+    if (pass) {
+        delete pass.projection;
+        // Post-prepare refresh resolves newly minted refs against the raw, pre-pin ids.
+        pass.candidates = collectIncomingImageCandidates(projection.msgs);
+    }
+    return projection;
+}
+
 /** Parse the INBOUND wire body into core messages and index every carried image
  *  by its mNNNNN ref. A message is indexed only when it is already known to the
  *  session (`state.messageRefs.byRaw[message.id]` resolves) — brand-new tail
@@ -268,6 +284,7 @@ export function buildIncomingImageIndex(
     protocol: WireProtocol,
     state: CompressionState,
     sessionId: string,
+    pass?: AnthropicImagePass,
 ): Map<string, IndexedImage[]> {
     const index = new Map<string, IndexedImage[]>();
     const byRaw = state?.messageRefs?.byRaw;
@@ -275,7 +292,12 @@ export function buildIncomingImageIndex(
     let result: unknown;
     try {
         switch (protocol) {
-            case "anthropic": result = anthropicToCore(parsed as AnthropicRequestBody); break;
+            case "anthropic": {
+                const projection = anthropicToCore(parsed as AnthropicRequestBody);
+                if (pass) pass.projection = projection;
+                result = projection;
+                break;
+            }
             case "openai": result = openaiToCore(parsed as OpenAIRequestBody); break;
             case "google": result = googleToCore(parsed as GoogleRequestBody); break;
             case "responses": result = responsesToCore(parsed as ResponsesRequestBody); break;

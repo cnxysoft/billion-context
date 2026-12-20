@@ -27,6 +27,8 @@ export interface RawStripCounts {
     statusBodyLines: number;
     markerLines: number;
     nudges: number;
+    /** Assistant echoes are blanked in place, not counted as removed user nudges. */
+    assistantNudgeBlanked?: true;
     carriers: number;
     // #6018: wall time of this pass (ms, one decimal). The O(history) inbound
     // walk resends every turn; field reports must be able to attribute its
@@ -138,6 +140,7 @@ function stripMessagesArray(messages: unknown, counts: RawStripCounts): void {
                 counts.nudges++;
             } else {
                 rec.content = " ";
+                counts.assistantNudgeBlanked = true;
             }
         }
     }

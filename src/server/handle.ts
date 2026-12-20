@@ -17,7 +17,7 @@ import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
 import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
-import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IncomingImageCandidate, type IndexedImage } from "../image-restore.js";
+import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type AnthropicImagePass, type IncomingImageCandidate, type IndexedImage } from "../image-restore.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
 import { acquireInFlight, flushPendingDurability, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
@@ -3695,6 +3695,7 @@ async function handleRequest(
                     // before applyImageRescaleItems, so skip the duplicate
                     // pre-prepare responsesToCore pass here.
                     const deferResponsesImageIndex = protocol === "responses" && !responsesCompact;
+                    const imagePass: AnthropicImagePass | undefined = protocol === "anthropic" && bodyMayCarryImages && pluginMode && pluginAgent === "dsh" ? {} : undefined;
                     const reuseIncomingImageIndex = deferResponsesImageIndex
                         && responsesFastpathHit !== undefined
                         && responsesFastpathHit.entry.sessionId === session.id
@@ -3703,7 +3704,7 @@ async function handleRequest(
                     if (protocol && !countTokens) {
                         if (!reuseIncomingImageIndex) {
                             session.incomingImageIndex = bodyMayCarryImages && !deferResponsesImageIndex
-                                ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
+                                ? buildIncomingImageIndex(parsed, protocol, session.state, session.id, imagePass)
                                 : new Map<string, IndexedImage[]>();
                         }
                         if (session.lastImgPrune === undefined || Date.now() - session.lastImgPrune > 60_000) {
@@ -3827,7 +3828,7 @@ async function handleRequest(
                         }
                     }
                     const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, respondFailFast)
+                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, respondFailFast, imagePass)
                         : protocol === "openai"
                           ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, respondFailFast)
                           : pureChainContinuation
@@ -3846,6 +3847,7 @@ async function handleRequest(
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
                     preparedOut.model = requestModel;
+                    if (imagePass) projectedIncomingImages = imagePass.candidates;
                     // #6181 B3: the compact-passthrough base hard-codes
                     // resetAfterSuccess — which schedules a native-compaction
                     // REBASE for the next Responses turn (reconcileNative-
@@ -4310,11 +4312,12 @@ async function handleRequest(
                 try {
                     await forward(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
                         logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound);
-                        if (protocol === "responses") {
+                        if (protocol === "responses" || (protocol === "anthropic" && pluginMode && pluginAgent === "dsh" && opts.log)) {
                             const totalMs = Math.round(performance.now() - reqT0);
                             if (totalMs >= 500) {
                                 const prepDetail = pendingForward.prepared?.phaseTimingSummary ? ` (${pendingForward.prepared.phaseTimingSummary})` : "";
-                                log("info", `[${session.id}] [responses-timing] total=${totalMs}ms read=${Math.round(tReadEnd - reqT0)}ms parse=${Math.round(tParseEnd - tReadEnd)}ms prePrep=${Math.round(tPrepStart - tParseEnd)}ms prep=${Math.round(tPrepEnd - tPrepStart)}ms${prepDetail} preflight=${Math.round(tPreflightEnd - tPrepEnd)}ms`);
+                                const tag = protocol === "responses" ? "responses-timing" : "dsh-anthropic-timing";
+                                log("info", `[${session.id}] [${tag}] total=${totalMs}ms read=${Math.round(tReadEnd - reqT0)}ms parse=${Math.round(tParseEnd - tReadEnd)}ms prePrep=${Math.round(tPrepStart - tParseEnd)}ms prep=${Math.round(tPrepEnd - tPrepStart)}ms${prepDetail} preflight=${Math.round(tPreflightEnd - tPrepEnd)}ms`);
                             }
                         }
                         startDeferredIdentifiedChain();

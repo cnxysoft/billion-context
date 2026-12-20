@@ -3155,6 +3155,7 @@ export async function pipePluginChatWithStrip(
     // #870 in-band stream error. Threaded from ProxyOptions.degenerateTurn
     // (compat.degenerateTurn / BILI_DEGENERATE_TURN).
     degenerateTurn?: "error" | "passthrough",
+    timing?: DshAnthropicStreamTiming,
 ): Promise<void> {
     let reader = stream.getReader();
     let decoder = new TextDecoder("utf-8");
@@ -3483,6 +3484,7 @@ export async function pipePluginChatWithStrip(
             return false;
         }
         if (!next) return false;
+        timing?.invalidate();
         // The turn is NOT over: the retry stream carries its own terminal, and a
         // cut in it must still raise the truncation signal (#721).
         sawTerminal = false;
@@ -3556,6 +3558,7 @@ export async function pipePluginChatWithStrip(
             return false;
         }
         if (!next) return false;
+        timing?.invalidate();
         truncationRetried = true;
         log?.("[plugin] upstream stream cut after headers with zero visible output; re-issuing the request once (#2171)");
         sawTerminal = false;
@@ -3611,6 +3614,7 @@ export async function pipePluginChatWithStrip(
             return false;
         }
         if (!next) return false;
+        timing?.invalidate();
         truncationRetried = true;
         log?.(`[plugin] upstream stream ${cause === undefined ? "closed" : "failed"} after reasoning-only output; re-issuing the request once (#5951)`);
         sawTerminal = false;
@@ -3737,7 +3741,9 @@ export async function pipePluginChatWithStrip(
     const write = (s: string) => {
         if (res.destroyed || res.writableEnded) return;
         forwardedAny = true;
-        if (!res.write(Buffer.from(s, "utf8"))) {
+        const accepted = res.write(Buffer.from(s, "utf8"));
+        if (timing?.needsTextWriteProbe() && s.includes("text_delta") && hasVisibleAnthropicText(s)) timing.wroteText();
+        if (!accepted) {
             return awaitDrain(res);
         }
     };
@@ -4347,6 +4353,7 @@ export async function pipePluginChatWithStrip(
                 pendingFinal = resolved;
             } else {
                 if (value && value.length > 0) diagBytes += value.byteLength;
+                if (value && value.length > 0) timing?.chunk();
                 pendingFinal = value && value.length > 0 ? decoder.decode(value, { stream: true }) : null;
             }
             if (pendingFinal !== null) {
@@ -4399,6 +4406,7 @@ export async function pipePluginChatWithStrip(
                     // message_start reaches here (the retry's was consumed).
                     if (protocol === "anthropic" && ev["type"] === "message_start") sawMessageStart = true;
                     if (ev["type"] === "message_stop") sawTerminal = true;
+                    if (protocol === "anthropic") timing?.event(ev);
                     if (ev["type"] === "message_delta") {
                         const d = ev["delta"] as Record<string, unknown> | undefined;
                         if (d && typeof d["stop_reason"] === "string") finalFinishReason = d["stop_reason"] as string;
@@ -4527,6 +4535,7 @@ export async function pipePluginChatWithStrip(
         emitUpstreamTruncation(res, protocol, finalFinishReason !== undefined, log, buildTruncationDiag("read-error", e), transparentTruncationApplies(session));
         return;
     } finally {
+        timing?.finish(res.destroyed || res.writableEnded ? "client_closed" : sawReplyError ? "failed" : sawTerminal ? "completed" : "upstream_cut");
         reader.releaseLock();
         res.end();
     }
@@ -4912,6 +4921,76 @@ export class DshResponsesStreamTiming {
             deltas: this.deltas, backpressureCount: this.waits, ...m,
         }));
     }
+}
+
+/** DSH Anthropic Messages timing. Receives only protocol labels and monotonic
+ *  instants from the relay; it never stores or logs SSE payload bytes. */
+export class DshAnthropicStreamTiming {
+    private readonly fetchAtMs = Date.now();
+    private readonly start: number;
+    private headersMs?: number;
+    private commitStartMs?: number;
+    private commitEndMs?: number;
+    private firstChunkMs?: number;
+    private firstTextDeltaMs?: number;
+    private firstTextWriteMs?: number;
+    private chunks = 0;
+    private textDeltas = 0;
+    private thinkingDeltas = 0;
+    private emptyDeltas = 0;
+    private nonTextDeltas = 0;
+    private invalidated = false;
+    constructor(private readonly log: Logger, private readonly now = () => performance.now()) { this.start = now(); }
+    elapsed(): number { return this.now() - this.start; }
+    headers(): void { this.headersMs ??= this.elapsed(); }
+    commit(start: number): void { this.commitStartMs ??= start; this.commitEndMs ??= this.elapsed(); }
+    chunk(): void { this.chunks++; this.firstChunkMs ??= this.elapsed(); }
+    event(ev: Record<string, unknown>): void {
+        if (ev.type !== "content_block_delta") return;
+        const d = ev.delta && typeof ev.delta === "object" ? ev.delta as Record<string, unknown> : undefined;
+        if (d?.type === "text_delta") {
+            if (typeof d.text === "string" && d.text.length > 0) { this.textDeltas++; this.firstTextDeltaMs ??= this.elapsed(); return; }
+            this.emptyDeltas++;
+        } else if (d?.type === "thinking_delta") {
+            if (typeof d.thinking === "string" && d.thinking.length > 0) this.thinkingDeltas++;
+            else this.emptyDeltas++;
+        } else if (d?.type) this.nonTextDeltas++;
+        else this.emptyDeltas++;
+    }
+    wroteText(): void { this.firstTextWriteMs ??= this.elapsed(); }
+    needsTextWriteProbe(): boolean { return this.firstTextDeltaMs !== undefined && this.firstTextWriteMs === undefined; }
+    invalidate(): void { this.invalidated = true; }
+    finish(outcome: "completed" | "upstream_cut" | "client_closed" | "failed"): void {
+        if (this.invalidated) {
+            try { this.log("info", "[dsh-anthropic-stream-timing] {\"outcome\":\"retry_excluded\"}"); } catch { /* diagnostics cannot affect the stream */ }
+            return;
+        }
+        const round = (n: number | undefined) => n === undefined ? undefined : Math.round(n * 100) / 100;
+        try {
+            this.log("info", "[dsh-anthropic-stream-timing] " + JSON.stringify({
+                outcome, fetchAtMs: this.fetchAtMs, chunks: this.chunks,
+                textDeltas: this.textDeltas, thinkingDeltas: this.thinkingDeltas,
+                emptyDeltas: this.emptyDeltas, nonTextDeltas: this.nonTextDeltas,
+                headersMs: round(this.headersMs),
+                commitStartMs: round(this.commitStartMs), commitEndMs: round(this.commitEndMs),
+                firstChunkMs: round(this.firstChunkMs), firstTextDeltaMs: round(this.firstTextDeltaMs),
+                firstTextWriteMs: round(this.firstTextWriteMs), endMs: round(this.elapsed()),
+            }));
+        } catch { /* diagnostics cannot affect the stream */ }
+    }
+}
+
+function hasVisibleAnthropicText(sse: string): boolean {
+    for (const frame of sse.split(/\r?\n\r?\n/)) {
+        const data = frame.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).replace(/^ /, "")).join("\n");
+        if (!data || data === "[DONE]") continue;
+        try {
+            const ev = JSON.parse(data) as Record<string, unknown>;
+            const d = ev.type === "content_block_delta" && ev.delta && typeof ev.delta === "object" ? ev.delta as Record<string, unknown> : undefined;
+            if (d?.type === "text_delta" && typeof d.text === "string" && d.text.length > 0) return true;
+        } catch { /* output remains byte-verbatim; timing probe is best-effort */ }
+    }
+    return false;
 }
 
 /**
