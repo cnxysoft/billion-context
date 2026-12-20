@@ -969,3 +969,179 @@ test("MessagesIncrementalClient: merged parallel-tool-result messages (unfrozen 
     mutNf[349] = { role: "user", content: [{ type: "text", text: "nf-299-mutated" }] };
     assert.equal(client.planBeforeStringify({ sid: "s-merge", urlKey: url, params: Object.freeze({ model: "deepseek-reasoner", system: "sys", messages: mutNf }) }), undefined, "1-byte mutation in non-frozen hashed message MUST invalidate prefix");
 });
+
+test("Messages delta hit: skips post-prepare incomingImageIndex full re-walk when tail has no images, and indexes new tail images", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-r10-img-reuse-"));
+    const keys = [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "BILI_SESSIONS_DIR",
+        "BILI_STORAGE_UNIFIED",
+        "BILI_MESSAGES_INC_MIN_MSGS",
+        "BILI_MESSAGES_INCREMENTAL",
+        "BILI_ANTHROPIC_PREFIX_CACHE",
+        "BILI_EGRESS_PLANE",
+    ];
+    const saved = keys.map((k) => process.env[k]);
+    for (const k of keys) delete process.env[k];
+    process.env.XDG_CONFIG_HOME = join(dir, "config");
+    process.env.XDG_DATA_HOME = join(dir, "data");
+    process.env.XDG_STATE_HOME = join(dir, "state");
+    process.env.XDG_CACHE_HOME = join(dir, "cache");
+    process.env.BILI_SESSIONS_DIR = join(dir, "sessions");
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_MESSAGES_INC_MIN_MSGS = "4";
+    process.env.BILI_EGRESS_PLANE = "0";
+
+    const upstream = http.createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ id: "msg_img_ok", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 10, output_tokens: 2 } }));
+        });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const upstreamOrigin = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+
+    configureLogger(defaultLogFile());
+    muteStderrLeg();
+    setRegistryForTest({});
+    const proxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: upstreamOrigin,
+        routes: { [upstreamOrigin]: {} },
+        modelContextLimit: 200_000,
+        kernelConfig: defaultConfig(200_000),
+        compress: { injectTool: false, injectNudge: false },
+        promptCache: { routing: "auto" },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions);
+    await new Promise<void>((resolve) => (proxy.listening ? resolve() : proxy.once("listening", resolve)));
+    const proxyOrigin = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+
+    t.after(async () => {
+        invalidateAnthropicPrefixCache();
+        proxy.closeAllConnections?.();
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+        upstream.closeAllConnections?.();
+        await new Promise<void>((resolve) => upstream.close(() => resolve()));
+        closeLogger();
+        keys.forEach((k, i) => {
+            if (saved[i] === undefined) delete process.env[k];
+            else process.env[k] = saved[i];
+        });
+        try { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch { /* windows sqlite handle */ }
+    });
+
+    const PNG_A = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const PNG_B = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const sid = "r10-img-reuse-sess";
+    const baseHeaders = {
+        "content-type": "application/json",
+        "x-bili-plugin": "dsh",
+        "x-bili-plugin-conversation": sid,
+        [MESSAGES_INC_CAP_HEADER]: "1",
+    };
+
+    // Turn 1 (cold seed with a real base64 PNG in prefix message #0)
+    const r1 = await fetch(`${proxyOrigin}/v1/messages`, {
+        method: "POST",
+        headers: { ...baseHeaders, [MESSAGES_INC_CAP_HEADER]: "1" },
+        body: JSON.stringify({
+            model: "deepseek-reasoner",
+            system: "sys",
+            messages: [
+                { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG_A } }, { type: "text", text: "pic0" }] },
+                { role: "assistant", content: [{ type: "text", text: "seen0" }] },
+                { role: "user", content: [{ type: "text", text: "u2" }] },
+                { role: "assistant", content: [{ type: "text", text: "a3" }] },
+            ],
+            stream: false,
+        }),
+    });
+    assert.equal(r1.status, 200);
+    const ack1Count = r1.headers.get(MESSAGES_INC_ACK_COUNT_HEADER);
+    const ack1Hash = r1.headers.get(MESSAGES_INC_ACK_HASH_HEADER);
+    assert.equal(ack1Count, "4");
+    assert.ok(ack1Hash, "Turn 1 must ack delta chain hash");
+    await r1.text();
+
+    const { getSession } = await import("../src/session.ts");
+    const liveSess = getSession(sid);
+    assert.equal(liveSess.incomingImageIndex?.size, 1, "Turn 1 must index prefix image");
+
+    // Clear the map entries (keeping the Map instance defined) to prove Turn 2 does NOT
+    // re-walk the full prefix via buildIncomingImageIndex or refreshIncomingImageIndex.
+    const mapBeforeTurn2 = liveSess.incomingImageIndex!;
+    mapBeforeTurn2.clear();
+
+    // Turn 2: delta hit with image-free tail -> MUST skip both pre- and post-prepare full image scans!
+    const r2 = await fetch(`${proxyOrigin}/v1/messages`, {
+        method: "POST",
+        headers: {
+            ...baseHeaders,
+            [MESSAGES_INC_MODE_HEADER]: "delta",
+            [MESSAGES_INC_BASE_COUNT_HEADER]: "4",
+            [MESSAGES_INC_BASE_HASH_HEADER]: ack1Hash!,
+            [MESSAGES_INC_TURN_HEADER]: "2",
+        },
+        body: JSON.stringify({
+            model: "deepseek-reasoner",
+            system: "sys",
+            messages: [
+                { role: "user", content: [{ type: "text", text: "text-only-tail" }] },
+                { role: "assistant", content: [{ type: "text", text: "text-only-reply" }] },
+            ],
+            stream: false,
+        }),
+    });
+    assert.equal(r2.status, 200);
+    const ack2Hash = r2.headers.get(MESSAGES_INC_ACK_HASH_HEADER);
+    assert.equal(r2.headers.get(MESSAGES_INC_ACK_COUNT_HEADER), "6");
+    assert.ok(ack2Hash);
+    await r2.text();
+
+    assert.equal(liveSess.incomingImageIndex, mapBeforeTurn2, "image-free delta turn must preserve incomingImageIndex instance");
+    assert.equal(liveSess.incomingImageIndex?.size, 0, "image-free delta turn must NOT re-walk full prefix in refreshIncomingImageIndex");
+
+    // Turn 3: delta hit WITH a brand-new base64 PNG in the tail -> MUST index both prefix + new tail image!
+    const r3 = await fetch(`${proxyOrigin}/v1/messages`, {
+        method: "POST",
+        headers: {
+            ...baseHeaders,
+            [MESSAGES_INC_MODE_HEADER]: "delta",
+            [MESSAGES_INC_BASE_COUNT_HEADER]: "6",
+            [MESSAGES_INC_BASE_HASH_HEADER]: ack2Hash!,
+            [MESSAGES_INC_TURN_HEADER]: "3",
+        },
+        body: JSON.stringify({
+            model: "deepseek-reasoner",
+            system: "sys",
+            messages: [
+                { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG_B } }, { type: "text", text: "pic1" }] },
+                { role: "assistant", content: [{ type: "text", text: "seen1" }] },
+            ],
+            stream: false,
+        }),
+    });
+    assert.equal(r3.status, 200);
+    assert.equal(r3.headers.get(MESSAGES_INC_ACK_COUNT_HEADER), "8");
+    await r3.text();
+
+    assert.equal(liveSess.incomingImageIndex?.size, 2, "image-bearing delta turn must index both prefix and newly appended tail image");
+});

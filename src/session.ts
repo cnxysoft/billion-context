@@ -1942,6 +1942,7 @@ export function resetSessionCompression(session: Session): void {
     // deletes the on-disk envelope on the next save.
     session.contentStore = undefined;
     session.contentStoreDirty = true;
+    session.incomingImageIndex = undefined;
     // #1343: rebase wipes both the queued injections and their acks (context
     // rebuilt), so clear the durable ledger too — otherwise a later
     // reconcileReloadedRetrievals would misattribute this expected loss as a

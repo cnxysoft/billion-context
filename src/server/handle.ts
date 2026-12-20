@@ -3808,24 +3808,34 @@ async function handleRequest(
                     // pre-prepare responsesToCore pass here.
                     const deferResponsesImageIndex = protocol === "responses" && !responsesCompact;
                     const imagePass: AnthropicImagePass | undefined = protocol === "anthropic" && bodyMayCarryImages && pluginMode && pluginAgent === "dsh" ? {} : undefined;
+                    const anthropicReuseIncomingImageIndex =
+                        protocol === "anthropic"
+                        && !dshWireSwitch
+                        && session.incomingImageIndex !== undefined
+                        && (
+                            (
+                                anthropicFastpathHit !== undefined
+                                && anthropicFastpathHit.entry.sessionId === session.id
+                                && !bodyMightCarryImages(anthropicFastpathHit.tailMessagesJson, "anthropic")
+                            )
+                            || anthropicReprepareSnapshot !== undefined
+                        );
                     const reuseIncomingImageIndex = (
                         deferResponsesImageIndex
                         && responsesFastpathHit !== undefined
                         && responsesFastpathHit.entry.sessionId === session.id
                         && session.incomingImageIndex !== undefined
                         && session.incomingImageIndex.size > 0
-                    ) || (
-                        protocol === "anthropic"
-                        && anthropicFastpathHit !== undefined
-                        && anthropicFastpathHit.entry.sessionId === session.id
-                        && session.incomingImageIndex !== undefined
-                        && !bodyMightCarryImages(anthropicFastpathHit.tailMessagesJson, "anthropic")
-                    );
+                    ) || anthropicReuseIncomingImageIndex;
                     if (protocol && !countTokens) {
                         if (!reuseIncomingImageIndex) {
                             session.incomingImageIndex = bodyMayCarryImages && !deferResponsesImageIndex
                                 ? buildIncomingImageIndex(parsed, protocol, session.state, session.id, imagePass)
                                 : new Map<string, IndexedImage[]>();
+                        } else if (anthropicReuseIncomingImageIndex) {
+                            // Delta tail has no images (or pass 2 reprepare already indexed this
+                            // request on pass 1); skip the post-prepare full-history image refresh.
+                            projectedIncomingImagesIndexed = true;
                         }
                         if (session.lastImgPrune === undefined || Date.now() - session.lastImgPrune > 60_000) {
                             session.lastImgPrune = Date.now();
