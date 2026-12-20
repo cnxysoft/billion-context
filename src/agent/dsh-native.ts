@@ -64,7 +64,7 @@ import { decodeRequestBody } from "../content-encoding.js";
 import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
-import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, isModelApiUrl, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, outgoingHeadersOf, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
+import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, isModelApiUrl, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, outgoingHeadersOf, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState, type TakeoverGateTiming } from "./native-intercept.js";
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
@@ -76,6 +76,7 @@ import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, incrementalCacheRetouchEnabled, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { hasAnyPendingResponsesSlice, isEligibleResponsesIncUrl, isResponsesIncrementalEnabled, normalizeUpstreamUrlKey, RESPONSES_BEFORE_STRINGIFY_SYMBOL, RESPONSES_INC_MODE_HEADER, RESPONSES_INC_TURN_HEADER, ResponsesIncrementalClient, type ResponsesBeforeStringifyContext } from "./responses-incremental.js";
+import { hasAnyPendingMessagesSlice, isEligibleMessagesIncUrl, isMessagesIncrementalEnabled, MESSAGES_BEFORE_STRINGIFY_SYMBOL, MESSAGES_INC_MODE_HEADER, MESSAGES_INC_TURN_HEADER, MessagesIncrementalClient, type MessagesBeforeStringifyContext } from "./messages-incremental.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
@@ -969,13 +970,15 @@ function landingOwnsRegister(staleOrigin: string | undefined): boolean {
  *  before firing us; when it is absent we keep the original wording rather
  *  than invent a reason. */
 const responsesInc = new ResponsesIncrementalClient();
+const messagesInc = new MessagesIncrementalClient();
 
 function fireGiveUp(): void {
-    // Clear acked Responses incremental sessions so subsequent turns do not
+    // Clear acked incremental sessions so subsequent turns do not
     // emit deltas while degraded to direct; keep pendingTurns intact so the
     // immediate directSendOrRefuse right after onGiveUp can still restore the
     // full original body (#3304).
     responsesInc.clearAcked();
+    messagesInc.clearAcked();
     const reason = state.lastUnavailableReason;
     persistClientEvent(reason === undefined
         ? "proxy respawn gave up — model traffic goes direct (uncompressed)"
@@ -1444,6 +1447,435 @@ export const _hostMessagesCanHaveEnvelopeIdsForTest = hostMessagesCanHaveEnvelop
  *  the pin — per-core when every element is 1:1, wire-groups with derived
  *  sibling ids when split.
  */
+interface FastAnthropicWireScan {
+    wireStubs: Array<{ role: string; content?: Array<{ type: "tool_result" }> }>;
+    tailSlices: string[];
+    hasEnvelopeField: boolean;
+}
+
+function fastSkipWs(s: string, i: number, len: number): number {
+    while (i < len) {
+        const c = s.charCodeAt(i);
+        if (c !== 0x20 && c !== 0x09 && c !== 0x0A && c !== 0x0D) break;
+        i++;
+    }
+    return i;
+}
+
+function fastSkipJsonString(s: string, start: number): number {
+    let p = start + 1;
+    for (;;) {
+        const q = s.indexOf('"', p);
+        if (q < 0) return -1;
+        if (s.charCodeAt(q - 1) !== 0x5C) return q + 1;
+        let bs = 1;
+        while (q - 1 - bs > start && s.charCodeAt(q - 1 - bs) === 0x5C) bs++;
+        if ((bs & 1) === 0) return q + 1;
+        p = q + 1;
+    }
+}
+
+function fastReadPlainString(s: string, start: number): { value: string; next: number } | undefined {
+    if (s.charCodeAt(start) !== 0x22) return undefined;
+    const next = fastSkipJsonString(s, start);
+    if (next < 0) return undefined;
+    // Bail on any backslash escape in structural keys/roles/types so JSON.parse handles escapes verbatim.
+    // Bounded to [start + 1, next - 1): NEVER use unbounded s.indexOf("\\", start + 1) on multi-MiB bodies.
+    const endQuote = next - 1;
+    for (let k = start + 1; k < endQuote; k++) {
+        if (s.charCodeAt(k) === 0x5C) return undefined;
+    }
+    return { value: s.slice(start + 1, endQuote), next };
+}
+
+function fastSkipJsonPrimitive(s: string, start: number, len: number): number {
+    const ch = s.charCodeAt(start);
+    if (ch === 0x74) { // true
+        return s.startsWith("true", start) ? start + 4 : -1;
+    }
+    if (ch === 0x66) { // false
+        return s.startsWith("false", start) ? start + 5 : -1;
+    }
+    if (ch === 0x6E) { // null
+        return s.startsWith("null", start) ? start + 4 : -1;
+    }
+    // RFC 8259 number: -?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?
+    let i = start;
+    if (i < len && s.charCodeAt(i) === 0x2D) i++; // '-'
+    if (i >= len) return -1;
+    const d0 = s.charCodeAt(i);
+    if (d0 === 0x30) {
+        i++;
+    } else if (d0 >= 0x31 && d0 <= 0x39) {
+        i++;
+        while (i < len) {
+            const c = s.charCodeAt(i);
+            if (c < 0x30 || c > 0x39) break;
+            i++;
+        }
+    } else {
+        return -1;
+    }
+    if (i < len && s.charCodeAt(i) === 0x2E) { // '.'
+        i++;
+        const fracStart = i;
+        while (i < len) {
+            const c = s.charCodeAt(i);
+            if (c < 0x30 || c > 0x39) break;
+            i++;
+        }
+        if (i === fracStart) return -1;
+    }
+    if (i < len && (s.charCodeAt(i) === 0x65 || s.charCodeAt(i) === 0x45)) { // e/E
+        i++;
+        if (i < len && (s.charCodeAt(i) === 0x2B || s.charCodeAt(i) === 0x2D)) i++;
+        const expStart = i;
+        while (i < len) {
+            const c = s.charCodeAt(i);
+            if (c < 0x30 || c > 0x39) break;
+            i++;
+        }
+        if (i === expStart) return -1;
+    }
+    return i;
+}
+
+function fastSkipJsonValue(s: string, start: number, len: number): number {
+    if (start >= len) return -1;
+    const ch0 = s.charCodeAt(start);
+    if (ch0 === 0x22) return fastSkipJsonString(s, start);
+    if (ch0 !== 0x7B && ch0 !== 0x5B) return fastSkipJsonPrimitive(s, start, len);
+
+    // Explicit bracket stack + expecting-value/comma state so mismatched
+    // `{...]` / `[...}`, trailing commas, and invalid primitives fail closed
+    // to `parsedBodyOnce` rather than silently diverging from `JSON.parse`.
+    // Stack values: 1 = object expecting key/'}', 2 = object expecting value,
+    // 3 = object expecting ','/'}', 4 = array expecting value/']', 5 = array expecting ','/']'.
+    const stack: number[] = [ch0 === 0x7B ? 1 : 4];
+    let i = fastSkipWs(s, start + 1, len);
+    while (stack.length > 0) {
+        if (i >= len) return -1;
+        const top = stack[stack.length - 1]!;
+        const c = s.charCodeAt(i);
+        if (top === 1) { // object: key or '}'
+            if (c === 0x7D) { stack.pop(); i = fastSkipWs(s, i + 1, len); continue; }
+            if (c !== 0x22) return -1;
+            i = fastSkipJsonString(s, i);
+            if (i < 0) return -1;
+            i = fastSkipWs(s, i, len);
+            if (i >= len || s.charCodeAt(i) !== 0x3A) return -1;
+            stack[stack.length - 1] = 2;
+            i = fastSkipWs(s, i + 1, len);
+        } else if (top === 2 || top === 4) { // value (object value or array element)
+            if (top === 4 && c === 0x5D) { stack.pop(); i = fastSkipWs(s, i + 1, len); continue; }
+            // After consuming this value, parent transitions to expecting ',' or closer.
+            stack[stack.length - 1] = top === 2 ? 3 : 5;
+            if (c === 0x22) {
+                i = fastSkipJsonString(s, i);
+                if (i < 0) return -1;
+                i = fastSkipWs(s, i, len);
+            } else if (c === 0x7B) {
+                stack.push(1);
+                i = fastSkipWs(s, i + 1, len);
+            } else if (c === 0x5B) {
+                stack.push(4);
+                i = fastSkipWs(s, i + 1, len);
+            } else {
+                i = fastSkipJsonPrimitive(s, i, len);
+                if (i < 0) return -1;
+                i = fastSkipWs(s, i, len);
+            }
+        } else if (top === 3) { // object after value: ',' (next key) or '}'
+            if (c === 0x7D) { stack.pop(); i = fastSkipWs(s, i + 1, len); continue; }
+            if (c !== 0x2C) return -1;
+            i = fastSkipWs(s, i + 1, len);
+            if (i >= len || s.charCodeAt(i) !== 0x22) return -1; // no trailing comma
+            i = fastSkipJsonString(s, i);
+            if (i < 0) return -1;
+            i = fastSkipWs(s, i, len);
+            if (i >= len || s.charCodeAt(i) !== 0x3A) return -1;
+            stack[stack.length - 1] = 2;
+            i = fastSkipWs(s, i + 1, len);
+        } else { // top === 5: array after value: ',' (next value) or ']'
+            if (c === 0x5D) { stack.pop(); i = fastSkipWs(s, i + 1, len); continue; }
+            if (c !== 0x2C) return -1;
+            i = fastSkipWs(s, i + 1, len);
+            if (i >= len || s.charCodeAt(i) === 0x5D) return -1; // no trailing comma
+            stack[stack.length - 1] = 4;
+        }
+    }
+    return i;
+}
+
+/** Zero-AST structural scanner for large Anthropic Messages JSON bodies.
+ *  Extracts ONLY what `laneMsgIdsForWire` + `coreAlignEnvelopeIds` +
+ *  `recallBoundaryOfMessages` read (`role`, all-`tool_result` part count,
+ *  and the trailing 8 message slices) while skipping megabytes of quoted
+ *  text/thinking/signature strings via `indexOf('"')`. Returns `undefined` on
+ *  any non-Anthropic or unusual JSON construct so callers fall back cleanly
+ *  to `parsedBodyOnce(init)`. */
+function scanAnthropicWireFast(body: string): FastAnthropicWireScan | undefined {
+    const len = body.length;
+    let i = fastSkipWs(body, 0, len);
+    if (i >= len || body.charCodeAt(i) !== 0x7B) return undefined; // '{'
+    i = fastSkipWs(body, i + 1, len);
+
+    let seenMessages = false;
+    let hasSystemOrVersion = false;
+    let hasEnvelopeField = false;
+    const wireStubs: Array<{ role: string; content?: Array<{ type: "tool_result" }> }> = [];
+    const tailSpans: Array<[number, number]> = [];
+    const MAX_TAIL_SLICES = 8;
+
+    while (i < len && body.charCodeAt(i) !== 0x7D) {
+        const keyRes = fastReadPlainString(body, i);
+        if (keyRes === undefined) return undefined;
+        const key = keyRes.value;
+        i = fastSkipWs(body, keyRes.next, len);
+        if (i >= len || body.charCodeAt(i) !== 0x3A) return undefined; // ':'
+        i = fastSkipWs(body, i + 1, len);
+        if (i >= len) return undefined;
+
+        if (key === "contents" || key === "input") return undefined;
+        if (key === "system" || key === "anthropic_version") {
+            hasSystemOrVersion = true;
+            i = fastSkipJsonValue(body, i, len);
+            if (i < 0) return undefined;
+        } else if (key === ENVELOPE_MSG_IDS_FIELD) {
+            hasEnvelopeField = true;
+            i = fastSkipJsonValue(body, i, len);
+            if (i < 0) return undefined;
+        } else if (key === "messages") {
+            if (seenMessages || body.charCodeAt(i) !== 0x5B) return undefined; // '['
+            seenMessages = true;
+            i = fastSkipWs(body, i + 1, len);
+            while (i < len && body.charCodeAt(i) !== 0x5D) {
+                const elStart = i;
+                if (body.charCodeAt(i) !== 0x7B) return undefined; // message must be object
+                i = fastSkipWs(body, i + 1, len);
+                let role: string | undefined;
+                let seenRole = false;
+                let seenContent = false;
+                let allToolResult = false;
+                let toolResultCount = 0;
+
+                while (i < len && body.charCodeAt(i) !== 0x7D) {
+                    const mKeyRes = fastReadPlainString(body, i);
+                    if (mKeyRes === undefined) return undefined;
+                    const mKey = mKeyRes.value;
+                    i = fastSkipWs(body, mKeyRes.next, len);
+                    if (i >= len || body.charCodeAt(i) !== 0x3A) return undefined;
+                    i = fastSkipWs(body, i + 1, len);
+                    if (i >= len) return undefined;
+
+                    if (mKey === "role") {
+                        if (seenRole) return undefined;
+                        seenRole = true;
+                        const rRes = fastReadPlainString(body, i);
+                        if (rRes === undefined) return undefined;
+                        role = rRes.value;
+                        i = rRes.next;
+                    } else if (mKey === "content") {
+                        if (seenContent) return undefined;
+                        seenContent = true;
+                        // Only user messages can be all-tool_result; skip assistant/other content in one shot.
+                        if (body.charCodeAt(i) === 0x5B && (role === undefined || role === "user")) {
+                            i = fastSkipWs(body, i + 1, len);
+                            let parts = 0;
+                            let onlyToolRes = true;
+                            while (i < len && body.charCodeAt(i) !== 0x5D) {
+                                parts++;
+                                if (body.charCodeAt(i) !== 0x7B) {
+                                    onlyToolRes = false;
+                                    i = fastSkipJsonValue(body, i, len);
+                                    if (i < 0) return undefined;
+                                } else if (!onlyToolRes) {
+                                    // Already proved not all-tool_result — skip remaining parts at SIMD speed.
+                                    i = fastSkipJsonValue(body, i, len);
+                                    if (i < 0) return undefined;
+                                } else {
+                                    i = fastSkipWs(body, i + 1, len);
+                                    let partType: string | undefined;
+                                    let seenType = false;
+                                    while (i < len && body.charCodeAt(i) !== 0x7D) {
+                                        const pKeyRes = fastReadPlainString(body, i);
+                                        if (pKeyRes === undefined) return undefined;
+                                        const pKey = pKeyRes.value;
+                                        i = fastSkipWs(body, pKeyRes.next, len);
+                                        if (i >= len || body.charCodeAt(i) !== 0x3A) return undefined;
+                                        i = fastSkipWs(body, i + 1, len);
+                                        if (i >= len) return undefined;
+                                        if (pKey === "type") {
+                                            if (seenType) return undefined;
+                                            seenType = true;
+                                            if (body.charCodeAt(i) === 0x22) {
+                                                const tRes = fastReadPlainString(body, i);
+                                                if (tRes === undefined) return undefined;
+                                                partType = tRes.value;
+                                                i = tRes.next;
+                                            } else {
+                                                partType = undefined;
+                                                i = fastSkipJsonValue(body, i, len);
+                                                if (i < 0) return undefined;
+                                            }
+                                        } else {
+                                            i = fastSkipJsonValue(body, i, len);
+                                            if (i < 0) return undefined;
+                                        }
+                                        i = fastSkipWs(body, i, len);
+                                        if (i < len && body.charCodeAt(i) === 0x2C) {
+                                            i = fastSkipWs(body, i + 1, len);
+                                            if (i >= len || body.charCodeAt(i) === 0x7D) return undefined;
+                                        } else if (i >= len || body.charCodeAt(i) !== 0x7D) {
+                                            return undefined;
+                                        }
+                                    }
+                                    if (i >= len || body.charCodeAt(i) !== 0x7D) return undefined;
+                                    i++; // '}'
+                                    if (partType !== "tool_result") onlyToolRes = false;
+                                }
+                                i = fastSkipWs(body, i, len);
+                                if (i < len && body.charCodeAt(i) === 0x2C) {
+                                    i = fastSkipWs(body, i + 1, len);
+                                    if (i >= len || body.charCodeAt(i) === 0x5D) return undefined;
+                                } else if (i >= len || body.charCodeAt(i) !== 0x5D) {
+                                    return undefined;
+                                }
+                            }
+                            if (i >= len || body.charCodeAt(i) !== 0x5D) return undefined;
+                            i++; // ']'
+                            allToolResult = parts > 0 && onlyToolRes;
+                            toolResultCount = parts;
+                        } else {
+                            i = fastSkipJsonValue(body, i, len);
+                            if (i < 0) return undefined;
+                        }
+                    } else {
+                        i = fastSkipJsonValue(body, i, len);
+                        if (i < 0) return undefined;
+                    }
+
+                    i = fastSkipWs(body, i, len);
+                    if (i < len && body.charCodeAt(i) === 0x2C) {
+                        i = fastSkipWs(body, i + 1, len);
+                        if (i >= len || body.charCodeAt(i) === 0x7D) return undefined;
+                    } else if (i >= len || body.charCodeAt(i) !== 0x7D) {
+                        return undefined;
+                    }
+                }
+                if (i >= len || body.charCodeAt(i) !== 0x7D) return undefined;
+                i++; // '}'
+                const elEnd = i;
+                if (role === undefined) return undefined;
+                if (role === "user" && allToolResult && toolResultCount > 0) {
+                    const content = new Array<{ type: "tool_result" }>(toolResultCount);
+                    for (let k = 0; k < toolResultCount; k++) content[k] = { type: "tool_result" };
+                    wireStubs.push({ role, content });
+                } else {
+                    wireStubs.push({ role });
+                }
+                if (tailSpans.length >= MAX_TAIL_SLICES) tailSpans.shift();
+                tailSpans.push([elStart, elEnd]);
+
+                i = fastSkipWs(body, i, len);
+                if (i < len && body.charCodeAt(i) === 0x2C) {
+                    i = fastSkipWs(body, i + 1, len);
+                    if (i >= len || body.charCodeAt(i) === 0x5D) return undefined;
+                } else if (i >= len || body.charCodeAt(i) !== 0x5D) {
+                    return undefined;
+                }
+            }
+            if (i >= len || body.charCodeAt(i) !== 0x5D) return undefined;
+            i++; // ']'
+        } else {
+            i = fastSkipJsonValue(body, i, len);
+            if (i < 0) return undefined;
+        }
+
+        i = fastSkipWs(body, i, len);
+        if (i < len && body.charCodeAt(i) === 0x2C) {
+            i = fastSkipWs(body, i + 1, len);
+            if (i >= len || body.charCodeAt(i) === 0x7D) return undefined;
+        } else if (i >= len || body.charCodeAt(i) !== 0x7D) {
+            return undefined;
+        }
+    }
+    if (i >= len || body.charCodeAt(i) !== 0x7D) return undefined;
+    i = fastSkipWs(body, i + 1, len);
+    if (i !== len) return undefined;
+    // Match detectWireFormat: require top-level "system" or "anthropic_version"
+    // so ambiguous chat bodies fall back to full detectWireFormat(JSON.parse).
+    if (!seenMessages || !hasSystemOrVersion || wireStubs.length === 0) return undefined;
+    return {
+        wireStubs,
+        tailSlices: tailSpans.map(([a, b]) => body.slice(a, b)),
+        hasEnvelopeField,
+    };
+}
+
+const FAST_SCAN_MIN_BYTES = 65_536;
+interface FastScanMemoRecord {
+    bodyRef: string;
+    result: FastAnthropicWireScan | undefined;
+}
+const fastAnthropicScanMemo = new WeakMap<object, FastScanMemoRecord>();
+
+function fastAnthropicScanOnce(init: RequestInit | undefined): FastAnthropicWireScan | undefined {
+    if (init === undefined || typeof init.body !== "string") return undefined;
+    const body = init.body;
+    if (body.length < FAST_SCAN_MIN_BYTES) return undefined;
+    // If parsedBodyOnce already ran for this exact body reference, skip scanning.
+    const existingParse = bodyParseMemo.get(init);
+    if (existingParse !== undefined && existingParse.bodyRef === body) return undefined;
+    const memo = fastAnthropicScanMemo.get(init);
+    if (memo !== undefined && memo.bodyRef === body) return memo.result;
+    const result = scanAnthropicWireFast(body);
+    fastAnthropicScanMemo.set(init, { bodyRef: body, result });
+    return result;
+}
+
+function resolveAnthropicEnvelopeMsgIdsFromWire(
+    wire: readonly { role: string; content?: readonly { type: "tool_result" }[] }[],
+    hostMessages: unknown,
+): string[] | undefined {
+    if (!Array.isArray(hostMessages) || hostMessages.length === 0) return undefined;
+    const entries = new Array<Record<string, unknown>>(hostMessages.length);
+    let count = 0;
+    for (const m of hostMessages) {
+        if (m === null || typeof m !== "object") return undefined;
+        const mm = m as Record<string, unknown>;
+        if (mm.role === "system" || mm.role === "developer") continue;
+        entries[count++] = { type: "message", id: mm.id, message: dshFpMessage(mm) };
+    }
+    entries.length = count;
+    const wireAligned = laneMsgIdsForWire(wire, entries);
+    if (wireAligned === undefined) return undefined;
+    return coreAlignEnvelopeIds(wireAligned, wire);
+}
+
+function spliceEnvelopeStringFieldRaw(
+    body: string,
+    key: string,
+    value: readonly string[],
+): string | undefined {
+    let end = body.length - 1;
+    while (end >= 0 && (body.charCodeAt(end) === 0x20 || body.charCodeAt(end) === 0x09 || body.charCodeAt(end) === 0x0A || body.charCodeAt(end) === 0x0D)) {
+        end--;
+    }
+    if (end > 0 && body.charCodeAt(end) === 0x7D) {
+        let prev = end - 1;
+        while (prev >= 0 && (body.charCodeAt(prev) === 0x20 || body.charCodeAt(prev) === 0x09 || body.charCodeAt(prev) === 0x0A || body.charCodeAt(prev) === 0x0D)) {
+            prev--;
+        }
+        if (prev >= 0 && body.charCodeAt(prev) !== 0x7B) {
+            return `${body.slice(0, end)},${JSON.stringify(key)}:${JSON.stringify(value)}${body.slice(end)}`;
+        }
+    }
+    return undefined;
+}
+
+export const _scanAnthropicWireFastForTest = scanAnthropicWireFast;
+
 function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: unknown, fmt = detectWireFormat(parsed)): string[] | undefined {
     if (fmt !== "openai" && fmt !== "anthropic" && fmt !== "responses") return undefined; // google stays content-derived (#6525 v1)
     const wire = fmt === "responses" ? parsed.input : parsed.messages;
@@ -1814,6 +2246,10 @@ interface HostTiming {
     captureIdsMs?: number;
     pfCaptureMs?: number;
     firstAdvanceAt?: number;
+    fetchEnterAt?: number;
+    sizeStartAt?: number;
+    sizeEndAt?: number;
+    branch?: "raw" | "routed";
     bytes?: number;
     msgs?: number;
     ids?: number;
@@ -1885,7 +2321,7 @@ function traceHostHop(end: number, token: object): void {
 // Phase B can reduce multi-MiB history to a tiny tail BEFORE fetch. The
 // llm/stream array is still in ALS at takeover; never parse the tail to infer
 // its history size. Without a scope only the interceptor's byte count applies.
-function markHostGate(init: RequestInit | undefined, bytes: number | undefined): void {
+function markHostGate(init: RequestInit | undefined, bytes: number | undefined, timing?: TakeoverGateTiming): void {
     const scope = dispatchScope.getStore();
     const first = scope && !scope.gateSeen;
     if (scope) scope.gateSeen = true; // a retry would include previous network I/O
@@ -1897,6 +2333,12 @@ function markHostGate(init: RequestInit | undefined, bytes: number | undefined):
     }
     const gateAt = performance.now();
     const t: HostTiming = { gateAt, bytes, msgs, parse: 0, consumers: 0 };
+    if (timing !== undefined) {
+        t.fetchEnterAt = timing.fetchEnterAt;
+        t.sizeStartAt = timing.sizeStartAt;
+        t.sizeEndAt = timing.sizeEndAt;
+        t.branch = timing.branch;
+    }
     if (first) {
         t.capturedAt = scope.capturedAt;
         t.captureIdsMs = scope.captureIdsMs;
@@ -1974,10 +2416,14 @@ function emitHostParseDiagnostic(init: RequestInit | undefined, start: number): 
             ` recall=${span(start + (t.handoff ?? 0), t.recallEnd)} fork=${span(t.recallEnd, t.forkEnd)} inc=${span(t.forkEnd, t.incEnd)}` +
             ` env=${span(t.incEnd, t.envEnd)} warm=${span(t.envEnd, end)} prepare=${ms(t.prepare)} attach=${ms(t.attach)}` +
             ` replay=${ms(t.replay)} encode=${ms(t.encode)}`;
+        const iterToFetch = t.firstAdvanceAt !== undefined && t.fetchEnterAt !== undefined && t.firstAdvanceAt <= t.fetchEnterAt
+            ? ms(t.fetchEnterAt - t.firstAdvanceAt)
+            : "-";
         logHostEvent("info", "[dsh-client]",
             `bili-native-dsh: host-json-parse=${ms(t.parse)}ms consumers=${t.consumers} inbound=${t.bytes ?? "-"}B (#5792)` +
             ` host-front-ms ids=${ms(t.ids)} toGate=${ms(t.toGate)} gateWait=${span(t.gateAt, start)} beforeSend=${span(start, end)}` +
             ` idScan=${ms(t.captureIdsMs)} pfCapture=${ms(t.pfCaptureMs)} toIter=${span(t.capturedAt, t.firstAdvanceAt)} iterToGate=${span(t.firstAdvanceAt, t.gateAt)}` +
+            ` iterToFetch=${iterToFetch} fetchToSize=${span(t.fetchEnterAt, t.sizeStartAt)} byteSize=${span(t.sizeStartAt, t.sizeEndAt)} sizeToGate=${span(t.sizeEndAt, t.gateAt)} branch=${t.branch ?? "-"}` +
             ` toPlan=${ms(t.toPlan)} plan=${ms(t.plan)} planToGate=${ms(t.planToGate)} handoff=${ms(t.handoff)}` +
             `${stages} mode=${t.mode ?? "-"} msgs=${t.msgs ?? "-"} outChars=${typeof init.body === "string" ? init.body.length : "-"}`);
         return;
@@ -2318,6 +2764,19 @@ async function maybeRecallBeforeSend(ctx: PluginContext, url: string, init: Requ
     const attr = attributionOf(ctx);
     if (attr.state === "ok") {
         if (isResponsesEndpointUrl(url)) return;
+        const fast = fastAnthropicScanOnce(init);
+        if (fast !== undefined && fast.tailSlices.length > 0) {
+            try {
+                const tailMsgs = fast.tailSlices.map((s) => JSON.parse(s));
+                const boundary = recallBoundaryOfMessages(tailMsgs);
+                if (boundary !== undefined) {
+                    learnConversation(recallLaneKeyOf(url), attr.sid, boundary);
+                    return;
+                }
+            } catch {
+                // Fall through to full parsedBodyOnce on any unexpected slice parse error.
+            }
+        }
         const body = await parsedBodyOnce(init);
         if (body === undefined || typeof body !== "object") return;
         const messages = (body as { messages?: unknown }).messages;
@@ -2431,6 +2890,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // before JSON.stringify(params). Identity-checked cleanup on dispose so a
     // newer activation is never clobbered.
     responsesInc.clearAcked();
+    messagesInc.clearAcked();
     const sameLoopbackOrigin = (urlA: string, originB: string): boolean => {
         try {
             const a = new URL(urlA);
@@ -2507,6 +2967,51 @@ export async function apply(ctx: PluginContext): Promise<void> {
                     responsesInc.clearAcked();
                 }
             }, "bili: responses beforeStringify hook");
+        }
+        // Native Messages incremental transport (Phase B beforeStringify hook
+        // for DeepSeek Messages & Anthropic Messages): same fail-open contract
+        // and attempt isolation as Responses Phase B above.
+        const messagesBeforeStringifyHandler = (hookCtx: MessagesBeforeStringifyContext): Record<string, unknown> | undefined => {
+            if (!register.toolsReady || !isMessagesIncrementalEnabled()) return undefined;
+            if (shouldYieldResponsesIncToEnvelope()) return undefined;
+            if (dispatchScope.getStore()?.purpose !== undefined) return undefined;
+            const liveOrigin = register.base ?? state.origin;
+            if (liveOrigin === undefined) return undefined;
+            const attr = attributionOf(ctx);
+            if (attr.state !== "ok") return undefined;
+            if (typeof hookCtx?.sessionId === "string" && hookCtx.sessionId.length > 0 && hookCtx.sessionId !== attr.sid) {
+                return undefined;
+            }
+            const candidateUrl = typeof hookCtx?.url === "string" && hookCtx.url.length > 0
+                ? hookCtx.url
+                : (typeof hookCtx?.baseUrl === "string" && hookCtx.baseUrl.length > 0
+                    ? hookCtx.baseUrl.replace(/\/+$/, "") + "/messages"
+                    : "");
+            if (candidateUrl.length === 0 || !isEligibleMessagesIncUrl(candidateUrl)) return undefined;
+            const isRouted = routedBiliModelUrl(candidateUrl) !== undefined;
+            if (!isRouted && !isModelApiUrl(candidateUrl)) return undefined;
+            if (!isRouted && sameLoopbackOrigin(candidateUrl, liveOrigin)) return undefined;
+            const scope = dispatchScope.getStore();
+            const planStart = performance.now();
+            const sliced = messagesInc.planBeforeStringify({
+                sid: attr.sid,
+                urlKey: normalizeUpstreamUrlKey(candidateUrl),
+                params: hookCtx.params,
+            });
+            if (scope && !scope.gateSeen) {
+                scope.planStart = planStart;
+                scope.planEnd = performance.now();
+            }
+            return sliced;
+        };
+        g[MESSAGES_BEFORE_STRINGIFY_SYMBOL] = messagesBeforeStringifyHandler;
+        if (typeof ctx.effect === "function") {
+            ctx.effect(() => () => {
+                if (g[MESSAGES_BEFORE_STRINGIFY_SYMBOL] === messagesBeforeStringifyHandler) {
+                    delete g[MESSAGES_BEFORE_STRINGIFY_SYMBOL];
+                    messagesInc.clearAcked();
+                }
+            }, "bili: messages beforeStringify hook");
         }
     }
 
@@ -2935,8 +3440,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         }
         return refuse(url, attr, body);
     };
-    state.takeoverGate = (url, body, init) => {
-        markHostGate(init, body?.bytes);
+    state.takeoverGate = (url, body, init, timing) => {
+        markHostGate(init, body?.bytes, timing);
         // #1295: an operator-declared endpoint is explicitly "this URL IS my
         // model API" — declaration outranks heuristic attribution (a provider
         // plugin's LLM call may run outside dsh's ALS initiator scope). The
@@ -3243,6 +3748,51 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 return;
             }
         }
+        if (hasAnyPendingMessagesSlice()) {
+            const attr0 = attributionOf(ctx);
+            const canStampMessagesPhaseB = register.toolsReady
+                && isMessagesIncrementalEnabled()
+                && isEligibleMessagesIncUrl(url)
+                && dispatchScope.getStore()?.purpose === undefined
+                && !shouldYieldResponsesIncToEnvelope()
+                && attr0.state === "ok";
+            const hostMessages = dispatchScope.getStore()?.messages;
+            const handoff = messagesInc.handoffPhaseBBeforeSend({
+                sid: attr0.state === "ok" ? attr0.sid : undefined,
+                url,
+                init,
+                canStampDelta: canStampMessagesPhaseB,
+                resolveTailMsgIds: (tailWire, baseHostCount) => {
+                    if (!Array.isArray(hostMessages) || hostMessages.length === 0) return undefined;
+                    if (!hostMessagesCanHaveEnvelopeIds(hostMessages)) return undefined;
+                    const tailEntries: Record<string, unknown>[] = [];
+                    let nonSysIdx = 0;
+                    for (const m of hostMessages) {
+                        if (m === null || typeof m !== "object") return undefined;
+                        const mm = m as Record<string, unknown>;
+                        if (mm.role === "system" || mm.role === "developer") continue;
+                        if (nonSysIdx >= baseHostCount) {
+                            tailEntries.push({ type: "message", id: mm.id, message: dshFpMessage(mm) });
+                        }
+                        nonSysIdx++;
+                    }
+                    const wireAligned = laneMsgIdsForWire(tailWire, tailEntries);
+                    if (wireAligned === undefined) return undefined;
+                    return coreAlignEnvelopeIds(wireAligned, tailWire);
+                },
+                spliceTailMsgIds: (deltaBody, tailIds) => spliceEnvelopeStringFieldRaw(deltaBody, ENVELOPE_MSG_IDS_FIELD, tailIds),
+            });
+            if (timing) timing.handoff = performance.now() - start;
+            if (handoff.outcome === "stamped") {
+                if (attr0.state === "ok" && Array.isArray(handoff.tailMessages) && handoff.tailMessages.length > 0) {
+                    const boundary = recallBoundaryOfMessages(handoff.tailMessages);
+                    if (boundary !== undefined) learnConversation(recallLaneKeyOf(url), attr0.sid, boundary);
+                }
+                if (timing) timing.mode = "refs";
+                emitHostParseDiagnostic(init, start);
+                return;
+            }
+        }
         // #4082 review: learn + stamp run FIRST — the boundary fingerprint
         // must come from the ORIGINAL full history; fork-adopt and the
         // incremental swap both rewrite init.body afterwards (the delta form
@@ -3255,8 +3805,33 @@ export async function apply(ctx: PluginContext): Promise<void> {
         maybeResponsesIncrementalBeforeSend(ctx, url, init);
         await maybeIncrementalNative(url, init);
         if (timing) timing.incEnd = performance.now();
-        await maybeStampEnvelopeMsgIds(ctx, url, init, timing);
+        const envStamped = await maybeStampEnvelopeMsgIds(ctx, url, init, timing);
         if (timing) timing.envEnd = performance.now();
+        // Stamp x-bili-msg-inc-cap: 1 on non-delta Messages turns that captured
+        // a cold-seed snapshot in beforeStringify so the proxy seeds its prefix cache.
+        if (
+            init !== undefined
+            && register.toolsReady
+            && isMessagesIncrementalEnabled()
+            && isEligibleMessagesIncUrl(url)
+            && dispatchScope.getStore()?.purpose === undefined
+            && !shouldYieldResponsesIncToEnvelope()
+        ) {
+            const attrSeed = attributionOf(ctx);
+            const initHdrsSeed = new Headers(init.headers);
+            if (
+                attrSeed.state === "ok"
+                && !initHdrsSeed.has(INCREMENTAL_TURN_MARKER_HEADER)
+                && !initHdrsSeed.has(MESSAGES_INC_MODE_HEADER)
+            ) {
+                messagesInc.applyColdSeedBeforeSend({
+                    sid: attrSeed.sid,
+                    url,
+                    init,
+                    prefixPinned: envStamped,
+                });
+            }
+        }
         emitHostParseDiagnostic(init, start);
     };
     // #3304: the dsh swap stamps the turn id atomically with the body, so the
@@ -3284,7 +3859,54 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (respIncTurn) {
             responsesInc.releaseTurn(respIncTurn);
         }
-        if (hasAnyPendingResponsesSlice()) {
+        const msgIncMode = hdrs?.[MESSAGES_INC_MODE_HEADER];
+        const msgIncTurn = hdrs?.[MESSAGES_INC_TURN_HEADER];
+        if (msgIncMode !== undefined) {
+            if (msgIncTurn) {
+                const hostMessages = dispatchScope.getStore()?.messages;
+                const restored = messagesInc.consumeOriginalBody(
+                    msgIncTurn,
+                    forResync === true,
+                    forResync === true
+                        ? (origParams, rawBody, prevPinned) => {
+                            // On 409 resync retry to the proxy (NOT direct upstream fallback),
+                            // re-stamp full biliMsgIds when the prefix was pinned so the retry
+                            // re-seeds with identical pin mode; align prefixPinned to what was
+                            // actually stamped so client and server never drift.
+                            if (prevPinned && Array.isArray(hostMessages) && hostMessages.length > 0) {
+                                const fullIds = resolveEnvelopeMsgIds(origParams, hostMessages, "anthropic");
+                                if (fullIds !== undefined) {
+                                    const spliced = spliceEnvelopeStringFieldRaw(rawBody, ENVELOPE_MSG_IDS_FIELD, fullIds);
+                                    if (spliced !== undefined) return { body: spliced, prefixPinned: true };
+                                }
+                            }
+                            return { body: rawBody, prefixPinned: false };
+                        }
+                        : undefined,
+                );
+                if (restored !== undefined) {
+                    return {
+                        outcome: "restored",
+                        body: restored.body,
+                        ...(restored.resyncTurnId ? { resyncTurnId: restored.resyncTurnId } : {}),
+                    };
+                }
+            }
+            return { outcome: "unrestorable" };
+        }
+        if (msgIncTurn) {
+            // If this is a 409-resync seed turn degrading to a direct upstream
+            // send (proxy died mid-409-retry), restore the raw unspliced body
+            // so proxy-only `biliMsgIds` never leaks to the real upstream.
+            if (forResync !== true) {
+                const rawDirect = messagesInc.consumeRawDirectBody(msgIncTurn);
+                if (rawDirect !== undefined) {
+                    return { outcome: "restored", body: rawDirect };
+                }
+            }
+            messagesInc.releaseTurn(msgIncTurn);
+        }
+        if (hasAnyPendingResponsesSlice() || hasAnyPendingMessagesSlice()) {
             let bodyText: string | undefined;
             if (typeof init?.body === "string") {
                 bodyText = init.body;
@@ -3292,7 +3914,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 try { bodyText = await input.clone().text(); } catch { bodyText = undefined; }
             }
             if (bodyText && bodyText.length > 0) {
-                const stagedOrig = responsesInc.consumePendingDeltaByBody(url, bodyText);
+                const stagedOrig = responsesInc.consumePendingDeltaByBody(url, bodyText) ?? messagesInc.consumePendingDeltaByBody(url, bodyText);
                 if (stagedOrig !== undefined) return { outcome: "restored", body: stagedOrig };
             }
         }
@@ -3301,6 +3923,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
     state.onSendError = (_url, headers) => {
         const respIncTurn = headers?.[RESPONSES_INC_TURN_HEADER];
         if (respIncTurn) responsesInc.releaseTurn(respIncTurn);
+        const msgIncTurn = headers?.[MESSAGES_INC_TURN_HEADER];
+        if (msgIncTurn) messagesInc.releaseTurn(msgIncTurn);
     };
 
     // #3248 incremental turns (#3370 hardened): reference wiring for the
@@ -3413,6 +4037,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
     state.onResponse = (_url, response, headers) => {
         responsesInc.noteResponse(response.status, response.headers, headers);
+        const msgIncTurn = headers?.[MESSAGES_INC_TURN_HEADER];
+        if (msgIncTurn) messagesInc.noteResponse(msgIncTurn, response.status, response.headers);
         // #8187: new-Envelope ack bookkeeping — call unconditionally (mirroring
         // pi.ts) so 400 reanchor/malformed and 5xx responses clear stale ack
         // state instead of looping forever on a dead anchorId. Non-envelope
@@ -3476,33 +4102,61 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // strips the field before forwarding and gates the pin on pluginMode +
     // the pluginLaneServerHistory rollout (prepare-openai/anthropic).
     let envelopeStampedFor: string | undefined; // one log line per session
-    async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined, timing?: HostTiming): Promise<void> {
-        if (!register.toolsReady || init === undefined) return;
+    async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined, timing?: HostTiming): Promise<boolean> {
+        if (!register.toolsReady || init === undefined) return false;
         const attr = attributionOf(ctx);
-        if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
+        if (attr.state !== "ok") return false; // non-plugin traffic carries no msgid channel
         // Explicit guard (review m2): once the incremental lane diverted this
         // request it owns the body — the delta form pins msgIds itself and the
         // envelope must not re-stamp it. The marker header is set atomically
         // with the swap, so its presence IS the "lane diverted" flag (the
         // walker's delta-shape bail was the only guard before; keep both).
         const initHdrs = new Headers(init.headers);
-        if (initHdrs.has(INCREMENTAL_TURN_MARKER_HEADER) || initHdrs.has(RESPONSES_INC_MODE_HEADER)) return;
+        if (initHdrs.has(INCREMENTAL_TURN_MARKER_HEADER) || initHdrs.has(RESPONSES_INC_MODE_HEADER) || initHdrs.has(MESSAGES_INC_MODE_HEADER)) return false;
         const hostMessages = dispatchScope.getStore()?.messages;
-        if (!Array.isArray(hostMessages) || hostMessages.length === 0) return;
+        if (!Array.isArray(hostMessages) || hostMessages.length === 0) return false;
         const body = init.body;
-        if (typeof body !== "string" || body.length === 0) return; // stream/Request bodies ride content-derived
+        if (typeof body !== "string" || body.length === 0) return false; // stream/Request bodies ride content-derived
         // Zero-parse exact pre-check: if hostMessages cannot possibly pass
         // makeEntryTake (e.g. dsh-session deriveMessages() emits no `.id` on
         // host messages), bail BEFORE parsedBodyOnce(init) so we never parse a
         // multi-MiB JSON body into a ~180 MiB V8 AST just to discard it.
-        if (!hostMessagesCanHaveEnvelopeIds(hostMessages)) return;
+        if (!hostMessagesCanHaveEnvelopeIds(hostMessages)) return false;
+        // Fast path for large Anthropic full-resend bodies when the egress
+        // envelope plane is off: extract positional role + tool_result structure
+        // directly from the raw JSON string without paying JSON.parse(80 MiB)
+        // (~350 ms + ~250 MiB V8 AST). Falls back cleanly to parsedBodyOnce on
+        // any unusual shape or when the egress envelope gate is on.
+        if (!egressPlaneGateOn()) {
+            const fast = fastAnthropicScanOnce(init);
+            if (fast !== undefined && !fast.hasEnvelopeField) {
+                const prepareStart = timing ? performance.now() : 0;
+                const coreAligned = resolveAnthropicEnvelopeMsgIdsFromWire(fast.wireStubs, hostMessages);
+                if (timing) timing.prepare = performance.now() - prepareStart;
+                if (coreAligned === undefined) return false;
+                const encodeStart = timing ? performance.now() : 0;
+                const spliced = spliceEnvelopeStringFieldRaw(body, ENVELOPE_MSG_IDS_FIELD, coreAligned);
+                if (spliced !== undefined) {
+                    init.body = spliced;
+                    if (timing) {
+                        timing.encode = performance.now() - encodeStart;
+                        timing.mode = "legacy";
+                    }
+                    if (envelopeStampedFor !== attr.sid) {
+                        envelopeStampedFor = attr.sid;
+                        persistClientEvent(`bili-native-dsh: msgid envelope stamped on full-resend for ${attr.sid} (${coreAligned.length} ids, anthropic wire) — pinned prefix live from turn one (#6525)`);
+                    }
+                    return true;
+                }
+            }
+        }
         const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
-        if (parsed === undefined) return;
+        if (parsed === undefined) return false;
         const prepareStart = timing ? performance.now() : 0;
         const fmt = detectWireFormat(parsed);
         const coreAligned = resolveEnvelopeMsgIds(parsed, hostMessages, fmt);
         if (timing) timing.prepare = performance.now() - prepareStart;
-        if (coreAligned === undefined) return;
+        if (coreAligned === undefined) return false;
         // #7064 §8: steady-state suppression — the pf tail-ids channel
         // (captured at the pfCaptureIds site above, same chokepoint) carries
         // anchor+new and the server pins the prefix from the ledger; the
@@ -3549,7 +4203,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                     envelopeStampedFor = attr.sid;
                     persistClientEvent(`dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`);
                 }
-                return;
+                return false;
             }
             if (dshEnvelope.lastBail) logDshEnvelopeBail(attr.sid, dshEnvelope.lastBail);
         } else {
@@ -3563,7 +4217,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // check by L every turn once L > 1 (permanent re-anchor loop, §8
         // dead for that session). The wire array length IS the space.
         const wireLen = Array.isArray(parsed.messages) ? (parsed.messages as unknown[]).length : coreAligned.length;
-        if (fmt === "openai" && pfChannel.pfSuppressFullMsgIds(attr.sid, wireLen)) return;
+        if (fmt === "openai" && pfChannel.pfSuppressFullMsgIds(attr.sid, wireLen)) return false;
         const encodeStart = timing ? performance.now() : 0;
         init.body = spliceEnvelopeStringField(body, parsed, ENVELOPE_MSG_IDS_FIELD, coreAligned);
         if (timing) {
@@ -3574,6 +4228,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             envelopeStampedFor = attr.sid;
             persistClientEvent(`bili-native-dsh: msgid envelope stamped on full-resend for ${attr.sid} (${coreAligned.length} ids, ${fmt} wire) — pinned prefix live from turn one (#6525)`);
         }
+        return true;
     }
 
     // #1268: arm the interceptor's toolsReady gate — the first model request
@@ -3785,6 +4440,7 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     state.onGiveUp = undefined;
     state.onSendError = undefined;
     responsesInc.clear();
+    messagesInc.resetAll();
     // #4125: a stale unavailability reason from an earlier scenario must not
     // leak into this scenario's give-up line.
     state.lastUnavailableReason = undefined;

@@ -840,6 +840,14 @@ export function splitSessionMetadata(metadata: Record<string, unknown>): Metadat
     };
 }
 
+interface SurvivalTemplate {
+    beforeFirst: string;
+    between: string;
+    afterSecond: string;
+    survivedFirst: boolean;
+    basePayloadJson: string;
+}
+
 interface CachedBlockSerialization {
     eff: readonly string[];
     dir: readonly string[];
@@ -848,6 +856,69 @@ interface CachedBlockSerialization {
     keys: readonly string[];
     snapshot: Record<string, unknown>;
     payloadJson: string;
+    survivalTemplate?: SurvivalTemplate;
+}
+
+function buildSurvivalTemplate(
+    rec: Record<string, unknown>,
+    keys: readonly string[],
+    expectedPayloadJson: string,
+): SurvivalTemplate | undefined {
+    const sc = rec.survivedCount;
+    const gen = rec.generation;
+    if (typeof sc !== "number" || !Number.isFinite(sc)) return undefined;
+    if (gen !== "young" && gen !== "old") return undefined;
+    const scIdx = keys.indexOf("survivedCount");
+    const genIdx = keys.indexOf("generation");
+    if (scIdx < 0 || genIdx < 0) return undefined;
+    const firstKey = scIdx < genIdx ? "survivedCount" : "generation";
+    const secondKey = scIdx < genIdx ? "generation" : "survivedCount";
+    let beforeFirst = "{";
+    let between = "";
+    let afterSecond = "";
+    let phase: 0 | 1 | 2 = 0;
+    let firstProp = true;
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        const v = rec[k];
+        if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+        const prefix = firstProp ? "" : ",";
+        firstProp = false;
+        if (k === firstKey) {
+            beforeFirst += `${prefix}${JSON.stringify(k)}:`;
+            phase = 1;
+            continue;
+        }
+        if (k === secondKey) {
+            between += `${prefix}${JSON.stringify(k)}:`;
+            phase = 2;
+            continue;
+        }
+        const piece = `${prefix}${JSON.stringify(k)}:${JSON.stringify(v)}`;
+        if (phase === 0) beforeFirst += piece;
+        else if (phase === 1) between += piece;
+        else afterSecond += piece;
+    }
+    afterSecond += "}";
+    const survivedFirst = firstKey === "survivedCount";
+    const firstVal = survivedFirst ? JSON.stringify(sc) : JSON.stringify(gen);
+    const secondVal = survivedFirst ? JSON.stringify(gen) : JSON.stringify(sc);
+    if (`${beforeFirst}${firstVal}${between}${secondVal}${afterSecond}` !== expectedPayloadJson) {
+        return undefined;
+    }
+    return { beforeFirst, between, afterSecond, survivedFirst, basePayloadJson: expectedPayloadJson };
+}
+
+function renderSurvivalTemplate(
+    tpl: SurvivalTemplate,
+    survivedCount: number,
+    generation: "young" | "old",
+): string {
+    const scStr = JSON.stringify(survivedCount);
+    const genStr = JSON.stringify(generation);
+    return tpl.survivedFirst
+        ? `${tpl.beforeFirst}${scStr}${tpl.between}${genStr}${tpl.afterSecond}`
+        : `${tpl.beforeFirst}${genStr}${tpl.between}${scStr}${tpl.afterSecond}`;
 }
 
 const blockSerBySessionCache = new Map<string, Map<string, CachedBlockSerialization>>();
@@ -1004,7 +1075,12 @@ function serializeOrphansCached(
 function serializeBlockMetadata(
     b: CompressionBlock,
     sessionCache: Map<string, CachedBlockSerialization>,
-): { coveredHash: string; payloadJson: string; coveredIds: readonly string[] } {
+): {
+    coveredHash: string;
+    payloadJson: string;
+    coveredIds: readonly string[];
+    survivalMeta?: { basePayloadJson: string; survivedCount: number; generation: "young" | "old" };
+} {
     const prev = sessionCache.get(b.blockId);
     const sameCoverage =
         prev !== undefined &&
@@ -1023,9 +1099,10 @@ function serializeBlockMetadata(
     const keys = Object.keys(rec);
     if (sameCoverage && prev !== undefined && keys.length === prev.keys.length) {
         let samePayload = true;
+        let sameNonSurvival = true;
         for (let i = 0; i < keys.length; i++) {
             const k = keys[i]!;
-            if (k !== prev.keys[i]) { samePayload = false; break; }
+            if (k !== prev.keys[i]) { samePayload = false; sameNonSurvival = false; break; }
             if (k === "effectiveMessageIds" || k === "directMessageIds") continue;
             const curVal = rec[k];
             const prevVal = prev.snapshot[k];
@@ -1034,10 +1111,39 @@ function serializeBlockMetadata(
                 continue;
             }
             samePayload = false;
-            break;
+            if (k !== "survivedCount" && k !== "generation") {
+                sameNonSurvival = false;
+                break;
+            }
         }
         if (samePayload) {
-            return { coveredHash, payloadJson: prev.payloadJson, coveredIds };
+            const gen = rec.generation;
+            const survivalMeta: { basePayloadJson: string; survivedCount: number; generation: "young" | "old" } | undefined =
+                prev.survivalTemplate !== undefined
+                && typeof rec.survivedCount === "number" && Number.isFinite(rec.survivedCount)
+                && (gen === "young" || gen === "old")
+                    ? { basePayloadJson: prev.survivalTemplate.basePayloadJson, survivedCount: rec.survivedCount, generation: gen }
+                    : undefined;
+            return { coveredHash, payloadJson: prev.payloadJson, coveredIds, survivalMeta };
+        }
+        if (sameNonSurvival && prev.survivalTemplate !== undefined
+            && typeof rec.survivedCount === "number" && Number.isFinite(rec.survivedCount)
+            && (rec.generation === "young" || rec.generation === "old")) {
+            const gen: "young" | "old" = rec.generation;
+            const payloadJson = renderSurvivalTemplate(prev.survivalTemplate, rec.survivedCount, gen);
+            prev.snapshot.survivedCount = rec.survivedCount;
+            prev.snapshot.generation = gen;
+            prev.payloadJson = payloadJson;
+            return {
+                coveredHash,
+                payloadJson,
+                coveredIds,
+                survivalMeta: {
+                    basePayloadJson: prev.survivalTemplate.basePayloadJson,
+                    survivedCount: rec.survivedCount,
+                    generation: gen,
+                },
+            };
         }
     }
 
@@ -1048,6 +1154,7 @@ function serializeBlockMetadata(
         const v = rec[k];
         snapshot[k] = k === "directBlockIds" && Array.isArray(v) ? [...v] : v;
     }
+    const survivalTemplate = buildSurvivalTemplate(rec, keys, payloadJson);
     sessionCache.set(b.blockId, {
         eff: [...b.effectiveMessageIds],
         dir: [...b.directMessageIds],
@@ -1056,8 +1163,16 @@ function serializeBlockMetadata(
         keys,
         snapshot,
         payloadJson,
+        survivalTemplate,
     });
-    return { coveredHash, payloadJson, coveredIds };
+    const survivalMeta = survivalTemplate !== undefined
+        ? {
+            basePayloadJson: survivalTemplate.basePayloadJson,
+            survivedCount: rec.survivedCount as number,
+            generation: rec.generation as "young" | "old",
+        }
+        : undefined;
+    return { coveredHash, payloadJson, coveredIds, survivalMeta };
 }
 
 function finishPlan(
@@ -1102,7 +1217,7 @@ function finishPlan(
         const one = views?.one ?? null;
         const fullSer = serializeBlockView(full);
         const oneSer = one === null ? null : serializeBlockView(one);
-        const { coveredHash, payloadJson, coveredIds } = serializeBlockMetadata(b, blockSerCache);
+        const { coveredHash, payloadJson, coveredIds, survivalMeta } = serializeBlockMetadata(b, blockSerCache);
         let startSeq = -1;
         let endSeq = -1;
         if (seqById.size > 0) {
@@ -1145,6 +1260,7 @@ function finishPlan(
             coveredHash,
             payloadJson,
             coveredIds,
+            ...(survivalMeta ? { survivalMeta } : {}),
         };
     });
 

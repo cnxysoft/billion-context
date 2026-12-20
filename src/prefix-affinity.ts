@@ -1068,13 +1068,21 @@ export class PrefixAffinityResolver {
      *  chain must be >= MIN_RESUME_PREFIX deep. Deepest match wins; ties go
      *  to the most recently seen. */
     findResumeParent(messages: unknown[], selfSessionId: string): { sessionId: string; sharedDepth: number } | null {
+        let needV1 = false;
+        let needV2 = false;
+        for (const [id, entry] of this.trackedChains) {
+            if (id === selfSessionId || entry.depth < MIN_RESUME_PREFIX) continue;
+            if (entry.hv === 2) needV2 = true;
+            else needV1 = true;
+        }
+        if (!needV1 && !needV2) return null;
         const msgs = normalizeAffinityMessages(messages);
         if (!hasUserMessage(msgs)) return null;
         // #2791: candidates are judged in the hash domain they were noted
         //  in (neutral for hv2 entries, raw-wire for pre-upgrade ones).
-        const turns = neutralTurns(messages);
-        const hashesV2 = neutralFingerprints(turns, 0).hashes; // #2824: hashes-only — no adoption rung here
-        const hashesV1 = chainHashes(msgs);
+        const turns = needV2 ? neutralTurns(messages) : [];
+        const hashesV2 = needV2 ? neutralFingerprints(turns, 0).hashes : []; // #2824: hashes-only — no adoption rung here
+        const hashesV1 = needV1 ? chainHashes(msgs) : [];
         if (hashesV2.length < MIN_RESUME_PREFIX && hashesV1.length < MIN_RESUME_PREFIX) return null;
         let best: { sessionId: string; sharedDepth: number; lastSeen: number } | null = null;
         for (const [id, entry] of this.trackedChains) {
@@ -1129,16 +1137,40 @@ export class PrefixAffinityResolver {
      *  the per-item divergence scan runs ONCE on the single best near-miss,
      *  over its stored trailing window (≤ MAX_STORED_ITEMS compares). */
     diagnoseResumeMiss(messages: unknown[], selfSessionId: string, declaredParent?: string): ResumeMissReport {
+        let needV1 = false;
+        let needV2 = false;
+        if (declaredParent !== undefined && declaredParent !== selfSessionId) {
+            const entry = this.trackedChains.get(declaredParent);
+            if (entry !== undefined && entry.depth >= MIN_RESUME_PREFIX) {
+                if (entry.hv === 2) needV2 = true;
+                else needV1 = true;
+            }
+        } else if (declaredParent === undefined) {
+            for (const [id, entry] of this.trackedChains) {
+                if (id === selfSessionId || entry.depth < MIN_RESUME_PREFIX) continue;
+                if (entry.hv === 2) needV2 = true;
+                else needV1 = true;
+            }
+            if (!needV1 && !needV2) return { eligible: 0 };
+        }
         const msgs = normalizeAffinityMessages(messages);
         if (!hasUserMessage(msgs)) return { eligible: 0 };
+        if (!needV1 && !needV2) {
+            if (declaredParent !== undefined && declaredParent !== selfSessionId) {
+                const entry = this.trackedChains.get(declaredParent);
+                const declaredParentState = entry === undefined ? "untracked" : "too-shallow";
+                return { eligible: 0, declaredParentState };
+            }
+            return { eligible: 0 };
+        }
         // #2791: judge each candidate in the hash domain it was noted in —
         // same dual-domain discipline as findResumeParent. #2824: hashes-only
         // consumers pay nothing for sketches; itemHashes come from the same
         // fused pass at no extra cost.
-        const turns = neutralTurns(messages);
-        const fp2 = neutralFingerprints(turns, 0);
+        const turns = needV2 ? neutralTurns(messages) : [];
+        const fp2 = needV2 ? neutralFingerprints(turns, 0) : { hashes: [] as string[], itemHashes: [] as string[] };
         const hashesV2 = fp2.hashes;
-        const hashesV1 = chainHashes(msgs);
+        const hashesV1 = needV1 ? chainHashes(msgs) : [];
         if (hashesV2.length === 0 && hashesV1.length === 0) return { eligible: 0 };
         type Candidate = { id: string; entry: ChainEntry; kind: ResumeMissCandidate["kind"]; rank: number };
         const cands: Candidate[] = [];

@@ -281,6 +281,9 @@ export interface BlockRow {
      *  coordinates from these (ingestSession); eg-off never reads them. */
     provenStartSeq?: number;
     provenEndSeq?: number;
+    /** Optional planner survival template metadata so survival-only turns avoid
+     *  rewriting multi-MiB blocks.summary_bytes rows in SQLite. */
+    survivalMeta?: { basePayloadJson: string; survivedCount: number; generation: "young" | "old" };
 }
 
 export interface RefRow {
@@ -461,9 +464,65 @@ const BLOCK_PROOF_DDL = [
             watch("DELETE", "OLD.session_id"),
         ];
     }),
+    // Watch internal block:survival sidecar rows in session_ext so direct SQL
+    // tampering/deletion invalidates localProof without false-invalidating
+    // ordinary session_ext keys (inc:*, usage:stats, host extensions).
+    // Note: session_ext is WITHOUT ROWID, so no rowid victim lookup applies.
+    "CREATE TEMP TRIGGER bili_watch_session_ext_INSERT BEFORE INSERT ON main.session_ext " +
+        "WHEN NEW.key = 'block:survival' " +
+        "BEGIN DELETE FROM bili_block_proof WHERE session_id = NEW.session_id; END",
+    "CREATE TEMP TRIGGER bili_watch_session_ext_UPDATE BEFORE UPDATE ON main.session_ext " +
+        "WHEN OLD.key = 'block:survival' OR NEW.key = 'block:survival' " +
+        "BEGIN DELETE FROM bili_block_proof WHERE session_id IN (OLD.session_id, NEW.session_id); END",
+    "CREATE TEMP TRIGGER bili_watch_session_ext_DELETE BEFORE DELETE ON main.session_ext " +
+        "WHEN OLD.key = 'block:survival' " +
+        "BEGIN DELETE FROM bili_block_proof WHERE session_id = OLD.session_id; END",
 ];
 // sqlite_temp_master normalizes away TEMP. Check definitions, not just names.
 const BLOCK_PROOF_SQL = new Set(BLOCK_PROOF_DDL.map(sql => sql.replace("CREATE TEMP ", "CREATE ")));
+
+const BLOCK_SURVIVAL_EXT_KEY = "block:survival";
+type SurvivalOverlayEntry = [number, "young" | "old"];
+
+function applySurvivalToPayloadJson(
+    basePayloadJson: string,
+    survivedCount: number,
+    generation: "young" | "old",
+): string {
+    try {
+        const obj = JSON.parse(basePayloadJson) as Record<string, unknown>;
+        if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return basePayloadJson;
+        if (typeof obj.survivedCount !== "number" || (obj.generation !== "young" && obj.generation !== "old")) {
+            return basePayloadJson;
+        }
+        obj.survivedCount = survivedCount;
+        obj.generation = generation;
+        return JSON.stringify(obj);
+    } catch {
+        return basePayloadJson;
+    }
+}
+
+function extractSurvivalOnlyDiff(
+    basePayloadJson: string,
+    incomingPayloadJson: string,
+): { survivedCount: number; generation: "young" | "old" } | null {
+    if (Math.abs(basePayloadJson.length - incomingPayloadJson.length) > 16) return null;
+    try {
+        const inc = JSON.parse(incomingPayloadJson) as Record<string, unknown>;
+        if (inc === null || typeof inc !== "object" || Array.isArray(inc)) return null;
+        const sc = inc.survivedCount;
+        const gen = inc.generation;
+        if (typeof sc !== "number" || !Number.isFinite(sc)) return null;
+        if (gen !== "young" && gen !== "old") return null;
+        if (applySurvivalToPayloadJson(basePayloadJson, sc, gen) === incomingPayloadJson) {
+            return { survivedCount: sc, generation: gen };
+        }
+    } catch {
+        // Not valid JSON — fall back to full block rewrite.
+    }
+    return null;
+}
 
 type StoredBlockRow = {
     block_id: string; ord: number; start_seq: number; end_seq: number;
@@ -471,6 +530,8 @@ type StoredBlockRow = {
     summary_hash: string; one_hash: string | null; supersedes_block_id: string | null;
     active: number; created_at: number; covered_hash: string; payload_json: string;
     has_summary: number; start_msgid: string | null; end_msgid: string | null;
+    /** Exact payload_json stored on disk in `blocks` when `block:survival` overlays `payload_json`. */
+    base_payload_json?: string;
 };
 
 type BlockDecision = "hit" | "egress" | "envelope" | "cold" | "external" | "versionUnknown" | "count" | "covered" |
@@ -789,7 +850,55 @@ export class UnifiedStore {
         maxOrd: number;
         activeSum: number;
         maxCreatedAt: number;
+        survivalOverlay?: Map<string, SurvivalOverlayEntry>;
     }>();
+
+    private loadSurvivalOverlay(sessionId: string): Map<string, SurvivalOverlayEntry> {
+        const out = new Map<string, SurvivalOverlayEntry>();
+        try {
+            const row = this.db
+                .prepare("SELECT value_json FROM session_ext WHERE session_id = ? AND key = ?")
+                .get(sessionId, BLOCK_SURVIVAL_EXT_KEY) as { value_json: string } | undefined;
+            if (!row) return out;
+            const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
+            if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+            for (const [blockId, val] of Object.entries(parsed)) {
+                if (Array.isArray(val) && val.length === 2
+                    && typeof val[0] === "number" && Number.isFinite(val[0])
+                    && (val[1] === "young" || val[1] === "old")) {
+                    out.set(blockId, [val[0], val[1]]);
+                }
+            }
+        } catch {
+            // Corrupt or missing overlay: degrade to on-disk blocks.payload_json.
+        }
+        return out;
+    }
+
+    private saveSurvivalOverlay(sessionId: string, map: Map<string, SurvivalOverlayEntry>): void {
+        if (map.size === 0) {
+            this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, BLOCK_SURVIVAL_EXT_KEY);
+            return;
+        }
+        const obj: Record<string, SurvivalOverlayEntry> = {};
+        for (const [k, v] of map) obj[k] = v;
+        this.db
+            .prepare(
+                "INSERT INTO session_ext (session_id, key, value_json, updated_at) VALUES (?, ?, ?, ?) " +
+                    "ON CONFLICT (session_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            )
+            .run(sessionId, BLOCK_SURVIVAL_EXT_KEY, JSON.stringify(obj), Date.now());
+    }
+
+    private pruneSurvivalOverlay(sessionId: string, blockIds: Iterable<string>): void {
+        const cur = this.loadSurvivalOverlay(sessionId);
+        if (cur.size === 0) return;
+        let changed = false;
+        for (const id of blockIds) {
+            if (cur.delete(id)) changed = true;
+        }
+        if (changed) this.saveSurvivalOverlay(sessionId, cur);
+    }
 
     private constructor(db: SqliteDatabase, engine: SqliteEngineName, engineSource: SqliteEngineSource, lockPath: string | null, foreignLockHolder: { pid: number } | null, dbPath: string) {
         this.db = db;
@@ -1512,7 +1621,7 @@ export class UnifiedStore {
             // Never certify with one installed, or with shadowed main tables.
             if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' LIMIT 1").get()) return undefined;
             const objects = this.db.prepare(
-                "SELECT name, sql FROM sqlite_temp_master WHERE type='trigger' OR name COLLATE NOCASE IN ('bili_block_proof','blocks','messages')",
+                "SELECT name, sql FROM sqlite_temp_master WHERE type='trigger' OR name COLLATE NOCASE IN ('bili_block_proof','blocks','messages','session_ext')",
             ).all() as { name: string; sql: string }[];
             if (!objects.length && publish) {
                 // All or none, even when an engine refuses TEMP triggers.
@@ -1534,7 +1643,7 @@ export class UnifiedStore {
                 const crossSession = this.db.prepare(`SELECT 1 FROM pragma_index_list(?, 'main') AS i
                     WHERE i."unique" AND NOT EXISTS (SELECT 1 FROM pragma_index_xinfo(i.name, 'main')
                         WHERE key AND name='session_id' AND coll='BINARY') LIMIT 1`);
-                if (crossSession.get("messages") || crossSession.get("blocks")) return undefined;
+                if (crossSession.get("messages") || crossSession.get("blocks") || crossSession.get("session_ext")) return undefined;
                 const token = ++this.nextBlockToken;
                 if (!Number.isSafeInteger(token)) return undefined;
                 this.db.prepare("INSERT OR REPLACE INTO temp.bili_block_proof VALUES (?, ?)").run(sessionId, token);
@@ -2474,14 +2583,25 @@ export class UnifiedStore {
             // coordinate resolution, CAS accounting and writes still run below.
             const reuse = decision === "payload" && localProof && prior !== undefined;
             if (blockTrace) blockTrace.source = reuse ? "snapshot" : "sql";
-            const rows = reuse ? prior.entries : this.db
+            const existingSurvival = egressOn
+                ? new Map<string, SurvivalOverlayEntry>()
+                : (reuse ? new Map(prior.survivalOverlay ?? []) : this.loadSurvivalOverlay(s.sessionId));
+            const rows = reuse ? prior.entries : (this.db
                 .prepare(
                     "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, " +
                     "summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, " +
                     "summary_bytes IS NOT NULL AS has_summary, start_msgid, end_msgid " +
                     "FROM blocks WHERE session_id = ?",
                 )
-                .all(s.sessionId) as StoredBlockRow[];
+                .all(s.sessionId) as StoredBlockRow[]).map((r) => {
+                    const ov = existingSurvival.get(r.block_id);
+                    if (ov === undefined) return r;
+                    return {
+                        ...r,
+                        base_payload_json: r.payload_json,
+                        payload_json: applySurvivalToPayloadJson(r.payload_json, ov[0], ov[1]),
+                    };
+                });
             if (marks && !reuse) marks.BlockRead = performance.now();
             const storedBlocks = new Map<string, StoredBlockRow>();
             for (const row of rows) storedBlocks.set(row.block_id, row);
@@ -2503,12 +2623,15 @@ export class UnifiedStore {
                     `[storage] envelope import for ${s.sessionId}: preserving the stored block lineage (stored ${storedBlocks.size}, incoming ${input.blocks.length} block(s)) — the envelope is a pruned render, possibly from another writer (#7156, 2026-11-21)`,
                 );
             }
+            const nextSurvival = new Map<string, SurvivalOverlayEntry>(existingSurvival);
+            let survivalDirty = false;
             for (const [blockId, stale] of storedBlocks) {
                 if (skipIncomingBlocks || incomingBlockIds.has(blockId)) continue;
                 // referencing row first, then release (#4242 delete-on-zero)
                 this.db.prepare("DELETE FROM blocks WHERE session_id = ? AND block_id = ?").run(s.sessionId, blockId);
                 this.releaseContent(stale.summary_hash);
                 if (stale.one_hash !== null) this.releaseContent(stale.one_hash);
+                if (nextSurvival.delete(blockId)) survivalDirty = true;
             }
             // #4316 layer 3: resolve each block's coverage to canonical seq
             // bounds from the append-only transcript. Final absolute seqs exist
@@ -2813,7 +2936,7 @@ export class UnifiedStore {
                 // the block loop's cost. Nothing below compares the text any
                 // more (summary_hash is its content address), so the bytes are
                 // only materialized on the write path.
-                if (ex &&
+                const nonPayloadEqual = ex !== undefined &&
                     ex.ord === b.ord &&
                     (bStartSeq < 0 || bStartSeq === ex.start_seq) &&
                     (bEndSeq < 0 || bEndSeq === ex.end_seq) &&
@@ -2826,15 +2949,38 @@ export class UnifiedStore {
                     ex.active === (b.active ? 1 : 0) &&
                     ex.created_at === b.createdAt &&
                     ex.covered_hash === b.coveredHash &&
-                    samePayload &&
                     // summary_hash is the content address of these bytes (putContent
                     // hashes them), so a matching hash already proves equality — decoding
                     // 118 MB of stored summary text per save was the block phase's cost.
                     ex.has_summary === 1 &&
                     (ex.start_msgid ?? null) === bStartMsgid &&
-                    (ex.end_msgid ?? null) === bEndMsgid) {
+                    (ex.end_msgid ?? null) === bEndMsgid;
+                let rowBasePayloadJson = b.payloadJson;
+                if (nonPayloadEqual && samePayload) {
                     // unchanged row
+                    rowBasePayloadJson = ex.base_payload_json ?? ex.payload_json;
                 } else {
+                    const exBase = ex !== undefined ? (ex.base_payload_json ?? ex.payload_json) : undefined;
+                    const survivalDiff = nonPayloadEqual && !egressOn && exBase !== undefined
+                        ? (b.survivalMeta !== undefined && b.survivalMeta.basePayloadJson === exBase
+                            ? { survivedCount: b.survivalMeta.survivedCount, generation: b.survivalMeta.generation }
+                            : extractSurvivalOnlyDiff(exBase, b.payloadJson))
+                        : null;
+                    if (survivalDiff !== null && exBase !== undefined) {
+                        // Survival-only change (survivedCount / generation): persist
+                        // in the lightweight session_ext sidecar instead of rewriting
+                        // multi-MiB blocks.summary_bytes overflow pages on every turn.
+                        rowBasePayloadJson = exBase;
+                        if (b.payloadJson === exBase) {
+                            if (nextSurvival.delete(b.blockId)) survivalDirty = true;
+                        } else {
+                            const prevOv = nextSurvival.get(b.blockId);
+                            if (prevOv === undefined || prevOv[0] !== survivalDiff.survivedCount || prevOv[1] !== survivalDiff.generation) {
+                                nextSurvival.set(b.blockId, [survivalDiff.survivedCount, survivalDiff.generation]);
+                                survivalDirty = true;
+                            }
+                        }
+                    } else {
                     const incomingSummaryBytes = b.summaryBytes ?? b.summary;
                     const summaryHash = this.putContent(b.summary, b.summaryHash);
                     const oneHash = b.one === null ? null : this.putContent(b.one, b.oneHash ?? undefined);
@@ -2886,6 +3032,9 @@ export class UnifiedStore {
                             else this.releaseContent(ex.one_hash);
                         }
                     }
+                    if (nextSurvival.delete(b.blockId)) survivalDirty = true;
+                    rowBasePayloadJson = b.payloadJson;
+                    }
                 }
                 if (canCacheBlocks) {
                     if (finalSummaryHash === undefined || effStartSeq < 0 || effEndSeq < 0) {
@@ -2899,6 +3048,7 @@ export class UnifiedStore {
                             summary_hash: finalSummaryHash, one_hash: finalOneHash, has_summary: 1,
                             supersedes_block_id: b.supersedesBlockId ?? null, active: b.active ? 1 : 0,
                             created_at: b.createdAt, covered_hash: b.coveredHash, payload_json: b.payloadJson,
+                            base_payload_json: rowBasePayloadJson,
                             start_msgid: bStartMsgid ?? ex?.start_msgid ?? null,
                             end_msgid: bEndMsgid ?? ex?.end_msgid ?? null,
                         });
@@ -2914,6 +3064,26 @@ export class UnifiedStore {
                     }
                 }
             }
+            if (!skipIncomingBlocks) {
+                if (egressOn) {
+                    // Transitioning a session to egressOn writes full payload_json
+                    // directly; remove any stale eg-off survival overlay so
+                    // getBlocks()/archiveBlock() never revert newer disk rows.
+                    this.db
+                        .prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?")
+                        .run(s.sessionId, BLOCK_SURVIVAL_EXT_KEY);
+                } else {
+                    for (const id of [...nextSurvival.keys()]) {
+                        if (!incomingBlockIds.has(id)) {
+                            nextSurvival.delete(id);
+                            survivalDirty = true;
+                        }
+                    }
+                    if (survivalDirty) {
+                        this.saveSurvivalOverlay(s.sessionId, nextSurvival);
+                    }
+                }
+            }
             if (canCacheBlocks) {
                 blockCacheUpdate = {
                     entries: nextBlockEntries,
@@ -2922,6 +3092,7 @@ export class UnifiedStore {
                     maxOrd: nextMaxOrd,
                     activeSum: nextActiveSum,
                     maxCreatedAt: nextMaxCreatedAt,
+                    survivalOverlay: nextSurvival,
                 };
             }
 
@@ -4564,6 +4735,7 @@ export class UnifiedStore {
             // now (same merge semantics the column had — incoming entries win
             // on key collision, trimmed entries survive).
             this.applyOrphanBlocks(sessionId, orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null);
+            if (reapedIds.size > 0) this.pruneSurvivalOverlay(sessionId, reapedIds);
         });
         this.committedBlockSnapshots.delete(sessionId);
     }
@@ -4865,11 +5037,16 @@ export class UnifiedStore {
         // #4313: ts rides along so restored rows keep their wall-clock stamps.
         const messages = (this.db.prepare("SELECT seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages WHERE session_id = ? ORDER BY seq").all(sessionId) as Record<string, unknown>[]);
         const mediaMaps = (this.db.prepare("SELECT seq, media_hash FROM message_media WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
-        const blocks = (this.db.prepare("SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json FROM blocks WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
+        const survivalOverlay = this.loadSurvivalOverlay(sessionId);
+        const blocks = (this.db.prepare("SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json FROM blocks WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]).map((b) => {
+            const ov = survivalOverlay.get(b.block_id as string);
+            if (ov === undefined) return b;
+            return { ...b, payload_json: applySurvivalToPayloadJson(b.payload_json as string, ov[0], ov[1]) };
+        });
         const refsRows = (this.db.prepare("SELECT ord, raw_id, ref, ref_num FROM refs WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const deadRefs = (this.db.prepare("SELECT ord, ref, ref_num, recorded_at FROM dead_refs WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const ccr = (this.db.prepare("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
-        const ext = (this.db.prepare("SELECT key, value_json, updated_at FROM session_ext WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
+        const ext = (this.db.prepare("SELECT key, value_json, updated_at FROM session_ext WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]).filter((e) => e.key !== BLOCK_SURVIVAL_EXT_KEY);
         const checkpoints = (this.db.prepare("SELECT cp_id, seq_at, block_set_hash, kind, created_at, pinned, label, state_hash FROM checkpoints WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
         // #6785 step 7: the reaped-block journal rides the archive too.
         const orphans = (this.db.prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
@@ -5108,10 +5285,12 @@ export class UnifiedStore {
      *  is preserved, not journaled-lossy. Idempotent: an already-absent block
      *  no-ops with reason 'not-found'. */
     archiveBlock(sessionId: string, blockId: string, opts: { archiveDir: string }): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } {
-        const row = this.db.prepare(
+        const rowRaw = this.db.prepare(
             "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json FROM blocks WHERE session_id = ? AND block_id = ?",
         ).get(sessionId, blockId) as Record<string, unknown> | undefined;
-        if (!row) return { ok: false, reason: "not-found" };
+        if (!rowRaw) return { ok: false, reason: "not-found" };
+        const ov = this.loadSurvivalOverlay(sessionId).get(blockId);
+        const row = ov === undefined ? rowRaw : { ...rowRaw, payload_json: applySurvivalToPayloadJson(rowRaw.payload_json as string, ov[0], ov[1]) };
         const exportPath = join(opts.archiveDir, UnifiedStore.BLOCK_ARCHIVE_LOG_NAME);
         const wanted: string[] = [row.summary_hash as string];
         if (row.one_hash !== null && row.one_hash !== undefined) wanted.push(row.one_hash as string);
@@ -5127,6 +5306,7 @@ export class UnifiedStore {
             this.db.prepare("DELETE FROM blocks WHERE session_id = ? AND block_id = ?").run(sessionId, blockId);
             this.releaseContent(row.summary_hash as string);
             if (row.one_hash !== null && row.one_hash !== undefined) this.releaseContent(row.one_hash as string);
+            this.pruneSurvivalOverlay(sessionId, [blockId]);
             const zero = this.db.prepare("SELECT COUNT(*) AS n FROM content WHERE refcount <= 0").get() as { n: number };
             contentRowsDeleted = zero.n;
             this.db.prepare("DELETE FROM content WHERE refcount <= 0").run();
@@ -5393,6 +5573,9 @@ export class UnifiedStore {
     setSessionExt(sessionId: string, key: string, value: unknown): void {
         validateExtKey(sessionId, "session id");
         validateExtKey(key, "key");
+        if (key === BLOCK_SURVIVAL_EXT_KEY) {
+            throw new RangeError(`${BLOCK_SURVIVAL_EXT_KEY} is a reserved internal storage key`);
+        }
         const valueJson = serializeExtValue(value);
         this.db
             .prepare(
@@ -5405,6 +5588,7 @@ export class UnifiedStore {
     getSessionExt(sessionId: string, key: string): unknown {
         validateExtKey(sessionId, "session id");
         validateExtKey(key, "key");
+        if (key === BLOCK_SURVIVAL_EXT_KEY) return undefined;
         const row = this.db
             .prepare("SELECT value_json FROM session_ext WHERE session_id = ? AND key = ?")
             .get(sessionId, key) as { value_json: string } | undefined;
@@ -5415,20 +5599,21 @@ export class UnifiedStore {
         validateExtKey(sessionId, "session id");
         return (
             this.db
-                .prepare("SELECT key, value_json, updated_at FROM session_ext WHERE session_id = ? ORDER BY key")
-                .all(sessionId) as { key: string; value_json: string; updated_at: number }[]
+                .prepare("SELECT key, value_json, updated_at FROM session_ext WHERE session_id = ? AND key <> ? ORDER BY key")
+                .all(sessionId, BLOCK_SURVIVAL_EXT_KEY) as { key: string; value_json: string; updated_at: number }[]
         ).map((r) => ({ key: r.key, value: JSON.parse(r.value_json), updatedAt: r.updated_at }));
     }
 
-    /** Deletes one key (or every key of the session when omitted). Returns
-     *  the number of rows removed. The deleteSession sweep calls this table
-     *  too — session-bound state dies with the session. */
+    /** Deletes one key (or every user/extension key of the session when omitted).
+     *  Internal `block:survival` rows are preserved by the no-key sweep and only
+     *  removed by deleteSession/archiveSession/reapBlocks. */
     deleteSessionExt(sessionId: string, key?: string): number {
         validateExtKey(sessionId, "session id");
         if (key === undefined) {
-            return Number(this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId).changes);
+            return Number(this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key <> ?").run(sessionId, BLOCK_SURVIVAL_EXT_KEY).changes);
         }
         validateExtKey(key, "key");
+        if (key === BLOCK_SURVIVAL_EXT_KEY) return 0;
         return Number(this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, key).changes);
     }
 
@@ -6346,24 +6531,30 @@ export class UnifiedStore {
                  ORDER BY b.ord, b.block_id`,
             )
             .all(sessionId, ...(opts ? [opts.limit, opts.offset ?? 0] : [])) as Record<string, unknown>[];
-        return rows.map((r) => ({
-            blockId: r.block_id as string,
-            ord: r.ord as number,
-            startSeq: r.start_seq as number,
-            endSeq: r.end_seq as number,
-            startRef: (r.start_ref as number | null) ?? null,
-            endRef: (r.end_ref as number | null) ?? null,
-            tier: r.tier as number,
-            summaryHash: r.summary_hash as string,
-            oneHash: (r.one_hash as string | null) ?? null,
-            summary: r.summary_bytes === null ? "" : Buffer.from(r.summary_bytes as Buffer).toString("utf8"),
-            one: r.one_hash && r.one_bytes !== null ? Buffer.from(r.one_bytes as Buffer).toString("utf8") : null,
-            supersedesBlockId: (r.supersedes_block_id as string | null) ?? null,
-            active: (r.active as number) === 1,
-            createdAt: r.created_at as number,
-            coveredHash: r.covered_hash as string,
-            payloadJson: r.payload_json as string,
-        }));
+        const survivalOverlay = this.loadSurvivalOverlay(sessionId);
+        return rows.map((r) => {
+            const blockId = r.block_id as string;
+            const ov = survivalOverlay.get(blockId);
+            const rawPayload = r.payload_json as string;
+            return {
+                blockId,
+                ord: r.ord as number,
+                startSeq: r.start_seq as number,
+                endSeq: r.end_seq as number,
+                startRef: (r.start_ref as number | null) ?? null,
+                endRef: (r.end_ref as number | null) ?? null,
+                tier: r.tier as number,
+                summaryHash: r.summary_hash as string,
+                oneHash: (r.one_hash as string | null) ?? null,
+                summary: r.summary_bytes === null ? "" : Buffer.from(r.summary_bytes as Buffer).toString("utf8"),
+                one: r.one_hash && r.one_bytes !== null ? Buffer.from(r.one_bytes as Buffer).toString("utf8") : null,
+                supersedesBlockId: (r.supersedes_block_id as string | null) ?? null,
+                active: (r.active as number) === 1,
+                createdAt: r.created_at as number,
+                coveredHash: r.covered_hash as string,
+                payloadJson: ov === undefined ? rawPayload : applySurvivalToPayloadJson(rawPayload, ov[0], ov[1]),
+            };
+        });
     }
 
     getDeadRefs(sessionId: string): { ord: number; ref: string; refNum: number; recordedAt: number }[] {

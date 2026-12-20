@@ -26,7 +26,7 @@ import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
 import { externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { estimateRawBodyTokens, estimateResponsesInputArrayTokens } from "../preflight.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
-import { countImagesInRawBody, imageTokensInParsedBody } from "../image-tokens.js";
+import { bodyHasImagesProbe, countImagesInRawBody, imageTokensInParsedBody } from "../image-tokens.js";
 import { APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusal, decodeApigCredential, inboundSignedScheme, recordSignedRefusal, signedRefusal } from "../apig-resign.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "../thirdparty-scan.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -91,6 +91,8 @@ import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { evictResponsesPrefixEntry, isResponsesPrefixCacheEnabled, ResponsesIncResyncError, tryMatchResponsesIncrementalDelta, tryMatchResponsesPrefix, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
 import { RESPONSES_INC_BASE_COUNT_HEADER, RESPONSES_INC_BASE_HASH_HEADER, RESPONSES_INC_MODE_HEADER, RESPONSES_INC_RESYNC_HEADER, isResponsesIncrementalEnabled } from "../agent/responses-incremental.js";
+import { isAnthropicPrefixCacheEnabled, MessagesIncResyncError, tryMatchAnthropicIncrementalDelta, type AnthropicPrefixFastpathHit, type AnthropicReprepareSnapshot } from "./anthropic-prefix-cache.js";
+import { MESSAGES_INC_BASE_COUNT_HEADER, MESSAGES_INC_BASE_HASH_HEADER, MESSAGES_INC_MODE_HEADER, MESSAGES_INC_RESYNC_HEADER, isMessagesIncrementalEnabled } from "../agent/messages-incremental.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
@@ -764,9 +766,27 @@ async function handleRequest(
             res.end(JSON.stringify({ error: "responses-inc-resync", reason }));
         }
     };
+    const messagesIncBaseCountRaw = headerValue(req, MESSAGES_INC_BASE_COUNT_HEADER);
+    const messagesIncBaseHash = headerValue(req, MESSAGES_INC_BASE_HASH_HEADER);
+    const messagesIncMode = headerValue(req, MESSAGES_INC_MODE_HEADER);
+    const messagesIncDelta = messagesIncBaseCountRaw !== undefined || messagesIncMode !== undefined || messagesIncBaseHash !== undefined;
+    const sendMessagesIncResync = (reason: string): void => {
+        log("info", `[messages-inc-delta] 409 resync (${reason}) mode=${messagesIncMode ?? "?"} base=${messagesIncBaseCountRaw ?? "?"}`);
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+            res.writeHead(409, {
+                "content-type": "application/json",
+                [MESSAGES_INC_RESYNC_HEADER]: "1",
+            });
+            res.end(JSON.stringify({ error: "messages-inc-resync", reason }));
+        }
+    };
     if (passthroughMark) {
         if (responsesIncDelta) {
             sendResponsesIncResync("passthrough-mark");
+            return;
+        }
+        if (messagesIncDelta) {
+            sendMessagesIncResync("passthrough-mark");
             return;
         }
         // #2709: ...except the compaction guard. dsh's background compaction is
@@ -834,6 +854,10 @@ async function handleRequest(
             sendResponsesIncResync("hop-marker");
             return;
         }
+        if (messagesIncDelta) {
+            sendMessagesIncResync("hop-marker");
+            return;
+        }
         const selfLoop = hopMarker === instanceId;
         log("warn", selfLoop
             ? `[chain] inbound request carries THIS instance's ${BILI_HOP_HEADER} marker (${hopMarker}) — self-loop detected. Passing through without processing; check your upstream config (it may point back to this instance).`
@@ -876,6 +900,10 @@ async function handleRequest(
             sendResponsesIncResync("bypass");
             return;
         }
+        if (messagesIncDelta) {
+            sendMessagesIncResync("bypass");
+            return;
+        }
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
         await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
@@ -896,7 +924,33 @@ async function handleRequest(
     let deferredMsgCount = 0;
     let responsesFastpathHit: ResponsesPrefixFastpathHit | undefined;
     let responsesFastpathRawTextComparable: boolean | undefined;
-    if (responsesIncDelta) {
+    let anthropicFastpathHit: AnthropicPrefixFastpathHit | undefined;
+    let anthropicReprepareSnapshot: AnthropicReprepareSnapshot | undefined;
+    let anthropicFastpathRawTextComparable: boolean | undefined;
+    if (messagesIncDelta) {
+        if (protocol !== "anthropic" || wireFamily !== null || countTokens || bodyBuffer.length === 0 || !isMessagesIncrementalEnabled() || !isAnthropicPrefixCacheEnabled()) {
+            sendMessagesIncResync("ineligible");
+            return;
+        }
+        if (egressPlaneGateOn()) {
+            sendMessagesIncResync("egress-plane");
+            return;
+        }
+        const convHint = pluginConversationHeader(req.headers);
+        const baseCount = Number(messagesIncBaseCountRaw);
+        const deltaHit = tryMatchAnthropicIncrementalDelta(bodyBuffer, convHint, baseCount, messagesIncBaseHash ?? "");
+        if (deltaHit === null) {
+            sendMessagesIncResync("cache-miss");
+            return;
+        }
+        anthropicFastpathHit = deltaHit;
+        anthropicFastpathRawTextComparable = deltaHit.entry.prefixRawTextComparable && isComparableWireHistory(deltaHit.tailMessages);
+        parsed = {
+            ...deltaHit.envelope,
+            messages: deltaHit.entry.prefixPostStripMessages.concat(deltaHit.tailMessages),
+        };
+        log("info", `[${convHint ?? "?"}] [messages-inc-delta] HIT mode=${messagesIncMode ?? "?"} base=${baseCount} tail=${deltaHit.tailMessages.length} in=${bodyBuffer.length}B parse=${deltaHit.parseMs}ms`);
+    } else if (responsesIncDelta) {
         if (protocol !== "responses" || wireFamily !== null || responsesCompact || countTokens || bodyBuffer.length === 0 || !isResponsesIncrementalEnabled() || !isResponsesPrefixCacheEnabled()) {
             sendResponsesIncResync("ineligible");
             return;
@@ -934,7 +988,7 @@ async function handleRequest(
             };
         }
     }
-    if (responsesFastpathHit === undefined && protocol && bodyBuffer.length > 0) {
+    if (responsesFastpathHit === undefined && anthropicFastpathHit === undefined && protocol && bodyBuffer.length > 0) {
         bodyText = bodyBuffer.toString("utf8");
         // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
         // plugin-lane resend whose conversation array the fastpath/delta lane
@@ -984,8 +1038,10 @@ async function handleRequest(
     // withoutDshClientExtensions + src/rollout.ts.
     if (!featureEnabled("passDshExtensions")) parsed = withoutDshClientExtensions(parsed);
     // Capture the raw-wire verdict before unwrapping or preparing can mutate
-    // parsed. Only these scalars are needed for the post-forward bookkeeping.
-    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, responsesFastpathRawTextComparable, responsesFastpathHit !== undefined) : undefined;
+    // parsed. Only these scalars are needed for the post-forward bookkeeping;
+    // wireHash is materialized lazily post-forward (before bodyBuffer drops),
+    // avoiding a ~60 ms synchronous SHA-256 over multi-MiB bodies in prePrep.
+    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, responsesFastpathRawTextComparable ?? anthropicFastpathRawTextComparable, true) : undefined;
     // Only Claude Code answers the decline by dropping threads. It defers MCP tools behind tool
     // search, so its bili MCP registration (keyed by its session id) counts when the tools are off the wire.
     const ccSessionId = req.headers["x-claude-code-session-id"];
@@ -1086,7 +1142,18 @@ async function handleRequest(
         ? (responsesFastpathHit.entry.prefixMayCarryImages
             || bodyMightCarryImages(responsesFastpathHit.tailJsonText, "responses")
             || bodyMightCarryImages(responsesFastpathHit.envelopeJsonText, "responses"))
-        : (protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false);
+        : anthropicFastpathHit !== undefined
+            ? (anthropicFastpathHit.entry.prefixMayCarryImages
+                || bodyMightCarryImages(anthropicFastpathHit.tailMessagesJson, "anthropic"))
+            : (protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false);
+    // Over-approximating probe for imageTokensInParsedBody (includes remote image
+    // URLs, Anthropic redacted_thinking/document, OpenAI file, #3398 opaque parts).
+    const bodyMayCarryImageTokens = responsesFastpathHit !== undefined
+        ? true
+        : anthropicFastpathHit !== undefined
+            ? (anthropicFastpathHit.entry.prefixMayCarryImageTokens
+                || bodyHasImagesProbe("anthropic", anthropicFastpathHit.tailMessagesJson))
+            : (protocol !== null && bodyText !== undefined ? bodyHasImagesProbe(protocol, bodyText) : true);
     // #5403/#5418: the plugin full-resend watermark fastpath (prepare-openai) needs
     // the raw body text. #4753 released it unconditionally, which silently disabled
     // the fastpath (its bodyText !== undefined gate could never fire). Keep the text
@@ -1147,6 +1214,10 @@ async function handleRequest(
             if (chainCtx.verdict !== "none") {
                 if (responsesIncDelta) {
                     sendResponsesIncResync(`chain-${chainCtx.verdict}`);
+                    return;
+                }
+                if (messagesIncDelta) {
+                    sendMessagesIncResync(`chain-${chainCtx.verdict}`);
                     return;
                 }
                 const sel = chainCtx.selected;
@@ -2190,6 +2261,10 @@ async function handleRequest(
             sendResponsesIncResync("session-mismatch");
             return;
         }
+        if (messagesIncDelta && anthropicFastpathHit !== undefined && anthropicFastpathHit.entry.sessionId !== sessionId) {
+            sendMessagesIncResync("session-mismatch");
+            return;
+        }
         if (protocol === "anthropic" && anthropicBetaMessageThreads(req.headers)) {
             const baseId = sessionId.split("|sub:")[0];
             if (!messageThreadsWarned.has(baseId)) {
@@ -2333,19 +2408,52 @@ async function handleRequest(
         // as 50K). Latest wins: history grows monotonically within a session
         // and shrinks after native compaction boundaries, which is when the
         // re-send really gets cheaper.
+        let computedMessagesTokens = 0;
+        let computedImageTotals: { key: string; prior: number } | undefined;
         if (parsed !== null && typeof parsed === "object") {
             const billing = imageBillingFor(opts, upstreamOrigin);
             const cap = imageTokenCapFor(opts, upstreamOrigin);
             const imgKey = `${billing}:${cap ?? ""}`;
-            const rawBodyTokens = responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixRawInputTokens !== undefined
-                ? estimateRawBodyTokens({ ...responsesFastpathHit.envelope, input: [] })
+            // On large image-free payloads (>512 KiB), rawInputTokens is only a
+            // session-GC rebuild-cost signal (#1082); walking the entire parsed
+            // AST with defaultCountTokens adds ~700–900 ms to prePrep on 80 MiB
+            // histories. When !bodyMayCarryImages, bytes/3 is a non-undercounting
+            // upper bound even for 100% 3-byte UTF-8 CJK text (defaultCountTokens
+            // prices CJK at 1 tok/3B and ASCII at 1 tok/4B), so large uncompressed
+            // histories can never falsely fall under BILI_SESSION_GC_MAX_TOKENS.
+            let rawBodyTokens: number;
+            if (responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixRawInputTokens !== undefined) {
+                rawBodyTokens = estimateRawBodyTokens({ ...responsesFastpathHit.envelope, input: [] })
                     + responsesFastpathHit.entry.prefixRawInputTokens
-                    + estimateResponsesInputArrayTokens(responsesFastpathHit.tailItems)
-                : estimateRawBodyTokens(parsed);
-            const rawImgTokens = responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixImageTotals?.key === imgKey
-                ? responsesFastpathHit.entry.prefixImageTotals.prior
-                    + imageTokensInParsedBody("responses", { input: responsesFastpathHit.tailItems }, billing, cap)
-                : imageTokensInParsedBody(protocol, parsed, billing, cap);
+                    + estimateResponsesInputArrayTokens(responsesFastpathHit.tailItems);
+            } else if (anthropicFastpathHit !== undefined) {
+                const tailMessagesTokens = estimateRawBodyTokens({ messages: anthropicFastpathHit.tailMessages });
+                const envelopeTokens = estimateRawBodyTokens({ ...anthropicFastpathHit.envelope, messages: [] });
+                computedMessagesTokens = anthropicFastpathHit.entry.prefixMessagesTokens + tailMessagesTokens;
+                rawBodyTokens = computedMessagesTokens + envelopeTokens;
+            } else {
+                rawBodyTokens = (!bodyMayCarryImages && bodyBuffer.length > 512_000)
+                    ? Math.ceil(bodyBuffer.length / 3)
+                    : estimateRawBodyTokens(parsed);
+                if (protocol === "anthropic") {
+                    const envelopeTokens = estimateRawBodyTokens({ ...(parsed as Record<string, unknown>), messages: [] });
+                    computedMessagesTokens = Math.max(0, rawBodyTokens - envelopeTokens);
+                }
+            }
+            const rawImgTokens = !bodyMayCarryImageTokens
+                ? 0
+                : responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixImageTotals?.key === imgKey
+                    ? responsesFastpathHit.entry.prefixImageTotals.prior
+                        + imageTokensInParsedBody("responses", { input: responsesFastpathHit.tailItems }, billing, cap)
+                    : anthropicFastpathHit !== undefined
+                        ? (anthropicFastpathHit.entry.prefixImageTotals?.key === imgKey
+                            ? anthropicFastpathHit.entry.prefixImageTotals.prior
+                                + imageTokensInParsedBody("anthropic", { messages: anthropicFastpathHit.tailMessages }, billing, cap)
+                            : imageTokensInParsedBody("anthropic", parsed, billing, cap))
+                        : imageTokensInParsedBody(protocol, parsed, billing, cap);
+            if (protocol === "anthropic") {
+                computedImageTotals = { key: imgKey, prior: rawImgTokens };
+            }
             session.metadata.rawInputTokens = rawBodyTokens + rawImgTokens;
         }
         let deferredIdentifiedChain: unknown[] | null = null;
@@ -3266,6 +3374,10 @@ async function handleRequest(
                 sendResponsesIncResync("side-request");
                 return;
             }
+            if (messagesIncDelta) {
+                sendMessagesIncResync("side-request");
+                return;
+            }
             const sideReason = sideLane.reason;
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
             // #1897: a demoted request was mutated (tools stripped) — re-serialize
@@ -3745,8 +3857,10 @@ async function handleRequest(
                     }
                     const fpHit = responsesFastpathHit;
                     const fpSeed = responsesSeedCtx;
+                    const afpHit = anthropicFastpathHit;
                     responsesFastpathHit = undefined;
                     responsesSeedCtx = undefined;
+                    anthropicFastpathHit = undefined;
                     // #6181 B3: a PLUGIN-lane chained round whose input
                     // carries no ARRAY content (absent or empty — a
                     // bare-string input is admitted too: the provider
@@ -3828,7 +3942,17 @@ async function handleRequest(
                         }
                     }
                     const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, respondFailFast, imagePass)
+                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, respondFailFast, imagePass, {
+                            hit: afpHit,
+                            reprepareSnapshot: anthropicReprepareSnapshot,
+                            onReprepareSnapshot: (snap) => { anthropicReprepareSnapshot = snap; },
+                            rawBodyBytes: bodyBuffer.length,
+                            rawTextComparable: rawWireMetadata?.textComparable,
+                            bodyMayCarryImages,
+                            bodyMayCarryImageTokens,
+                            rawMessagesTokens: computedMessagesTokens,
+                            rawImageTotals: computedImageTotals,
+                        })
                         : protocol === "openai"
                           ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, respondFailFast)
                           : pureChainContinuation
@@ -4212,6 +4336,11 @@ async function handleRequest(
                         sendResponsesIncResync("signed-passthrough");
                         return;
                     }
+                    if (messagesIncDelta) {
+                        forwarded = true;
+                        sendMessagesIncResync("signed-passthrough");
+                        return;
+                    }
                     clearSignedRefusal(guardScheme);
                     log("warn", `[signed-passthrough] built-in-scheme request without a working re-sign arm forwarded byte-untouched, no compression (#1884 escape hatch via resign["sdk-hmac-sha256"].passthrough / BILI_RESIGN_PASSTHROUGH — the user has acknowledged this link runs uncompressed)`);
                     forwarded = true;
@@ -4247,6 +4376,10 @@ async function handleRequest(
             } catch (err) {
                 if (err instanceof ResponsesIncResyncError) {
                     sendResponsesIncResync(err.reason);
+                    return;
+                }
+                if (err instanceof MessagesIncResyncError) {
+                    sendMessagesIncResync(err.reason);
                     return;
                 }
                 if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
@@ -4380,6 +4513,10 @@ async function handleRequest(
     if (!prepared && !forwarded) {
         if (responsesIncDelta) {
             sendResponsesIncResync("unprepared-fallback");
+            return;
+        }
+        if (messagesIncDelta) {
+            sendMessagesIncResync("unprepared-fallback");
             return;
         }
         if (protocol === null && !opts.passthrough && !routePassthrough && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {

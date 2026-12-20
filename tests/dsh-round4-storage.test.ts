@@ -90,11 +90,13 @@ test("17 append deltas: only 50 active payloads age, no reread of 1,104 blocks, 
     }
     assert.equal(shadow.stats.deltaIngests, 17);
     assert.equal(save().trace.decision, "hit");
-    const rows = db.prepare(`SELECT payload_json, start_seq, end_seq, refcount FROM blocks
+    const rows = db.prepare(`SELECT start_seq, end_seq, refcount FROM blocks
         JOIN content ON content.hash = blocks.summary_hash ORDER BY ord`).all() as Record<string, unknown>[];
+    const loadedBlocks = store.getBlocks(session.id);
     assert.equal(rows.length, blocks.length);
+    assert.equal(loadedBlocks.length, blocks.length);
     for (const [i, row] of rows.entries()) {
-        assert.equal(row.payload_json, JSON.stringify(blocks[i]));
+        assert.equal(loadedBlocks[i].payloadJson, JSON.stringify(blocks[i]));
         assert.deepEqual([row.start_seq, row.end_seq, row.refcount], [0, 0, 1]);
     }
 });

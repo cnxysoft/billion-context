@@ -270,7 +270,12 @@ function claimableDeltaMsgIds(conversationId: string, ids: string[]): string[] |
 }
 
 const PROBE_TTL_MS = 30_000;
-const probeCache = new Map<string, { ok: boolean; cacheControlRetouch: boolean; at: number }>();
+/** Cache an explicit HTTP 200 `{ enabled: false }` verdict longer so
+ *  steady-state turns do not stall `beforeSend` re-probing a busy proxy every
+ *  30 s (if a degraded sidecar later recovers, incremental-lane re-enable waits
+ *  at most this window while continuing safely on full-resend). */
+const NEGATIVE_PROBE_TTL_MS = 5 * 60_000;
+const probeCache = new Map<string, { ok: boolean; cacheControlRetouch: boolean; at: number; explicitOff?: boolean }>();
 
 /** The optional envelope extension must be positively advertised by the server.
  * Older servers ignore unknown fields, so sending retouches to them is unsafe. */
@@ -279,25 +284,31 @@ export function incrementalCacheRetouchEnabled(proxyBase: string): boolean {
     return cached !== undefined && cached.ok && cached.cacheControlRetouch && Date.now() - cached.at < PROBE_TTL_MS;
 }
 
-/** Probe the lane's incremental support. Cached per proxy base for 30s; any
- * error or non-200 → not enabled (older servers 404 the GET). */
+/** Probe the lane's incremental support. Cached per proxy base for 30s (or 5m
+ *  on an explicit HTTP 200 `{ enabled: false }`); any error or non-200 → not
+ *  enabled (older servers 404 the GET). */
 export async function probeIncrementalTurns(proxyBase: string, fetchImpl: typeof fetch = fetch): Promise<boolean> {
     const now = Date.now();
     const cached = probeCache.get(proxyBase);
-    if (cached && now - cached.at < PROBE_TTL_MS) return cached.ok;
+    if (cached) {
+        const ttl = cached.explicitOff ? NEGATIVE_PROBE_TTL_MS : PROBE_TTL_MS;
+        if (now - cached.at < ttl) return cached.ok;
+    }
     let ok = false;
     let cacheControlRetouch = false;
+    let explicitOff = false;
     try {
         const res = await fetchImpl(`${proxyBase}/__bili/plugin/turn`, { method: "GET", signal: AbortSignal.timeout(3000) });
         if (res.ok) {
             const body = await res.json() as { enabled?: unknown; cacheControlRetouch?: unknown };
             ok = body.enabled === true;
             cacheControlRetouch = body.cacheControlRetouch === true;
+            explicitOff = body.enabled === false;
         }
     } catch {
         ok = false;
     }
-    probeCache.set(proxyBase, { ok, cacheControlRetouch, at: now });
+    probeCache.set(proxyBase, { ok, cacheControlRetouch, at: now, explicitOff });
     return ok;
 }
 

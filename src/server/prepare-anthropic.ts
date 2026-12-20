@@ -58,6 +58,30 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import {
+    buildAnthropicPrefixIndexes,
+    convertAnthropicTailIncremental,
+    extendAnthropicPrefixIndexes,
+    isAnthropicPrefixCacheEnabled,
+    isLiveAnthropicPrefixEntry,
+    MessagesIncResyncError,
+    newAnthropicDeltaSeedHash,
+    recordAnthropicPrefixEntry,
+    type AnthropicCacheControlMap,
+    type AnthropicPrefixFastpathHit,
+    type AnthropicReprepareSnapshot,
+} from "./anthropic-prefix-cache.js";
+import {
+    isMessagesIncrementalEnabled,
+    MESSAGES_INC_ACK_BYTES_HEADER,
+    MESSAGES_INC_ACK_COUNT_HEADER,
+    MESSAGES_INC_ACK_HASH_HEADER,
+    MESSAGES_INC_CAP_HEADER,
+    messagesMinSeedCount,
+} from "../agent/messages-incremental.js";
+import { isComparableWireHistory } from "../plugin.js";
+import { bodyMightCarryImages } from "../image-restore.js";
+import { bodyHasImagesProbe } from "../image-tokens.js";
 
 export async function prepareAnthropic(
     parsed: AnthropicRequestBody,
@@ -80,6 +104,17 @@ export async function prepareAnthropic(
     decide?: DecideConfig,
     deferDurabilityIngest?: boolean,
     imagePass?: AnthropicImagePass,
+    anthropicPrefix?: {
+        hit?: AnthropicPrefixFastpathHit;
+        reprepareSnapshot?: AnthropicReprepareSnapshot;
+        onReprepareSnapshot?: (snap: AnthropicReprepareSnapshot) => void;
+        rawBodyBytes?: number;
+        rawTextComparable?: boolean;
+        bodyMayCarryImages?: boolean;
+        bodyMayCarryImageTokens?: boolean;
+        rawMessagesTokens?: number;
+        rawImageTotals?: { key: string; prior: number };
+    },
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -244,8 +279,39 @@ export async function prepareAnthropic(
     const dsh = pluginMode && (pluginAgentHeader(req.headers) ?? session.metadata.pluginAgent) === "dsh";
     const trace = dsh && opts.log;
     let phaseTimingSummary: string | undefined;
-    const markerCounts = stripRawStage(parsed, "anthropic");
-    logRawStripCounts(markerCounts, log, sessionId);
+    const fastpathHit = anthropicPrefix?.hit;
+    const reprepareSnap = fastpathHit === undefined ? anthropicPrefix?.reprepareSnapshot : undefined;
+    if (fastpathHit !== undefined && !isLiveAnthropicPrefixEntry(fastpathHit.entry)) {
+        throw new MessagesIncResyncError("concurrent-entry-superseded");
+    }
+    let fastpathTailPostStrip: AnthropicWireMessage[] | undefined;
+    let markerCounts: ReturnType<typeof stripRawStage>;
+    if (reprepareSnap !== undefined) {
+        // Re-prepare pass (preflight / overflowRefold): raw strip already ran on
+        // pass 1 over parsed + tail; skip duplicate stripping.
+        markerCounts = {
+            panels: 0,
+            statusBodies: 0,
+            statusBodyLines: 0,
+            markerLines: 0,
+            nudges: 0,
+            carriers: 0,
+            strippedMs: 0,
+        };
+    } else if (fastpathHit !== undefined) {
+        const tailCopy = fastpathHit.tailMessages.slice();
+        const tailWrap = { ...parsed, messages: tailCopy };
+        markerCounts = stripRawStage(tailWrap, "anthropic");
+        parsed.system = tailWrap.system;
+        fastpathTailPostStrip = tailWrap.messages;
+        if (markerArtifactCount(markerCounts) > 0 || markerCounts.assistantNudgeBlanked || tailWrap.messages.length !== fastpathHit.tailMessages.length) {
+            parsed.messages = fastpathHit.entry.prefixPostStripMessages.concat(tailWrap.messages);
+        }
+        logRawStripCounts(markerCounts, log, sessionId);
+    } else {
+        markerCounts = stripRawStage(parsed, "anthropic");
+        logRawStripCounts(markerCounts, log, sessionId);
+    }
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
@@ -254,6 +320,13 @@ export async function prepareAnthropic(
     let msgidPinMode: "full" | "incremental" | null = null;
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let reusable = false;
+    let cacheControlsForNextCache: AnthropicCacheControlMap = new Map();
+    let tailCoresForNextCache: BiliMessage[] = [];
+    let tailToolNamesForNextCache: Array<[string, string]> = [];
+    let effectiveEnvelopeIds: unknown = incomingMsgIds;
+    let prepareSucceeded = false;
+    const isTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
     try {
         // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY (owner
         // ruling 2026-11-30, extended to all four lanes 2026-12-04): an
@@ -296,13 +369,79 @@ export async function prepareAnthropic(
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.messages as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
         const tProjection = trace ? performance.now() : 0;
-        const unchanged = env === undefined && markerArtifactCount(markerCounts) === 0 && !markerCounts.assistantNudgeBlanked;
-        const reusable = unchanged && imagePass?.projection !== undefined;
-        const converted = projectAnthropicForPrepare(parsed, imagePass, unchanged);
-        const tPin = trace ? performance.now() : 0;
-        let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
-        const cacheControls = converted.cacheControls;
-        originalMessages = msgs;
+        let msgs: BiliMessage[];
+        let cacheControls: AnthropicCacheControlMap;
+        let pureAppendTail: number | undefined;
+        let tPin = 0;
+        let prePinnedByFastpath = false;
+        if (reprepareSnap !== undefined && env === undefined) {
+            msgs = reprepareSnap.coreMsgs.slice();
+            cacheControls = reprepareSnap.cacheControls;
+            originalMessages = msgs;
+            prePinnedByFastpath = true;
+            if (reprepareSnap.prefixPinned) msgidPinMode = "incremental";
+            if (reprepareSnap.envelopeIds !== undefined) effectiveEnvelopeIds = reprepareSnap.envelopeIds;
+        } else if (fastpathHit !== undefined && env === undefined) {
+            const entry = fastpathHit.entry;
+            const tailMsgsForConv = fastpathTailPostStrip ?? fastpathHit.tailMessages;
+            const tailConv = convertAnthropicTailIncremental(parsed, tailMsgsForConv, entry);
+            let tailCores = tailConv.tailCores;
+            tailToolNamesForNextCache = tailConv.tailToolNames;
+            tPin = trace ? performance.now() : 0;
+            if (entry.prefixPinned) {
+                if (pluginMode && featureEnabled("pluginLaneServerHistory")) {
+                    if (tailCores.length > 0) {
+                        const tailWireG = (() => { const g = wirePinGroups(tailCores); return g !== null && g.split ? g : null; })();
+                        const tailIdsFull = Array.isArray(incomingMsgIds) && (incomingMsgIds.length === tailCores.length || (tailWireG !== null && incomingMsgIds.length === tailWireG.size))
+                            ? (incomingMsgIds as string[])
+                            : undefined;
+                        const tailWireHit = tailWireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === tailWireG.size && incomingMsgIds.length !== tailCores.length;
+                        const tv = tailIdsFull === undefined
+                            ? undefined
+                            : (tailWireHit ? validateWireMsgIds(tailIdsFull, tailWireG!) : validateMsgIds(tailIdsFull, tailCores.length));
+                        if (tv === undefined || !tv.ok) {
+                            throw new MessagesIncResyncError("tail-pin-mismatch");
+                        }
+                        tailCores = tailWireHit ? applyWireMsgIdPin(tailCores, tailWireG!, tv.ids) : applyMsgIdPin(tailCores, tv.ids);
+                    }
+                    if (entry.prefixEnvelopeIds !== undefined) {
+                        effectiveEnvelopeIds = Array.isArray(incomingMsgIds)
+                            ? entry.prefixEnvelopeIds.concat(incomingMsgIds as string[])
+                            : entry.prefixEnvelopeIds;
+                    }
+                    msgidPinMode = "incremental";
+                    prePinnedByFastpath = true;
+                } else {
+                    throw new MessagesIncResyncError("pin-mode-changed");
+                }
+            } else if (pluginMode && featureEnabled("pluginLaneServerHistory") && Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0) {
+                throw new MessagesIncResyncError("pin-mode-upgraded");
+            } else {
+                prePinnedByFastpath = true;
+            }
+            tailCoresForNextCache = tailCores;
+            msgs = entry.prefixCoreMsgs.concat(tailCores);
+            if (tailConv.tailCacheControls.size === 0) {
+                cacheControls = entry.prefixCacheControls;
+            } else {
+                cacheControls = new Map(entry.prefixCacheControls);
+                for (const [k, v] of tailConv.tailCacheControls) cacheControls.set(k, v);
+            }
+            pureAppendTail = tailCores.length;
+            originalMessages = msgs;
+            if (entry.prefixPinned && tailCores.length > 0) {
+                noteMsgIdObservation(session, msgs.map((m) => m.id), msgs, log, sessionId);
+            }
+        } else {
+            const unchanged = env === undefined && markerArtifactCount(markerCounts) === 0 && !markerCounts.assistantNudgeBlanked;
+            reusable = unchanged && imagePass?.projection !== undefined;
+            const converted = projectAnthropicForPrepare(parsed, imagePass, unchanged);
+            tPin = trace ? performance.now() : 0;
+            msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
+            cacheControls = converted.cacheControls;
+            originalMessages = msgs;
+        }
+        cacheControlsForNextCache = cacheControls;
         // Envelope checks + pin handoff (same contract as the openai lane):
         // create → full list (the pin block's dual-mode full form); append
         // → [anchor, ...tail] — a SHORT list that routes to this lane's
@@ -318,7 +457,7 @@ export async function prepareAnthropic(
         // proxy traffic has no msgid channel and stays on snapshot render D).
         // Everything downstream keys off these ids: kernel ref assignment,
         // fold coverage, and the unified-table rows the rawTail ingest writes.
-        if (pluginMode && (incomingMsgIds !== undefined || incomingMsgSeqs !== undefined)) {
+        if (!prePinnedByFastpath && pluginMode && (incomingMsgIds !== undefined || incomingMsgSeqs !== undefined)) {
             if (featureEnabled("pluginLaneServerHistory")) {
                 // #7064 §8 phase 2: the same TWO-FORM rule as stage 0 (the
                 // openai / responses lanes) — this lane pins inline (no
@@ -500,7 +639,8 @@ export async function prepareAnthropic(
         const diagnostics: ReconcileOptions["diagnostics"] = trace ? {} : undefined;
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, {
             mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, diagnostics,
-            storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs),
+            pureAppendTail,
+            storedMessagesLazy: foldMode === "off" ? undefined : () => storedMessagesFor(session, sessionId, msgs),
             storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId),
         });
         const tReconciled = trace ? performance.now() : 0;
@@ -701,6 +841,7 @@ export async function prepareAnthropic(
         // turn's messages regardless of the serve swap.
         const laneCoreForRecord = egressMessages;
         rebuiltMessages = coreToAnthropic(egressMessages, anthropicCacheMarks ?? clientCacheControls);
+        prepareSucceeded = true;
         if (sysNotes.length > 0) {
             rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, sysNotes.map((text) => ({ role: "user" as const, content: text })));
         }
@@ -846,6 +987,7 @@ export async function prepareAnthropic(
         // the generic forward (the envelope turn has no usable legacy
         // fallback: its authority IS the envelope).
         if (err instanceof EnvelopeRejectError) throw err;
+        if (err instanceof MessagesIncResyncError) throw err;
         // Ruling 7439-5 (C3, PR #7684): an unreadable op-log on an armed turn
         // is a HARD fail (500 + x-bili-egress: unreadable) — the generic
         // forward below would send the CLIENT'S bytes, which the ruling
@@ -942,7 +1084,7 @@ export async function prepareAnthropic(
     // when the lane sends them (any rollout state), else the tool-call ids
     // resent in the history. Placed after the payload row above so the
     // main-scale tiebreak sees this request's own upper bound.
-    probeRequestMembership(session, collectRequestIds(incomingMsgIds, originalMessages), session.stats.localInputEstimate ?? 0);
+    probeRequestMembership(session, collectRequestIds(effectiveEnvelopeIds, originalMessages), session.stats.localInputEstimate ?? 0);
     if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
@@ -951,6 +1093,114 @@ export async function prepareAnthropic(
     if (envRaw !== undefined) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
+    }
+    // Native Messages incremental cache seed/advance + ack headers (Phase 2).
+    const capHeaderRaw = req.headers[MESSAGES_INC_CAP_HEADER];
+    const capHeaderVal = Array.isArray(capHeaderRaw) ? capHeaderRaw[0] : capHeaderRaw;
+    const msgIncCapOn = prepareSucceeded
+        && capHeaderVal === "1"
+        && pluginMode
+        && !isTitleGen
+        && envRaw === undefined
+        && !egressPlaneGateOn()
+        && isMessagesIncrementalEnabled()
+        && isAnthropicPrefixCacheEnabled();
+    if (reprepareSnap !== undefined) {
+        if (reprepareSnap.ackHeaders !== undefined) {
+            ackHeaders = { ...(ackHeaders ?? {}), ...reprepareSnap.ackHeaders };
+        }
+    } else if (msgIncCapOn && Array.isArray(parsed.messages)) {
+        const now = Date.now();
+        let msgIncAck: Record<string, string> | undefined;
+        let fullEnvIdsForSnap: readonly string[] | undefined;
+        if (fastpathHit !== undefined) {
+            const entry = fastpathHit.entry;
+            const tailPostStrip = fastpathTailPostStrip ?? fastpathHit.tailMessages;
+            const nextWireMsgs = entry.prefixPostStripMessages.concat(tailPostStrip);
+            const nextByteLen = entry.prefixByteLen + fastpathHit.tailByteLen;
+            const tailTextComparable = isComparableWireHistory(fastpathHit.tailMessages);
+            const tailMayCarryImages = bodyMightCarryImages(fastpathHit.tailMessagesJson, "anthropic");
+            const tailMayCarryImageTokens = bodyHasImagesProbe("anthropic", fastpathHit.tailMessagesJson);
+            const nextIndexes = extendAnthropicPrefixIndexes(entry, tailCoresForNextCache, tailToolNamesForNextCache);
+            fullEnvIdsForSnap = Array.isArray(effectiveEnvelopeIds) ? (effectiveEnvelopeIds as string[]) : undefined;
+            const updatedEntry = {
+                ...entry,
+                prefixRawWireCount: entry.prefixRawWireCount + fastpathHit.tailMessages.length,
+                prefixByteLen: nextByteLen,
+                deltaChainHash: fastpathHit.nextChainHash,
+                prefixPostStripMessages: nextWireMsgs,
+                prefixCoreMsgs: originalMessages,
+                prefixCacheControls: cacheControlsForNextCache,
+                prefixEnvelopeIds: fullEnvIdsForSnap,
+                prefixToolNames: nextIndexes.toolNames,
+                prefixBaseIdCounts: nextIndexes.baseIdCounts,
+                prefixNextWireIdx: entry.prefixNextWireIdx + tailPostStrip.length,
+                prefixRawTextComparable: entry.prefixRawTextComparable && tailTextComparable,
+                prefixMayCarryImages: entry.prefixMayCarryImages || tailMayCarryImages,
+                prefixMayCarryImageTokens: entry.prefixMayCarryImageTokens || tailMayCarryImageTokens,
+                prefixMessagesTokens: anthropicPrefix?.rawMessagesTokens ?? entry.prefixMessagesTokens,
+                prefixImageTotals: anthropicPrefix?.rawImageTotals ?? entry.prefixImageTotals,
+                lastUsedAt: now,
+            };
+            recordAnthropicPrefixEntry(updatedEntry);
+            msgIncAck = {
+                [MESSAGES_INC_ACK_COUNT_HEADER]: String(updatedEntry.prefixRawWireCount),
+                [MESSAGES_INC_ACK_HASH_HEADER]: updatedEntry.deltaChainHash,
+                [MESSAGES_INC_ACK_BYTES_HEADER]: String(updatedEntry.prefixByteLen),
+            };
+            ackHeaders = { ...(ackHeaders ?? {}), ...msgIncAck };
+        } else if (inboundMessageCount >= messagesMinSeedCount() && originalMessages.length > 0) {
+            const seedHash = newAnthropicDeltaSeedHash();
+            const pinned = msgidPinMode === "incremental";
+            const seedIndexes = buildAnthropicPrefixIndexes(originalMessages, pinned);
+            fullEnvIdsForSnap = pinned && Array.isArray(incomingMsgIds) ? (incomingMsgIds as string[]).slice() : undefined;
+            const seedEntry = {
+                sessionId,
+                prefixRawWireCount: inboundMessageCount,
+                prefixByteLen: anthropicPrefix?.rawBodyBytes ?? 0,
+                deltaChainHash: seedHash,
+                prefixPostStripMessages: parsed.messages.slice(),
+                prefixCoreMsgs: originalMessages,
+                prefixCacheControls: cacheControlsForNextCache,
+                prefixPinned: pinned,
+                prefixEnvelopeIds: fullEnvIdsForSnap,
+                prefixToolNames: seedIndexes.toolNames,
+                prefixBaseIdCounts: seedIndexes.baseIdCounts,
+                prefixNextWireIdx: parsed.messages.length,
+                prefixRawTextComparable: anthropicPrefix?.rawTextComparable ?? false,
+                prefixMayCarryImages: anthropicPrefix?.bodyMayCarryImages ?? false,
+                prefixMayCarryImageTokens: anthropicPrefix?.bodyMayCarryImageTokens ?? true,
+                prefixMessagesTokens: anthropicPrefix?.rawMessagesTokens ?? 0,
+                prefixImageTotals: anthropicPrefix?.rawImageTotals,
+                createdAt: now,
+                lastUsedAt: now,
+            };
+            recordAnthropicPrefixEntry(seedEntry);
+            msgIncAck = {
+                [MESSAGES_INC_ACK_COUNT_HEADER]: String(seedEntry.prefixRawWireCount),
+                [MESSAGES_INC_ACK_HASH_HEADER]: seedEntry.deltaChainHash,
+                [MESSAGES_INC_ACK_BYTES_HEADER]: String(seedEntry.prefixByteLen),
+            };
+            ackHeaders = { ...(ackHeaders ?? {}), ...msgIncAck };
+        }
+        if (msgIncAck !== undefined) {
+            anthropicPrefix?.onReprepareSnapshot?.({
+                coreMsgs: originalMessages,
+                cacheControls: cacheControlsForNextCache,
+                prefixPinned: msgidPinMode === "incremental",
+                envelopeIds: fullEnvIdsForSnap,
+                ackHeaders: msgIncAck,
+            });
+        }
+    } else if (prepareSucceeded && fastpathHit !== undefined) {
+        // Delta hit that did not commit a cache advance (e.g. titleGen): still
+        // capture a reprepare snapshot so pass 2 never loses pinned coreMsgs.
+        anthropicPrefix?.onReprepareSnapshot?.({
+            coreMsgs: originalMessages,
+            cacheControls: cacheControlsForNextCache,
+            prefixPinned: msgidPinMode === "incremental",
+            envelopeIds: Array.isArray(effectiveEnvelopeIds) ? (effectiveEnvelopeIds as string[]) : undefined,
+        });
     }
     return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, phaseTimingSummary, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId), ...(deferredDurabilityCommit !== undefined ? { deferredDurabilityCommit } : {}) } as Prepared;
 }
