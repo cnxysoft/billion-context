@@ -4,7 +4,7 @@ import http from "node:http";
 import { Readable } from "node:stream";
 import fs from "node:fs";
 import path from "node:path";
-import { performance } from "node:perf_hooks";
+import { performance, PerformanceObserver } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
 import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
@@ -17,20 +17,20 @@ import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
 import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
-import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IncomingImageCandidate, type IndexedImage } from "../image-restore.js";
+import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type AnthropicImagePass, type IncomingImageCandidate, type IndexedImage } from "../image-restore.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
-import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
+import { acquireInFlight, flushPendingDurability, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { buildCompressSystemPrompt } from "../compress-tool.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
 import { externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { estimateRawBodyTokens, estimateResponsesInputArrayTokens } from "../preflight.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
-import { countImagesInRawBody, imageTokensInParsedBody } from "../image-tokens.js";
+import { bodyHasImagesProbe, countImagesInRawBody, imageTokensInParsedBody } from "../image-tokens.js";
 import { APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusal, decodeApigCredential, inboundSignedScheme, recordSignedRefusal, signedRefusal } from "../apig-resign.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "../thirdparty-scan.js";
 import { recordConflict } from "../conflict-watch.js";
-import { getStore } from "../persist.js";
+import { getStore, type IdleSpillTiming } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { emitPreflightError } from "../stream-error.js";
@@ -91,6 +91,8 @@ import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { evictResponsesPrefixEntry, isResponsesPrefixCacheEnabled, ResponsesIncResyncError, tryMatchResponsesIncrementalDelta, tryMatchResponsesPrefix, type ResponsesPrefixFastpathHit, type ResponsesPrefixSeedContext } from "./responses-prefix-cache.js";
 import { RESPONSES_INC_BASE_COUNT_HEADER, RESPONSES_INC_BASE_HASH_HEADER, RESPONSES_INC_MODE_HEADER, RESPONSES_INC_RESYNC_HEADER, isResponsesIncrementalEnabled } from "../agent/responses-incremental.js";
+import { isAnthropicPrefixCacheEnabled, MessagesIncResyncError, tryMatchAnthropicIncrementalDelta, type AnthropicPrefixFastpathHit, type AnthropicReprepareSnapshot } from "./anthropic-prefix-cache.js";
+import { MESSAGES_INC_BASE_COUNT_HEADER, MESSAGES_INC_BASE_HASH_HEADER, MESSAGES_INC_MODE_HEADER, MESSAGES_INC_RESYNC_HEADER, isMessagesIncrementalEnabled } from "../agent/messages-incremental.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
@@ -192,6 +194,70 @@ function persistLineageLinkNow(session: Session): void {
 const vertexModelNormalised = new Set<string>();
 const VERTEX_MODEL_LOG_CAP = 64;
 
+// Keep the diagnostic callbacks outside the request closure: the timer and
+// the flush promise must not pin the body, session or plugin history. The
+// process counters cover other work too; these are overlap, not CPU charges.
+function observeDshIdle(
+    log: (level: string, msg: string) => void,
+    postAtMs: number,
+    started: number,
+    idleAtMs: number,
+    timing: IdleSpillTiming,
+    pending: Promise<void>,
+): void {
+    const span = (a?: number, b?: number) => a === undefined || b === undefined ? "-" : (b - a).toFixed(1);
+    const finish = (ok: boolean) => {
+        try {
+            log("info", `[dsh-idle-ms] postAtMs=${postAtMs} idleAtMs=${idleAtMs}` +
+                ` settled=${Number(ok)} total=${span(started, performance.now())} flushWait=${span(started, timing.flushed)}` +
+                ` weight=${span(timing.flushed, timing.checked)} fold=${span(timing.folding, timing.folded)} drop=${span(timing.folded, timing.dropped)}`);
+        } catch { /* observational only */ }
+    };
+    void pending.then(() => finish(true), () => finish(false));
+    try {
+        const usage = process.resourceUsage();
+        const loop = performance.eventLoopUtilization();
+        const t0 = performance.now();
+        let immediate: number | undefined;
+        let gcMs = 0;
+        let gcCount = 0;
+        let observer: PerformanceObserver | undefined;
+        const account = (entries: readonly { startTime: number; duration: number }[]) => {
+            for (const entry of entries) {
+                if (entry.startTime < t0) continue;
+                gcMs += entry.duration;
+                gcCount++;
+            }
+        };
+        // GC entries are delivered asynchronously. Observe only this probe's
+        // short window; never retain a global observer or force a collection.
+        try {
+            const supported = (PerformanceObserver as { supportedEntryTypes?: readonly string[] }).supportedEntryTypes;
+            if (supported?.includes("gc")) {
+                observer = new PerformanceObserver(list => account(list.getEntries()));
+                observer.observe({ entryTypes: ["gc"] });
+            }
+        } catch { observer?.disconnect(); observer = undefined; }
+        setImmediate(() => { immediate = performance.now(); }).unref();
+        // One short, unref'ed probe, not a permanent heartbeat. Even a stalled
+        // event loop reports its delay on the first timer callback it can run.
+        setTimeout(() => {
+            try {
+                const elapsed = performance.now() - t0;
+                if (observer) account(observer.takeRecords());
+                const end = process.resourceUsage();
+                const { active, idle } = performance.eventLoopUtilization(loop);
+                const cpu = (end.userCPUTime - usage.userCPUTime + end.systemCPUTime - usage.systemCPUTime) / 1000;
+                log("info", `[dsh-yield-ms] postAtMs=${postAtMs} immediate=${span(t0, immediate)} elapsed=${elapsed.toFixed(1)}` +
+                    ` timerLag=${Math.max(0, elapsed - 100).toFixed(1)} active=${active.toFixed(1)} idle=${idle.toFixed(1)}` +
+                    ` cpu=${cpu.toFixed(1)} majorFaults=${end.majorPageFault - usage.majorPageFault} fsRead=${end.fsRead - usage.fsRead}` +
+                    ` gcObserved=${Number(!!observer)} gcCount=${gcCount} gcMs=${gcMs.toFixed(1)}`);
+            } catch { /* process counters can be unavailable on embedded hosts */ }
+            finally { observer?.disconnect(); }
+        }, 100).unref();
+    } catch { /* counters are optional */ }
+}
+
 export async function handle(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -205,6 +271,9 @@ export async function handle(
     initialWatcherPid: number | null,
     adminCtx: Parameters<typeof handleAdminRoute>[2],
 ): Promise<void> {
+    // Android suspend can skew timeOrigin + now() across processes. Only durations use the monotonic clock.
+    const httpAtMs = Date.now();
+    const httpAt = performance.now();
     const admission = new DecodedRequestAdmission();
     const decodingAbort = new AbortController();
     const close = () => { if (!res.writableEnded) decodingAbort.abort(); };
@@ -223,7 +292,7 @@ export async function handle(
                 return;
             }
             await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal));
+                handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs));
             return;
         }
         // #3248 capabilities probe: GET on the turn path (loopback-gated like
@@ -315,7 +384,7 @@ export async function handle(
                     return;
                 }
                 await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
+                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
                 return;
             }
             // Marker'd but full-resend: replay through the normal pipeline with
@@ -325,10 +394,10 @@ export async function handle(
             delete replayHeaders[INCREMENTAL_TURN_MARKER_HEADER];
             const replay = Readable.from([raw]) as unknown as http.IncomingMessage;
             Object.assign(replay, { method: req.method, url: req.url, headers: replayHeaders, socket: req.socket });
-            await handleRequest(replay, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal);
+            await handleRequest(replay, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs);
             return;
         }
-        await handleRequest(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal);
+        await handleRequest(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal, httpAt, httpAtMs);
     } finally {
         res.removeListener("close", close);
         admission.release();
@@ -373,7 +442,11 @@ async function handleRequest(
     adminCtx: Parameters<typeof handleAdminRoute>[2],
     admission: DecodedRequestAdmission,
     decodingSignal: AbortSignal,
+    httpAt: number,
+    httpAtMs: number,
 ): Promise<void> {
+    const handlerAtMs = Date.now();
+    const handlerAt = performance.now();
     // #1073/#3245: an absolute-form request addressed to THIS instance's own
     // endpoint is a fetch of us, not a tunnel — strip the authority so every
     // downstream stage (admin gate, /bili/ tunnel admission, protocol detection)
@@ -387,7 +460,22 @@ async function handleRequest(
     // trusted-origin gate; it answers admin requests itself, and non-admin
     // traffic falls through to the proxy pipeline below.
     await handleAdminRoute(req, res, adminCtx);
-    if (res.writableEnded) return;
+    if (res.writableEnded) {
+        // A status read can itself run the compression engine. Log only a fixed
+        // category, never the query (conversation id), path or request headers.
+        if (opts.log && isManagementPath(req.url)) {
+            const elapsed = performance.now() - handlerAt;
+            if (elapsed >= 50) {
+                const path = req.url?.split("?", 1)[0];
+                const kind = path === "/__bili/plugin/status" ? (req.method === "HEAD" ? "prewarm" : "panel")
+                    : path === "/__bili/status" ? "status" : "other";
+                try {
+                    log("info", `[admin-slow-ms] kind=${kind} httpAtMs=${httpAtMs} total=${elapsed.toFixed(1)}`);
+                } catch { /* response is already complete */ }
+            }
+        }
+        return;
+    }
 
     // NOTE: WebSocket upgrades are answered by the dedicated 'upgrade' listener
     // in startServer() (above), which is the only reliable path — Node routes
@@ -678,9 +766,27 @@ async function handleRequest(
             res.end(JSON.stringify({ error: "responses-inc-resync", reason }));
         }
     };
+    const messagesIncBaseCountRaw = headerValue(req, MESSAGES_INC_BASE_COUNT_HEADER);
+    const messagesIncBaseHash = headerValue(req, MESSAGES_INC_BASE_HASH_HEADER);
+    const messagesIncMode = headerValue(req, MESSAGES_INC_MODE_HEADER);
+    const messagesIncDelta = messagesIncBaseCountRaw !== undefined || messagesIncMode !== undefined || messagesIncBaseHash !== undefined;
+    const sendMessagesIncResync = (reason: string): void => {
+        log("info", `[messages-inc-delta] 409 resync (${reason}) mode=${messagesIncMode ?? "?"} base=${messagesIncBaseCountRaw ?? "?"}`);
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+            res.writeHead(409, {
+                "content-type": "application/json",
+                [MESSAGES_INC_RESYNC_HEADER]: "1",
+            });
+            res.end(JSON.stringify({ error: "messages-inc-resync", reason }));
+        }
+    };
     if (passthroughMark) {
         if (responsesIncDelta) {
             sendResponsesIncResync("passthrough-mark");
+            return;
+        }
+        if (messagesIncDelta) {
+            sendMessagesIncResync("passthrough-mark");
             return;
         }
         // #2709: ...except the compaction guard. dsh's background compaction is
@@ -748,6 +854,10 @@ async function handleRequest(
             sendResponsesIncResync("hop-marker");
             return;
         }
+        if (messagesIncDelta) {
+            sendMessagesIncResync("hop-marker");
+            return;
+        }
         const selfLoop = hopMarker === instanceId;
         log("warn", selfLoop
             ? `[chain] inbound request carries THIS instance's ${BILI_HOP_HEADER} marker (${hopMarker}) — self-loop detected. Passing through without processing; check your upstream config (it may point back to this instance).`
@@ -790,6 +900,10 @@ async function handleRequest(
             sendResponsesIncResync("bypass");
             return;
         }
+        if (messagesIncDelta) {
+            sendMessagesIncResync("bypass");
+            return;
+        }
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
         await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
@@ -810,7 +924,33 @@ async function handleRequest(
     let deferredMsgCount = 0;
     let responsesFastpathHit: ResponsesPrefixFastpathHit | undefined;
     let responsesFastpathRawTextComparable: boolean | undefined;
-    if (responsesIncDelta) {
+    let anthropicFastpathHit: AnthropicPrefixFastpathHit | undefined;
+    let anthropicReprepareSnapshot: AnthropicReprepareSnapshot | undefined;
+    let anthropicFastpathRawTextComparable: boolean | undefined;
+    if (messagesIncDelta) {
+        if (protocol !== "anthropic" || wireFamily !== null || countTokens || bodyBuffer.length === 0 || !isMessagesIncrementalEnabled() || !isAnthropicPrefixCacheEnabled()) {
+            sendMessagesIncResync("ineligible");
+            return;
+        }
+        if (egressPlaneGateOn()) {
+            sendMessagesIncResync("egress-plane");
+            return;
+        }
+        const convHint = pluginConversationHeader(req.headers);
+        const baseCount = Number(messagesIncBaseCountRaw);
+        const deltaHit = tryMatchAnthropicIncrementalDelta(bodyBuffer, convHint, baseCount, messagesIncBaseHash ?? "");
+        if (deltaHit === null) {
+            sendMessagesIncResync("cache-miss");
+            return;
+        }
+        anthropicFastpathHit = deltaHit;
+        anthropicFastpathRawTextComparable = deltaHit.entry.prefixRawTextComparable && isComparableWireHistory(deltaHit.tailMessages);
+        parsed = {
+            ...deltaHit.envelope,
+            messages: deltaHit.entry.prefixPostStripMessages.concat(deltaHit.tailMessages),
+        };
+        log("info", `[${convHint ?? "?"}] [messages-inc-delta] HIT mode=${messagesIncMode ?? "?"} base=${baseCount} tail=${deltaHit.tailMessages.length} in=${bodyBuffer.length}B parse=${deltaHit.parseMs}ms`);
+    } else if (responsesIncDelta) {
         if (protocol !== "responses" || wireFamily !== null || responsesCompact || countTokens || bodyBuffer.length === 0 || !isResponsesIncrementalEnabled() || !isResponsesPrefixCacheEnabled()) {
             sendResponsesIncResync("ineligible");
             return;
@@ -848,7 +988,7 @@ async function handleRequest(
             };
         }
     }
-    if (responsesFastpathHit === undefined && protocol && bodyBuffer.length > 0) {
+    if (responsesFastpathHit === undefined && anthropicFastpathHit === undefined && protocol && bodyBuffer.length > 0) {
         bodyText = bodyBuffer.toString("utf8");
         // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
         // plugin-lane resend whose conversation array the fastpath/delta lane
@@ -898,8 +1038,10 @@ async function handleRequest(
     // withoutDshClientExtensions + src/rollout.ts.
     if (!featureEnabled("passDshExtensions")) parsed = withoutDshClientExtensions(parsed);
     // Capture the raw-wire verdict before unwrapping or preparing can mutate
-    // parsed. Only these scalars are needed for the post-forward bookkeeping.
-    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, responsesFastpathRawTextComparable, responsesFastpathHit !== undefined) : undefined;
+    // parsed. Only these scalars are needed for the post-forward bookkeeping;
+    // wireHash is materialized lazily post-forward (before bodyBuffer drops),
+    // avoiding a ~60 ms synchronous SHA-256 over multi-MiB bodies in prePrep.
+    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, responsesFastpathRawTextComparable ?? anthropicFastpathRawTextComparable, true) : undefined;
     // Only Claude Code answers the decline by dropping threads. It defers MCP tools behind tool
     // search, so its bili MCP registration (keyed by its session id) counts when the tools are off the wire.
     const ccSessionId = req.headers["x-claude-code-session-id"];
@@ -1000,7 +1142,18 @@ async function handleRequest(
         ? (responsesFastpathHit.entry.prefixMayCarryImages
             || bodyMightCarryImages(responsesFastpathHit.tailJsonText, "responses")
             || bodyMightCarryImages(responsesFastpathHit.envelopeJsonText, "responses"))
-        : (protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false);
+        : anthropicFastpathHit !== undefined
+            ? (anthropicFastpathHit.entry.prefixMayCarryImages
+                || bodyMightCarryImages(anthropicFastpathHit.tailMessagesJson, "anthropic"))
+            : (protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false);
+    // Over-approximating probe for imageTokensInParsedBody (includes remote image
+    // URLs, Anthropic redacted_thinking/document, OpenAI file, #3398 opaque parts).
+    const bodyMayCarryImageTokens = responsesFastpathHit !== undefined
+        ? true
+        : anthropicFastpathHit !== undefined
+            ? (anthropicFastpathHit.entry.prefixMayCarryImageTokens
+                || bodyHasImagesProbe("anthropic", anthropicFastpathHit.tailMessagesJson))
+            : (protocol !== null && bodyText !== undefined ? bodyHasImagesProbe(protocol, bodyText) : true);
     // #5403/#5418: the plugin full-resend watermark fastpath (prepare-openai) needs
     // the raw body text. #4753 released it unconditionally, which silently disabled
     // the fastpath (its bodyText !== undefined gate could never fire). Keep the text
@@ -1061,6 +1214,10 @@ async function handleRequest(
             if (chainCtx.verdict !== "none") {
                 if (responsesIncDelta) {
                     sendResponsesIncResync(`chain-${chainCtx.verdict}`);
+                    return;
+                }
+                if (messagesIncDelta) {
+                    sendMessagesIncResync(`chain-${chainCtx.verdict}`);
                     return;
                 }
                 const sel = chainCtx.selected;
@@ -2104,6 +2261,10 @@ async function handleRequest(
             sendResponsesIncResync("session-mismatch");
             return;
         }
+        if (messagesIncDelta && anthropicFastpathHit !== undefined && anthropicFastpathHit.entry.sessionId !== sessionId) {
+            sendMessagesIncResync("session-mismatch");
+            return;
+        }
         if (protocol === "anthropic" && anthropicBetaMessageThreads(req.headers)) {
             const baseId = sessionId.split("|sub:")[0];
             if (!messageThreadsWarned.has(baseId)) {
@@ -2247,19 +2408,52 @@ async function handleRequest(
         // as 50K). Latest wins: history grows monotonically within a session
         // and shrinks after native compaction boundaries, which is when the
         // re-send really gets cheaper.
+        let computedMessagesTokens = 0;
+        let computedImageTotals: { key: string; prior: number } | undefined;
         if (parsed !== null && typeof parsed === "object") {
             const billing = imageBillingFor(opts, upstreamOrigin);
             const cap = imageTokenCapFor(opts, upstreamOrigin);
             const imgKey = `${billing}:${cap ?? ""}`;
-            const rawBodyTokens = responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixRawInputTokens !== undefined
-                ? estimateRawBodyTokens({ ...responsesFastpathHit.envelope, input: [] })
+            // On large image-free payloads (>512 KiB), rawInputTokens is only a
+            // session-GC rebuild-cost signal (#1082); walking the entire parsed
+            // AST with defaultCountTokens adds ~700–900 ms to prePrep on 80 MiB
+            // histories. When !bodyMayCarryImages, bytes/3 is a non-undercounting
+            // upper bound even for 100% 3-byte UTF-8 CJK text (defaultCountTokens
+            // prices CJK at 1 tok/3B and ASCII at 1 tok/4B), so large uncompressed
+            // histories can never falsely fall under BILI_SESSION_GC_MAX_TOKENS.
+            let rawBodyTokens: number;
+            if (responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixRawInputTokens !== undefined) {
+                rawBodyTokens = estimateRawBodyTokens({ ...responsesFastpathHit.envelope, input: [] })
                     + responsesFastpathHit.entry.prefixRawInputTokens
-                    + estimateResponsesInputArrayTokens(responsesFastpathHit.tailItems)
-                : estimateRawBodyTokens(parsed);
-            const rawImgTokens = responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixImageTotals?.key === imgKey
-                ? responsesFastpathHit.entry.prefixImageTotals.prior
-                    + imageTokensInParsedBody("responses", { input: responsesFastpathHit.tailItems }, billing, cap)
-                : imageTokensInParsedBody(protocol, parsed, billing, cap);
+                    + estimateResponsesInputArrayTokens(responsesFastpathHit.tailItems);
+            } else if (anthropicFastpathHit !== undefined) {
+                const tailMessagesTokens = estimateRawBodyTokens({ messages: anthropicFastpathHit.tailMessages });
+                const envelopeTokens = estimateRawBodyTokens({ ...anthropicFastpathHit.envelope, messages: [] });
+                computedMessagesTokens = anthropicFastpathHit.entry.prefixMessagesTokens + tailMessagesTokens;
+                rawBodyTokens = computedMessagesTokens + envelopeTokens;
+            } else {
+                rawBodyTokens = (!bodyMayCarryImages && bodyBuffer.length > 512_000)
+                    ? Math.ceil(bodyBuffer.length / 3)
+                    : estimateRawBodyTokens(parsed);
+                if (protocol === "anthropic") {
+                    const envelopeTokens = estimateRawBodyTokens({ ...(parsed as Record<string, unknown>), messages: [] });
+                    computedMessagesTokens = Math.max(0, rawBodyTokens - envelopeTokens);
+                }
+            }
+            const rawImgTokens = !bodyMayCarryImageTokens
+                ? 0
+                : responsesFastpathHit !== undefined && responsesFastpathHit.entry.prefixImageTotals?.key === imgKey
+                    ? responsesFastpathHit.entry.prefixImageTotals.prior
+                        + imageTokensInParsedBody("responses", { input: responsesFastpathHit.tailItems }, billing, cap)
+                    : anthropicFastpathHit !== undefined
+                        ? (anthropicFastpathHit.entry.prefixImageTotals?.key === imgKey
+                            ? anthropicFastpathHit.entry.prefixImageTotals.prior
+                                + imageTokensInParsedBody("anthropic", { messages: anthropicFastpathHit.tailMessages }, billing, cap)
+                            : imageTokensInParsedBody("anthropic", parsed, billing, cap))
+                        : imageTokensInParsedBody(protocol, parsed, billing, cap);
+            if (protocol === "anthropic") {
+                computedImageTotals = { key: imgKey, prior: rawImgTokens };
+            }
             session.metadata.rawInputTokens = rawBodyTokens + rawImgTokens;
         }
         let deferredIdentifiedChain: unknown[] | null = null;
@@ -3180,6 +3374,10 @@ async function handleRequest(
                 sendResponsesIncResync("side-request");
                 return;
             }
+            if (messagesIncDelta) {
+                sendMessagesIncResync("side-request");
+                return;
+            }
             const sideReason = sideLane.reason;
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
             // #1897: a demoted request was mutated (tools stripped) — re-serialize
@@ -3500,6 +3698,7 @@ async function handleRequest(
         // acquireInFlight must precede the lock so evictOldest() cannot flush
         // this session between getSession and lock acquisition (inFlight===0
         // window). Released in the outer finally after forward completes.
+        let dshPost: { start: number; postAtMs: number; locked?: number; remembered?: number } | undefined;
         acquireInFlight(session);
         try {
             // #970: lock covers ONLY the fast state-mutating prep (prepare +
@@ -3529,6 +3728,12 @@ async function handleRequest(
                 respondFailFast: boolean,
                 overflowWindow?: number,
             ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow) => {
+                // Capture under the session lock, before the first prepare stamps the new lane.
+                const previousLane = session.metadata.lastLaneKey;
+                const dshWireSwitch = pluginMode && pluginAgent === "dsh" && (
+                    (previousLane === "responses" && protocol === "anthropic") ||
+                    (previousLane === "anthropic" && protocol === "responses")
+                );
                 let projectedIncomingImages: IncomingImageCandidate[] | undefined;
                 let projectedIncomingImagesIndexed = false;
                 const runPrepareInner = async (): Promise<Prepared> => {
@@ -3602,16 +3807,35 @@ async function handleRequest(
                     // before applyImageRescaleItems, so skip the duplicate
                     // pre-prepare responsesToCore pass here.
                     const deferResponsesImageIndex = protocol === "responses" && !responsesCompact;
-                    const reuseIncomingImageIndex = deferResponsesImageIndex
+                    const imagePass: AnthropicImagePass | undefined = protocol === "anthropic" && bodyMayCarryImages && pluginMode && pluginAgent === "dsh" ? {} : undefined;
+                    const anthropicReuseIncomingImageIndex =
+                        protocol === "anthropic"
+                        && !dshWireSwitch
+                        && session.incomingImageIndex !== undefined
+                        && (
+                            (
+                                anthropicFastpathHit !== undefined
+                                && anthropicFastpathHit.entry.sessionId === session.id
+                                && !bodyMightCarryImages(anthropicFastpathHit.tailMessagesJson, "anthropic")
+                            )
+                            || anthropicReprepareSnapshot !== undefined
+                        );
+                    const reuseIncomingImageIndex = (
+                        deferResponsesImageIndex
                         && responsesFastpathHit !== undefined
                         && responsesFastpathHit.entry.sessionId === session.id
                         && session.incomingImageIndex !== undefined
-                        && session.incomingImageIndex.size > 0;
+                        && session.incomingImageIndex.size > 0
+                    ) || anthropicReuseIncomingImageIndex;
                     if (protocol && !countTokens) {
                         if (!reuseIncomingImageIndex) {
                             session.incomingImageIndex = bodyMayCarryImages && !deferResponsesImageIndex
-                                ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
+                                ? buildIncomingImageIndex(parsed, protocol, session.state, session.id, imagePass)
                                 : new Map<string, IndexedImage[]>();
+                        } else if (anthropicReuseIncomingImageIndex) {
+                            // Delta tail has no images (or pass 2 reprepare already indexed this
+                            // request on pass 1); skip the post-prepare full-history image refresh.
+                            projectedIncomingImagesIndexed = true;
                         }
                         if (session.lastImgPrune === undefined || Date.now() - session.lastImgPrune > 60_000) {
                             session.lastImgPrune = Date.now();
@@ -3651,8 +3875,10 @@ async function handleRequest(
                     }
                     const fpHit = responsesFastpathHit;
                     const fpSeed = responsesSeedCtx;
+                    const afpHit = anthropicFastpathHit;
                     responsesFastpathHit = undefined;
                     responsesSeedCtx = undefined;
+                    anthropicFastpathHit = undefined;
                     // #6181 B3: a PLUGIN-lane chained round whose input
                     // carries no ARRAY content (absent or empty — a
                     // bare-string input is admitted too: the provider
@@ -3734,7 +3960,17 @@ async function handleRequest(
                         }
                     }
                     const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, respondFailFast)
+                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, respondFailFast, imagePass, {
+                            hit: afpHit,
+                            reprepareSnapshot: anthropicReprepareSnapshot,
+                            onReprepareSnapshot: (snap) => { anthropicReprepareSnapshot = snap; },
+                            rawBodyBytes: bodyBuffer.length,
+                            rawTextComparable: rawWireMetadata?.textComparable,
+                            bodyMayCarryImages,
+                            bodyMayCarryImageTokens,
+                            rawMessagesTokens: computedMessagesTokens,
+                            rawImageTotals: computedImageTotals,
+                        })
                         : protocol === "openai"
                           ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, respondFailFast)
                           : pureChainContinuation
@@ -3753,6 +3989,7 @@ async function handleRequest(
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
                     preparedOut.model = requestModel;
+                    if (imagePass) projectedIncomingImages = imagePass.candidates;
                     // #6181 B3: the compact-passthrough base hard-codes
                     // resetAfterSuccess — which schedules a native-compaction
                     // REBASE for the next Responses turn (reconcileNative-
@@ -4053,6 +4290,15 @@ async function handleRequest(
                         gcDumpDirIfConfigured(rawDir);
                     } catch (err) { logDumpFailure("INCOMING dump", err); }
                 }
+                // A cross-wire rewrite can remap the whole ledger. Don't start a
+                // billable fetch and then block its stream on the RTT commit.
+                if (dshWireSwitch && prepared?.deferredDurabilityCommit) {
+                    const start = performance.now();
+                    log("info", `[dsh-switch-commit] begin ${previousLane} -> ${protocol} rows=${prepared.originalMessages.length}`);
+                    flushPendingDurability(session);
+                    prepared.deferredDurabilityCommit = undefined;
+                    log("info", `[dsh-switch-commit] end took=${Math.round(performance.now() - start)}ms`);
+                }
                 // #4528: last local-processing yield before the upstream
                 // forward — anything that queued during the turn is served
                 // here rather than behind the response stream setup.
@@ -4108,6 +4354,11 @@ async function handleRequest(
                         sendResponsesIncResync("signed-passthrough");
                         return;
                     }
+                    if (messagesIncDelta) {
+                        forwarded = true;
+                        sendMessagesIncResync("signed-passthrough");
+                        return;
+                    }
                     clearSignedRefusal(guardScheme);
                     log("warn", `[signed-passthrough] built-in-scheme request without a working re-sign arm forwarded byte-untouched, no compression (#1884 escape hatch via resign["sdk-hmac-sha256"].passthrough / BILI_RESIGN_PASSTHROUGH — the user has acknowledged this link runs uncompressed)`);
                     forwarded = true;
@@ -4143,6 +4394,10 @@ async function handleRequest(
             } catch (err) {
                 if (err instanceof ResponsesIncResyncError) {
                     sendResponsesIncResync(err.reason);
+                    return;
+                }
+                if (err instanceof MessagesIncResyncError) {
+                    sendMessagesIncResync(err.reason);
                     return;
                 }
                 if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
@@ -4208,11 +4463,12 @@ async function handleRequest(
                 try {
                     await forward(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
                         logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound);
-                        if (protocol === "responses") {
+                        if (protocol === "responses" || (protocol === "anthropic" && pluginMode && pluginAgent === "dsh" && opts.log)) {
                             const totalMs = Math.round(performance.now() - reqT0);
                             if (totalMs >= 500) {
                                 const prepDetail = pendingForward.prepared?.phaseTimingSummary ? ` (${pendingForward.prepared.phaseTimingSummary})` : "";
-                                log("info", `[${session.id}] [responses-timing] total=${totalMs}ms read=${Math.round(tReadEnd - reqT0)}ms parse=${Math.round(tParseEnd - tReadEnd)}ms prePrep=${Math.round(tPrepStart - tParseEnd)}ms prep=${Math.round(tPrepEnd - tPrepStart)}ms${prepDetail} preflight=${Math.round(tPreflightEnd - tPrepEnd)}ms`);
+                                const tag = protocol === "responses" ? "responses-timing" : "dsh-anthropic-timing";
+                                log("info", `[${session.id}] [${tag}] total=${totalMs}ms read=${Math.round(tReadEnd - reqT0)}ms parse=${Math.round(tParseEnd - tReadEnd)}ms prePrep=${Math.round(tPrepStart - tParseEnd)}ms prep=${Math.round(tPrepEnd - tPrepStart)}ms${prepDetail} preflight=${Math.round(tPreflightEnd - tPrepEnd)}ms`);
                             }
                         }
                         startDeferredIdentifiedChain();
@@ -4231,22 +4487,54 @@ async function handleRequest(
                 // plugin tool call sees a consistent window.
                 if (pendingForward.prepared) {
                     const preparedToRemember = pendingForward.prepared;
-                    await withSessionLock(session, () => rememberPluginMessages(sessionId, preparedToRemember.processedMessages, preparedToRemember.originalMessages, preparedToRemember.nudge, rawWireMetadata));
+                    if (opts.log && pluginMode && pluginAgent === "dsh" && protocol === "responses" && preparedToRemember.originalMessages.length >= 1024) {
+                        dshPost = { start: performance.now(), postAtMs: Date.now() };
+                    }
+                    await withSessionLock(session, () => {
+                        if (dshPost) dshPost.locked = performance.now();
+                        rememberPluginMessages(sessionId, preparedToRemember.processedMessages, preparedToRemember.originalMessages, preparedToRemember.nudge, rawWireMetadata);
+                        if (dshPost) dshPost.remembered = performance.now();
+                    });
                 }
             }
         } finally {
+            const releaseAtMs = dshPost ? Date.now() : 0;
+            const releaseAt = dshPost ? performance.now() : 0;
             releaseInFlight(session);
+            if (dshPost?.locked !== undefined && dshPost.remembered !== undefined) {
+                const released = performance.now();
+                // Local clocks only; no session IDs or telemetry headers. A
+                // previous request can still occupy this loop after SSE EOF.
+                try {
+                    log("info", `[dsh-post-ms] handlerAtMs=${handlerAtMs} preRead=${(reqT0 - handlerAt).toFixed(1)}` +
+                        ` postAtMs=${dshPost.postAtMs} lock=${(dshPost.locked - dshPost.start).toFixed(1)}` +
+                        ` remember=${(dshPost.remembered - dshPost.locked).toFixed(1)} releaseAtMs=${releaseAtMs} release=${(released - releaseAt).toFixed(1)}` +
+                        ` httpAtMs=${httpAtMs} entry=${(handlerAt - httpAt).toFixed(1)}`);
+                } catch { /* never skip idle maintenance for a log failure */ }
+            }
             // #4788 D2: request-end boundary — nothing in this process holds
             // session state anymore, so run the durable-revision-gated idle
             // spill here (it self-verifies every invariant and skips silently
             // when unsafe). Fire-and-forget on purpose: idle upkeep must never
             // delay or perturb the response path.
-            void getStore().spillBetweenTurns(session).catch(() => { /* idle upkeep */ });
+            if (dshPost) {
+                const timing: IdleSpillTiming = {};
+                const idleAtMs = Date.now();
+                const started = performance.now();
+                const pending = getStore().spillBetweenTurns(session, timing);
+                observeDshIdle(log, dshPost.postAtMs, started, idleAtMs, timing, pending);
+            } else {
+                void getStore().spillBetweenTurns(session).catch(() => { /* idle upkeep */ });
+            }
         }
     }
     if (!prepared && !forwarded) {
         if (responsesIncDelta) {
             sendResponsesIncResync("unprepared-fallback");
+            return;
+        }
+        if (messagesIncDelta) {
+            sendMessagesIncResync("unprepared-fallback");
             return;
         }
         if (protocol === null && !opts.passthrough && !routePassthrough && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {

@@ -431,6 +431,15 @@ const STALE_COLD_LOAD_WARN_MIN = 30;
 // #5408: how often the frozen-skip ERROR may repeat per session.
 const FROZEN_SKIP_NOTICE_COOLDOWN_MS = 10 * 60_000;
 
+/** Local phase boundaries only. A missing mark means its gate did not run. */
+export interface IdleSpillTiming {
+    flushed?: number;
+    checked?: number;
+    folding?: number;
+    folded?: number;
+    dropped?: number;
+}
+
 export class SessionStore {
     /** #5188: args of the SYNCHRONOUS first-open path only. When that path ran
      *  and failed, the save path retries maybeOpen on a cooldown; intentional
@@ -612,7 +621,7 @@ export class SessionStore {
      *  (armed from enqueue until settle). afterNextFlush must treat these as
      *  pending — otherwise a waiter armed AFTER the debounce arm was consumed
      *  would see "nothing queued" even though its proof is mid-write. */
-    private readonly saveWritesInFlight = new Set<string>();
+    private readonly saveWritesInFlight = new Map<string, { count: number; ok: boolean }>();
     /** #4788 D2/D1-A: revisionEpoch covered by a durable DISK copy per id —
      *  stamped only by (a) successful save settles and (b) cold loads (a load
      *  IS a disk proof; a fresh stamp also retires any stamp belonging to a
@@ -3797,7 +3806,7 @@ export class SessionStore {
             const proofRevision = peekSession(id)?.revisionEpoch;
             // Errors are logged inside the kernel write chain; swallowing here
             // keeps a failed timer write from becoming an unhandledRejection.
-            this.saveWritesInFlight.add(id);
+            this.beginSaveWrite(id);
             void this.withPreoomSnapshot(id, peekSession(id)?.meta, () => this.store.writeNow(id, armed.build)).then(() => {
                 this.stampOwnWrite(id); // #3406: the write LANDED — prove our bytes are on disk
                 if (armed.rec) this.noteMetaFp(id, armed.rec.metadata ?? {}); // #5506: debounced save landed
@@ -3813,12 +3822,11 @@ export class SessionStore {
             }).catch(() => {
                 this.lastSaveLanded.set(id, false);
             }).finally(() => {
-                this.saveWritesInFlight.delete(id);
                 // #5155/#4788 D2: settle waiters even on failure — waiting on a
                 // flush must never wedge a caller past a failed write (the next
                 // turn re-arms the whole path anyway). The verdict tells spill
                 // callers whether a landing proof actually exists.
-                this.drainFlushWaiters(id, this.lastSaveLanded.get(id) === true);
+                this.endSaveWrite(id, this.lastSaveLanded.get(id) === true);
             });
         }, this.debounceMs);
         // #4788: the debounce timer is host-owned periodic upkeep and must not
@@ -3856,7 +3864,29 @@ export class SessionStore {
         });
     }
 
+    // Immediate and debounced writes share the same kernel chain. Track
+    // enqueued writes, not just the active builder: a Set loses the second
+    // write at the first settle, and a stale entry wedges idle spill forever.
+    private beginSaveWrite(id: string): void {
+        const batch = this.saveWritesInFlight.get(id);
+        if (batch) batch.count++;
+        else this.saveWritesInFlight.set(id, { count: 1, ok: true });
+    }
+
+    private endSaveWrite(id: string, ok: boolean): void {
+        const batch = this.saveWritesInFlight.get(id)!;
+        batch.ok &&= ok;
+        if (--batch.count !== 0) return;
+        this.saveWritesInFlight.delete(id);
+        this.drainFlushWaiters(id, batch.ok);
+    }
+
     private drainFlushWaiters(sessionId: string, ok: boolean): void {
+        const pending = this.saveWritesInFlight.get(sessionId);
+        if (pending) {
+            pending.ok &&= ok;
+            return;
+        }
         const ws = this.flushWaiters.get(sessionId);
         if (!ws) return;
         this.flushWaiters.delete(sessionId);
@@ -3892,7 +3922,7 @@ export class SessionStore {
      *  TODO(owner). The content store became droppable in phase 2
      *  (dropResidentContentStore). Errors are swallowed by design: this is idle
      *  upkeep at a request boundary, never caller-critical. */
-    async spillBetweenTurns(session: Session): Promise<void> {
+    async spillBetweenTurns(session: Session, timing?: IdleSpillTiming): Promise<void> {
         if (session.inFlight > 0) return;
         let landed: boolean;
         try {
@@ -3900,6 +3930,7 @@ export class SessionStore {
         } catch {
             return;
         }
+        if (timing) timing.flushed = performance.now();
         if (!landed) return;
         if (session.inFlight > 0) return; // re-check across the await
         const cap = sessionResidentHardMaxBytes();
@@ -3910,7 +3941,8 @@ export class SessionStore {
                 this.log("warn", `[persist] ${session.id}: resident estimate ${sessionWeight(session)} B exceeds the per-session hard cap ${cap} B (#4788 D1-A) — discharging droppable fields back to disk now, including pool-exempt sessions; remainder (state/transient) is non-droppable`);
             }
         }
-        this.runIdleSpill(session);
+        if (timing) timing.checked = performance.now();
+        this.runIdleSpill(session, timing);
     }
 
     /** #4788 D2: post-settle discharge shared by every save-settle path
@@ -3925,7 +3957,7 @@ export class SessionStore {
         this.runIdleSpill(s);
     }
 
-    private runIdleSpill(session: Session): void {
+    private runIdleSpill(session: Session, timing?: IdleSpillTiming): void {
         if (session.inFlight > 0) return;
         // Disk-proof gate: durableRevision EQUAL to the live epoch means every
         // markDirty since the last disk proof has itself landed, so all four
@@ -3934,10 +3966,13 @@ export class SessionStore {
         // (convergeToDisk and the drop internals are untouched — invariant #3:
         // stampOwnWrite always precedes any drop, as here.)
         if (this.durableRevision.get(session.id) !== (session.revisionEpoch ?? 0)) return;
+        if (timing) timing.folding = performance.now();
         this.foldResidentTail(session);
+        if (timing) timing.folded = performance.now();
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
         this.dropResidentContentStore(session);
+        if (timing) timing.dropped = performance.now();
     }
 
     /** #4788 D2/D1-A: stamp that the disk copy of id now covers the given
@@ -4006,24 +4041,24 @@ export class SessionStore {
         // durability arm — clear it so it cannot pin state after eviction.
         this.durabilityArms.delete(session.id);
         const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the chain builds
-        this.saveWritesInFlight.add(session.id);
+        this.beginSaveWrite(session.id);
         const rec: { v: PersistedSession | null } = { v: null };
+        let landed = false;
         try {
             await this.withPreoomSnapshot(session.id, session.meta, () => this.store.writeNow(session.id, () => { const r = this.guardedBuild(session)(); rec.v = r; return r; }));
-        } catch (err) {
-            this.saveWritesInFlight.delete(session.id);
-            throw err;
+            this.stampOwnWrite(session.id); // #3406: the write LANDED — prove our bytes are on disk
+            if (rec.v) this.noteMetaFp(session.id, rec.v.metadata ?? {}); // #5506: immediate save landed
+            this.maybeCutForkBase(session);
+            this.noteDurable(session.id, proofRevision);
+            this.lastSaveLanded.set(session.id, true);
+            this.foldResidentTail(session);
+            this.dropResidentBlockContents(session);
+            this.dropResidentMetadata(session);
+            this.dropResidentContentStore(session);
+            landed = true;
+        } finally {
+            this.endSaveWrite(session.id, landed);
         }
-        this.stampOwnWrite(session.id); // #3406: the write LANDED — prove our bytes are on disk
-        if (rec.v) this.noteMetaFp(session.id, rec.v.metadata ?? {}); // #5506: immediate save landed
-        this.maybeCutForkBase(session);
-        this.noteDurable(session.id, proofRevision);
-        this.lastSaveLanded.set(session.id, true);
-        this.foldResidentTail(session);
-        this.dropResidentBlockContents(session);
-        this.dropResidentMetadata(session);
-        this.dropResidentContentStore(session);
-        this.drainFlushWaiters(session.id, true);
     }
 
     /** #5874 P2-final: the IN-REQUEST snapshot application — persist the
@@ -5029,20 +5064,14 @@ function boundedFoldedSnapshot(session: Session): CoreMessage[] | undefined {
     if (!msgs || msgs.length === 0) return undefined;
     const budget = persistTailTokens();
     if (budget === 0) return undefined;
-    let view = prune(msgs, session.state);
-    let total = 0;
-    for (const m of view) total += defaultCountTokens(m.text ?? "");
-    if (total > budget) {
-        let acc = 0;
-        let start = 0;
-        for (let i = view.length - 1; i >= 0; i--) {
-            acc += defaultCountTokens(view[i]!.text ?? "");
-            if (acc > budget) {
-                start = Math.min(i + 1, view.length - 1);
-                break;
-            }
-        }
-        if (start > 0) view = view.slice(start);
+    const view = prune(msgs, session.state);
+    // Counts are non-negative: once the newest suffix overflows, no earlier
+    // message can fit. Avoid tokenizing the discarded prefix (and counting
+    // the retained suffix twice) on both durable saves and idle discharge.
+    let acc = 0;
+    for (let i = view.length - 1; i >= 0; i--) {
+        acc += defaultCountTokens(view[i]!.text ?? "");
+        if (acc > budget) return view.slice(Math.min(i + 1, view.length - 1));
     }
     return view;
 }

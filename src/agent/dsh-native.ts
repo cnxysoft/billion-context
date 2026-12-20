@@ -46,6 +46,7 @@
 // boundary is left to the kernel's natural ingest diff (#395 gap, acceptable:
 // manual /compact is rare and auto mode is off).
 
+import { channel } from "node:diagnostics_channel";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -63,7 +64,7 @@ import { decodeRequestBody } from "../content-encoding.js";
 import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
-import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, isModelApiUrl, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, outgoingHeadersOf, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
+import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, isModelApiUrl, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, outgoingHeadersOf, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState, type TakeoverGateTiming } from "./native-intercept.js";
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
@@ -75,6 +76,7 @@ import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, incrementalCacheRetouchEnabled, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { hasAnyPendingResponsesSlice, isEligibleResponsesIncUrl, isResponsesIncrementalEnabled, normalizeUpstreamUrlKey, RESPONSES_BEFORE_STRINGIFY_SYMBOL, RESPONSES_INC_MODE_HEADER, RESPONSES_INC_TURN_HEADER, ResponsesIncrementalClient, type ResponsesBeforeStringifyContext } from "./responses-incremental.js";
+import { hasAnyPendingMessagesSlice, isEligibleMessagesIncUrl, isMessagesIncrementalEnabled, MESSAGES_BEFORE_STRINGIFY_SYMBOL, MESSAGES_INC_MODE_HEADER, MESSAGES_INC_TURN_HEADER, MessagesIncrementalClient, type MessagesBeforeStringifyContext } from "./messages-incremental.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
@@ -968,13 +970,15 @@ function landingOwnsRegister(staleOrigin: string | undefined): boolean {
  *  before firing us; when it is absent we keep the original wording rather
  *  than invent a reason. */
 const responsesInc = new ResponsesIncrementalClient();
+const messagesInc = new MessagesIncrementalClient();
 
 function fireGiveUp(): void {
-    // Clear acked Responses incremental sessions so subsequent turns do not
+    // Clear acked incremental sessions so subsequent turns do not
     // emit deltas while degraded to direct; keep pendingTurns intact so the
     // immediate directSendOrRefuse right after onGiveUp can still restore the
     // full original body (#3304).
     responsesInc.clearAcked();
+    messagesInc.clearAcked();
     const reason = state.lastUnavailableReason;
     persistClientEvent(reason === undefined
         ? "proxy respawn gave up — model traffic goes direct (uncompressed)"
@@ -1262,15 +1266,24 @@ type GateAttribution =
 // host runtime gaps that reroute the ambient context.
 // #4491: the same options also carry the host session message ids
 // (`options.messages[].id` — dsh stamps a stable UUID on every message),
-// so the scope payload grew from a bare sid into { sid, msgIds } and the
+// so the scope payload grew from a bare sid to carry id candidates and the
 // incremental conversion can pin the turn's messages to the host's own
 // identity (server-side canonical rows keyed by msgIds instead of
 // content-derived hashes). All-or-nothing per dispatch: a sidecar whose
 // messages carry no ids (compaction/title shapes) captures none, and the
 // field simply stays off that turn — degradation, never a guess.
 interface LlmDispatchScope {
+    captureStart: number;
+    capturedAt: number;
+    captureIdsMs?: number;
+    pfCaptureMs?: number;
+    firstAdvanceAt?: number;
+    planStart?: number;
+    planEnd?: number;
+    gateSeen?: boolean;
+    hop?: object;
     sid: string;
-    msgIds: string[] | undefined;
+    msgIdCandidates: string[] | undefined;
     // #6525: the raw host message list (pi-ai shape: {id, role, content,
     // toolCallId}) — the full-resend envelope stamps biliMsgIds from these
     // by lockstep fingerprint walk, not from the id array alone (pairing
@@ -1290,48 +1303,31 @@ let noticedScopedAttribution = false;
 // first routed request instead.
 let compactionCoverageNoted = false;
 
-/** #4491: extract the host message ids from llm/stream `options.messages`,
- *  all-or-nothing. Mirrors validateMsgIds in src/msgid-pin.ts (the 400-class
- *  conditions — bad entry, reserved prefix, control/space, duplicate) so a
- *  hostile/odd host id can never hard-fail the turn; the host-side helper
- *  must not import server modules (same discipline as the marker-header
- *  twin in incremental-client.ts), so the constants are duplicated — keep
- *  them in sync. The COUNT check is deliberately absent: alignment against
- *  the actually-sent wire messages happens at send time (maybeIncrementalNative).
- */
-function hostMsgIdsOf(messages: unknown): string[] | undefined {
+/** #4491/#5418: one dispatch snapshot for both lanes. Keep validity
+ *  separate from the slot value: a literal "?" is a valid host id.
+ *  Mirror validateMsgIds (host bundles cannot import server modules). */
+function captureHostIds(messages: unknown): { slots: string[]; candidates?: string[] } | undefined {
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
-    const ids: string[] = [];
-    const seen = new Set<string>();
-    for (const m of messages) {
-        if (m === null || typeof m !== "object") return undefined;
-        const id = (m as { id?: unknown }).id;
-        if (typeof id !== "string" || id.length === 0 || id.length > 512) return undefined;
-        if (id.startsWith("acp_summary_")) return undefined; // kernel anchor namespace
-        if (/[\s\p{C}]/u.test(id)) return undefined;
-        if (seen.has(id)) return undefined;
-        seen.add(id);
-        ids.push(id);
+    const slots = new Array<string>(messages.length);
+    const badChars = /[\s\p{C}]/u;
+    let complete = true;
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        const id = m === null || typeof m !== "object" ? undefined : (m as { id?: unknown }).id;
+        if (typeof id !== "string" || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || badChars.test(id)) {
+            complete = false;
+            slots[i] = pfChannel.PF_SLOT_UNKNOWN;
+        } else {
+            slots[i] = id;
+        }
     }
-    return ids;
+    return { slots, candidates: complete ? slots : undefined };
 }
 
-/** #5418 v3 watermark-capture variant of hostMsgIdsOf: per-slot instead of
- *  all-or-nothing. Hosts compress/rewrite histories, so one id-less element
- *  (native-compaction summary, persona sidecar) must NOT poison its
- *  neighbours' ids — unknown slots ride the "?" placeholder and stay in
- *  position (order is the binding carrier, #11). */
-function pfSlotIdsOf(messages: unknown): string[] | undefined {
-    if (!Array.isArray(messages) || messages.length === 0) return undefined;
-    const out: string[] = [];
-    for (const m of messages) {
-        let id: unknown = m === null || typeof m !== "object" ? undefined : (m as { id?: unknown }).id;
-        if (typeof id !== "string" || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || /[\s\p{C}]/u.test(id)) {
-            id = undefined;
-        }
-        out.push(typeof id === "string" ? id : pfChannel.PF_SLOT_UNKNOWN);
-    }
-    return out;
+// Only the Anthropic incremental lane consumes the strict list. Never
+// deduplicate the PF slots here: pfCaptureIds screens its own bounded tail.
+function uniqueHostMsgIds(ids: string[] | undefined): string[] | undefined {
+    return ids && new Set(ids).size === ids.length ? ids : undefined;
 }
 
 /** #5614: a model operation must begin OUTSIDE any earlier transport fetch's
@@ -1355,17 +1351,22 @@ function runLlmDispatch<R>(scope: LlmDispatchScope, operation: () => R): R {
  *      un-normalized `tool` fell into the text branch and mismatched.
  *  Normalize ONLY for fingerprinting: the envelope ids come from `mm.id` and
  *  the wire-side pairing is unchanged, so this cannot cause a mis-pin. */
-function dshFpRole(role: unknown): unknown {
-    return role === "tool" ? "toolResult" : role;
-}
-function dshFpContent(content: unknown): unknown {
-    if (!Array.isArray(content)) return content;
-    return content.map((b) => {
-        if (b === null || typeof b !== "object") return b;
-        const o = b as Record<string, unknown>;
-        if (o.type === "tool-call") return { type: "toolCall", id: o.id, name: o.name };
-        return b;
-    });
+function dshFpMessage(m: Record<string, unknown>): Record<string, unknown> {
+    const role = m.role === "tool" ? "toolResult" : m.role;
+    const content = m.content;
+    let normalized: unknown[] | undefined;
+    // branchCandidates only inspects block types for assistants. Copy on
+    // the first actual rewrite; never change the host's blocks or history.
+    if (role === "assistant" && Array.isArray(content)) {
+        for (let i = 0; i < content.length; i++) {
+            const b = content[i];
+            if (b === null || typeof b !== "object" || b.type !== "tool-call") continue;
+            normalized ??= content.slice();
+            normalized[i] = { type: "toolCall", id: b.id, name: b.name };
+        }
+    }
+    if (!normalized && role === m.role && !Array.isArray(m)) return m;
+    return { role, content: normalized ?? content, toolCallId: m.toolCallId };
 }
 
 /** #6525 fast pre-check BEFORE parsedBodyOnce(init): returns false ONLY when
@@ -1382,7 +1383,8 @@ function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boole
         const mm = m as Record<string, unknown>;
         const role = mm.role;
         if (role === "system" || role === "developer") continue;
-        const hasId = typeof mm.id === "string" && mm.id.length > 0;
+        const id = mm.id;
+        const hasId = typeof id === "string" && id.length > 0;
         if (role === "tool" || role === "toolResult") {
             if (!hasId) return false;
             if (typeof mm.toolCallId !== "string" || mm.toolCallId.length === 0) return false;
@@ -1402,7 +1404,8 @@ function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boole
             const c = mm.content;
             if (c == null) continue;
             if (typeof c === "string" && c.length === 0) continue;
-            if (Array.isArray(c)) {
+            // With an id, even a degenerate entry is a possible candidate.
+            if (!hasId && Array.isArray(c)) {
                 const hasContentOrCall = c.some(
                     (b) =>
                         b !== null &&
@@ -1418,7 +1421,6 @@ function hostMessagesCanHaveEnvelopeIds(hostMessages: readonly unknown[]): boole
                     // openai skips it ("skip"); anthropic/responses keep it
                     // only when thinking/signature exists. Do not false-bail
                     // here — just track whether any usable candidate exists.
-                    if (hasId) sawAnyCandidate = true;
                     continue;
                 }
             }
@@ -1445,8 +1447,436 @@ export const _hostMessagesCanHaveEnvelopeIdsForTest = hostMessagesCanHaveEnvelop
  *  the pin — per-core when every element is 1:1, wire-groups with derived
  *  sibling ids when split.
  */
-function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: unknown): string[] | undefined {
-    const fmt = detectWireFormat(parsed);
+interface FastAnthropicWireScan {
+    wireStubs: Array<{ role: string; content?: Array<{ type: "tool_result" }> }>;
+    tailSlices: string[];
+    hasEnvelopeField: boolean;
+}
+
+function fastSkipWs(s: string, i: number, len: number): number {
+    while (i < len) {
+        const c = s.charCodeAt(i);
+        if (c !== 0x20 && c !== 0x09 && c !== 0x0A && c !== 0x0D) break;
+        i++;
+    }
+    return i;
+}
+
+function fastSkipJsonString(s: string, start: number): number {
+    let p = start + 1;
+    for (;;) {
+        const q = s.indexOf('"', p);
+        if (q < 0) return -1;
+        if (s.charCodeAt(q - 1) !== 0x5C) return q + 1;
+        let bs = 1;
+        while (q - 1 - bs > start && s.charCodeAt(q - 1 - bs) === 0x5C) bs++;
+        if ((bs & 1) === 0) return q + 1;
+        p = q + 1;
+    }
+}
+
+function fastReadPlainString(s: string, start: number): { value: string; next: number } | undefined {
+    if (s.charCodeAt(start) !== 0x22) return undefined;
+    const next = fastSkipJsonString(s, start);
+    if (next < 0) return undefined;
+    // Bail on any backslash escape in structural keys/roles/types so JSON.parse handles escapes verbatim.
+    // Bounded to [start + 1, next - 1): NEVER use unbounded s.indexOf("\\", start + 1) on multi-MiB bodies.
+    const endQuote = next - 1;
+    for (let k = start + 1; k < endQuote; k++) {
+        if (s.charCodeAt(k) === 0x5C) return undefined;
+    }
+    return { value: s.slice(start + 1, endQuote), next };
+}
+
+function fastSkipJsonPrimitive(s: string, start: number, len: number): number {
+    const ch = s.charCodeAt(start);
+    if (ch === 0x74) { // true
+        return s.startsWith("true", start) ? start + 4 : -1;
+    }
+    if (ch === 0x66) { // false
+        return s.startsWith("false", start) ? start + 5 : -1;
+    }
+    if (ch === 0x6E) { // null
+        return s.startsWith("null", start) ? start + 4 : -1;
+    }
+    // RFC 8259 number: -?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?
+    let i = start;
+    if (i < len && s.charCodeAt(i) === 0x2D) i++; // '-'
+    if (i >= len) return -1;
+    const d0 = s.charCodeAt(i);
+    if (d0 === 0x30) {
+        i++;
+    } else if (d0 >= 0x31 && d0 <= 0x39) {
+        i++;
+        while (i < len) {
+            const c = s.charCodeAt(i);
+            if (c < 0x30 || c > 0x39) break;
+            i++;
+        }
+    } else {
+        return -1;
+    }
+    if (i < len && s.charCodeAt(i) === 0x2E) { // '.'
+        i++;
+        const fracStart = i;
+        while (i < len) {
+            const c = s.charCodeAt(i);
+            if (c < 0x30 || c > 0x39) break;
+            i++;
+        }
+        if (i === fracStart) return -1;
+    }
+    if (i < len && (s.charCodeAt(i) === 0x65 || s.charCodeAt(i) === 0x45)) { // e/E
+        i++;
+        if (i < len && (s.charCodeAt(i) === 0x2B || s.charCodeAt(i) === 0x2D)) i++;
+        const expStart = i;
+        while (i < len) {
+            const c = s.charCodeAt(i);
+            if (c < 0x30 || c > 0x39) break;
+            i++;
+        }
+        if (i === expStart) return -1;
+    }
+    return i;
+}
+
+function fastSkipJsonValue(s: string, start: number, len: number): number {
+    if (start >= len) return -1;
+    const ch0 = s.charCodeAt(start);
+    if (ch0 === 0x22) return fastSkipJsonString(s, start);
+    if (ch0 !== 0x7B && ch0 !== 0x5B) return fastSkipJsonPrimitive(s, start, len);
+
+    // Explicit bracket stack + expecting-value/comma state so mismatched
+    // `{...]` / `[...}`, trailing commas, and invalid primitives fail closed
+    // to `parsedBodyOnce` rather than silently diverging from `JSON.parse`.
+    // Stack values: 1 = object expecting key/'}', 2 = object expecting value,
+    // 3 = object expecting ','/'}', 4 = array expecting value/']', 5 = array expecting ','/']'.
+    const stack: number[] = [ch0 === 0x7B ? 1 : 4];
+    let i = fastSkipWs(s, start + 1, len);
+    while (stack.length > 0) {
+        if (i >= len) return -1;
+        const top = stack[stack.length - 1]!;
+        const c = s.charCodeAt(i);
+        if (top === 1) { // object: key or '}'
+            if (c === 0x7D) { stack.pop(); i = fastSkipWs(s, i + 1, len); continue; }
+            if (c !== 0x22) return -1;
+            i = fastSkipJsonString(s, i);
+            if (i < 0) return -1;
+            i = fastSkipWs(s, i, len);
+            if (i >= len || s.charCodeAt(i) !== 0x3A) return -1;
+            stack[stack.length - 1] = 2;
+            i = fastSkipWs(s, i + 1, len);
+        } else if (top === 2 || top === 4) { // value (object value or array element)
+            if (top === 4 && c === 0x5D) { stack.pop(); i = fastSkipWs(s, i + 1, len); continue; }
+            // After consuming this value, parent transitions to expecting ',' or closer.
+            stack[stack.length - 1] = top === 2 ? 3 : 5;
+            if (c === 0x22) {
+                i = fastSkipJsonString(s, i);
+                if (i < 0) return -1;
+                i = fastSkipWs(s, i, len);
+            } else if (c === 0x7B) {
+                stack.push(1);
+                i = fastSkipWs(s, i + 1, len);
+            } else if (c === 0x5B) {
+                stack.push(4);
+                i = fastSkipWs(s, i + 1, len);
+            } else {
+                i = fastSkipJsonPrimitive(s, i, len);
+                if (i < 0) return -1;
+                i = fastSkipWs(s, i, len);
+            }
+        } else if (top === 3) { // object after value: ',' (next key) or '}'
+            if (c === 0x7D) { stack.pop(); i = fastSkipWs(s, i + 1, len); continue; }
+            if (c !== 0x2C) return -1;
+            i = fastSkipWs(s, i + 1, len);
+            if (i >= len || s.charCodeAt(i) !== 0x22) return -1; // no trailing comma
+            i = fastSkipJsonString(s, i);
+            if (i < 0) return -1;
+            i = fastSkipWs(s, i, len);
+            if (i >= len || s.charCodeAt(i) !== 0x3A) return -1;
+            stack[stack.length - 1] = 2;
+            i = fastSkipWs(s, i + 1, len);
+        } else { // top === 5: array after value: ',' (next value) or ']'
+            if (c === 0x5D) { stack.pop(); i = fastSkipWs(s, i + 1, len); continue; }
+            if (c !== 0x2C) return -1;
+            i = fastSkipWs(s, i + 1, len);
+            if (i >= len || s.charCodeAt(i) === 0x5D) return -1; // no trailing comma
+            stack[stack.length - 1] = 4;
+        }
+    }
+    return i;
+}
+
+/** Zero-AST structural scanner for large Anthropic Messages JSON bodies.
+ *  Extracts ONLY what `laneMsgIdsForWire` + `coreAlignEnvelopeIds` +
+ *  `recallBoundaryOfMessages` read (`role`, all-`tool_result` part count,
+ *  and the trailing 8 message slices) while skipping megabytes of quoted
+ *  text/thinking/signature strings via `indexOf('"')`. Returns `undefined` on
+ *  any non-Anthropic or unusual JSON construct so callers fall back cleanly
+ *  to `parsedBodyOnce(init)`. */
+function scanAnthropicWireFast(body: string): FastAnthropicWireScan | undefined {
+    const len = body.length;
+    let i = fastSkipWs(body, 0, len);
+    if (i >= len || body.charCodeAt(i) !== 0x7B) return undefined; // '{'
+    i = fastSkipWs(body, i + 1, len);
+
+    let seenMessages = false;
+    let hasSystemOrVersion = false;
+    let hasEnvelopeField = false;
+    const wireStubs: Array<{ role: string; content?: Array<{ type: "tool_result" }> }> = [];
+    const tailSpans: Array<[number, number]> = [];
+    const MAX_TAIL_SLICES = 8;
+
+    while (i < len && body.charCodeAt(i) !== 0x7D) {
+        const keyRes = fastReadPlainString(body, i);
+        if (keyRes === undefined) return undefined;
+        const key = keyRes.value;
+        i = fastSkipWs(body, keyRes.next, len);
+        if (i >= len || body.charCodeAt(i) !== 0x3A) return undefined; // ':'
+        i = fastSkipWs(body, i + 1, len);
+        if (i >= len) return undefined;
+
+        if (key === "contents" || key === "input") return undefined;
+        if (key === "system" || key === "anthropic_version") {
+            hasSystemOrVersion = true;
+            i = fastSkipJsonValue(body, i, len);
+            if (i < 0) return undefined;
+        } else if (key === ENVELOPE_MSG_IDS_FIELD) {
+            hasEnvelopeField = true;
+            i = fastSkipJsonValue(body, i, len);
+            if (i < 0) return undefined;
+        } else if (key === "messages") {
+            if (seenMessages || body.charCodeAt(i) !== 0x5B) return undefined; // '['
+            seenMessages = true;
+            i = fastSkipWs(body, i + 1, len);
+            while (i < len && body.charCodeAt(i) !== 0x5D) {
+                const elStart = i;
+                if (body.charCodeAt(i) !== 0x7B) return undefined; // message must be object
+                i = fastSkipWs(body, i + 1, len);
+                let role: string | undefined;
+                let seenRole = false;
+                let seenContent = false;
+                let allToolResult = false;
+                let toolResultCount = 0;
+
+                while (i < len && body.charCodeAt(i) !== 0x7D) {
+                    const mKeyRes = fastReadPlainString(body, i);
+                    if (mKeyRes === undefined) return undefined;
+                    const mKey = mKeyRes.value;
+                    i = fastSkipWs(body, mKeyRes.next, len);
+                    if (i >= len || body.charCodeAt(i) !== 0x3A) return undefined;
+                    i = fastSkipWs(body, i + 1, len);
+                    if (i >= len) return undefined;
+
+                    if (mKey === "role") {
+                        if (seenRole) return undefined;
+                        seenRole = true;
+                        const rRes = fastReadPlainString(body, i);
+                        if (rRes === undefined) return undefined;
+                        role = rRes.value;
+                        i = rRes.next;
+                    } else if (mKey === "content") {
+                        if (seenContent) return undefined;
+                        seenContent = true;
+                        // Only user messages can be all-tool_result; skip assistant/other content in one shot.
+                        if (body.charCodeAt(i) === 0x5B && (role === undefined || role === "user")) {
+                            i = fastSkipWs(body, i + 1, len);
+                            let parts = 0;
+                            let onlyToolRes = true;
+                            while (i < len && body.charCodeAt(i) !== 0x5D) {
+                                parts++;
+                                if (body.charCodeAt(i) !== 0x7B) {
+                                    onlyToolRes = false;
+                                    i = fastSkipJsonValue(body, i, len);
+                                    if (i < 0) return undefined;
+                                } else if (!onlyToolRes) {
+                                    // Already proved not all-tool_result — skip remaining parts at SIMD speed.
+                                    i = fastSkipJsonValue(body, i, len);
+                                    if (i < 0) return undefined;
+                                } else {
+                                    i = fastSkipWs(body, i + 1, len);
+                                    let partType: string | undefined;
+                                    let seenType = false;
+                                    while (i < len && body.charCodeAt(i) !== 0x7D) {
+                                        const pKeyRes = fastReadPlainString(body, i);
+                                        if (pKeyRes === undefined) return undefined;
+                                        const pKey = pKeyRes.value;
+                                        i = fastSkipWs(body, pKeyRes.next, len);
+                                        if (i >= len || body.charCodeAt(i) !== 0x3A) return undefined;
+                                        i = fastSkipWs(body, i + 1, len);
+                                        if (i >= len) return undefined;
+                                        if (pKey === "type") {
+                                            if (seenType) return undefined;
+                                            seenType = true;
+                                            if (body.charCodeAt(i) === 0x22) {
+                                                const tRes = fastReadPlainString(body, i);
+                                                if (tRes === undefined) return undefined;
+                                                partType = tRes.value;
+                                                i = tRes.next;
+                                            } else {
+                                                partType = undefined;
+                                                i = fastSkipJsonValue(body, i, len);
+                                                if (i < 0) return undefined;
+                                            }
+                                        } else {
+                                            i = fastSkipJsonValue(body, i, len);
+                                            if (i < 0) return undefined;
+                                        }
+                                        i = fastSkipWs(body, i, len);
+                                        if (i < len && body.charCodeAt(i) === 0x2C) {
+                                            i = fastSkipWs(body, i + 1, len);
+                                            if (i >= len || body.charCodeAt(i) === 0x7D) return undefined;
+                                        } else if (i >= len || body.charCodeAt(i) !== 0x7D) {
+                                            return undefined;
+                                        }
+                                    }
+                                    if (i >= len || body.charCodeAt(i) !== 0x7D) return undefined;
+                                    i++; // '}'
+                                    if (partType !== "tool_result") onlyToolRes = false;
+                                }
+                                i = fastSkipWs(body, i, len);
+                                if (i < len && body.charCodeAt(i) === 0x2C) {
+                                    i = fastSkipWs(body, i + 1, len);
+                                    if (i >= len || body.charCodeAt(i) === 0x5D) return undefined;
+                                } else if (i >= len || body.charCodeAt(i) !== 0x5D) {
+                                    return undefined;
+                                }
+                            }
+                            if (i >= len || body.charCodeAt(i) !== 0x5D) return undefined;
+                            i++; // ']'
+                            allToolResult = parts > 0 && onlyToolRes;
+                            toolResultCount = parts;
+                        } else {
+                            i = fastSkipJsonValue(body, i, len);
+                            if (i < 0) return undefined;
+                        }
+                    } else {
+                        i = fastSkipJsonValue(body, i, len);
+                        if (i < 0) return undefined;
+                    }
+
+                    i = fastSkipWs(body, i, len);
+                    if (i < len && body.charCodeAt(i) === 0x2C) {
+                        i = fastSkipWs(body, i + 1, len);
+                        if (i >= len || body.charCodeAt(i) === 0x7D) return undefined;
+                    } else if (i >= len || body.charCodeAt(i) !== 0x7D) {
+                        return undefined;
+                    }
+                }
+                if (i >= len || body.charCodeAt(i) !== 0x7D) return undefined;
+                i++; // '}'
+                const elEnd = i;
+                if (role === undefined) return undefined;
+                if (role === "user" && allToolResult && toolResultCount > 0) {
+                    const content = new Array<{ type: "tool_result" }>(toolResultCount);
+                    for (let k = 0; k < toolResultCount; k++) content[k] = { type: "tool_result" };
+                    wireStubs.push({ role, content });
+                } else {
+                    wireStubs.push({ role });
+                }
+                if (tailSpans.length >= MAX_TAIL_SLICES) tailSpans.shift();
+                tailSpans.push([elStart, elEnd]);
+
+                i = fastSkipWs(body, i, len);
+                if (i < len && body.charCodeAt(i) === 0x2C) {
+                    i = fastSkipWs(body, i + 1, len);
+                    if (i >= len || body.charCodeAt(i) === 0x5D) return undefined;
+                } else if (i >= len || body.charCodeAt(i) !== 0x5D) {
+                    return undefined;
+                }
+            }
+            if (i >= len || body.charCodeAt(i) !== 0x5D) return undefined;
+            i++; // ']'
+        } else {
+            i = fastSkipJsonValue(body, i, len);
+            if (i < 0) return undefined;
+        }
+
+        i = fastSkipWs(body, i, len);
+        if (i < len && body.charCodeAt(i) === 0x2C) {
+            i = fastSkipWs(body, i + 1, len);
+            if (i >= len || body.charCodeAt(i) === 0x7D) return undefined;
+        } else if (i >= len || body.charCodeAt(i) !== 0x7D) {
+            return undefined;
+        }
+    }
+    if (i >= len || body.charCodeAt(i) !== 0x7D) return undefined;
+    i = fastSkipWs(body, i + 1, len);
+    if (i !== len) return undefined;
+    // Match detectWireFormat: require top-level "system" or "anthropic_version"
+    // so ambiguous chat bodies fall back to full detectWireFormat(JSON.parse).
+    if (!seenMessages || !hasSystemOrVersion || wireStubs.length === 0) return undefined;
+    return {
+        wireStubs,
+        tailSlices: tailSpans.map(([a, b]) => body.slice(a, b)),
+        hasEnvelopeField,
+    };
+}
+
+const FAST_SCAN_MIN_BYTES = 65_536;
+interface FastScanMemoRecord {
+    bodyRef: string;
+    result: FastAnthropicWireScan | undefined;
+}
+const fastAnthropicScanMemo = new WeakMap<object, FastScanMemoRecord>();
+
+function fastAnthropicScanOnce(init: RequestInit | undefined): FastAnthropicWireScan | undefined {
+    if (init === undefined || typeof init.body !== "string") return undefined;
+    const body = init.body;
+    if (body.length < FAST_SCAN_MIN_BYTES) return undefined;
+    // If parsedBodyOnce already ran for this exact body reference, skip scanning.
+    const existingParse = bodyParseMemo.get(init);
+    if (existingParse !== undefined && existingParse.bodyRef === body) return undefined;
+    const memo = fastAnthropicScanMemo.get(init);
+    if (memo !== undefined && memo.bodyRef === body) return memo.result;
+    const result = scanAnthropicWireFast(body);
+    fastAnthropicScanMemo.set(init, { bodyRef: body, result });
+    return result;
+}
+
+function resolveAnthropicEnvelopeMsgIdsFromWire(
+    wire: readonly { role: string; content?: readonly { type: "tool_result" }[] }[],
+    hostMessages: unknown,
+): string[] | undefined {
+    if (!Array.isArray(hostMessages) || hostMessages.length === 0) return undefined;
+    const entries = new Array<Record<string, unknown>>(hostMessages.length);
+    let count = 0;
+    for (const m of hostMessages) {
+        if (m === null || typeof m !== "object") return undefined;
+        const mm = m as Record<string, unknown>;
+        if (mm.role === "system" || mm.role === "developer") continue;
+        entries[count++] = { type: "message", id: mm.id, message: dshFpMessage(mm) };
+    }
+    entries.length = count;
+    const wireAligned = laneMsgIdsForWire(wire, entries);
+    if (wireAligned === undefined) return undefined;
+    return coreAlignEnvelopeIds(wireAligned, wire);
+}
+
+function spliceEnvelopeStringFieldRaw(
+    body: string,
+    key: string,
+    value: readonly string[],
+): string | undefined {
+    let end = body.length - 1;
+    while (end >= 0 && (body.charCodeAt(end) === 0x20 || body.charCodeAt(end) === 0x09 || body.charCodeAt(end) === 0x0A || body.charCodeAt(end) === 0x0D)) {
+        end--;
+    }
+    if (end > 0 && body.charCodeAt(end) === 0x7D) {
+        let prev = end - 1;
+        while (prev >= 0 && (body.charCodeAt(prev) === 0x20 || body.charCodeAt(prev) === 0x09 || body.charCodeAt(prev) === 0x0A || body.charCodeAt(prev) === 0x0D)) {
+            prev--;
+        }
+        if (prev >= 0 && body.charCodeAt(prev) !== 0x7B) {
+            return `${body.slice(0, end)},${JSON.stringify(key)}:${JSON.stringify(value)}${body.slice(end)}`;
+        }
+    }
+    return undefined;
+}
+
+export const _scanAnthropicWireFastForTest = scanAnthropicWireFast;
+
+function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: unknown, fmt = detectWireFormat(parsed)): string[] | undefined {
     if (fmt !== "openai" && fmt !== "anthropic" && fmt !== "responses") return undefined; // google stays content-derived (#6525 v1)
     const wire = fmt === "responses" ? parsed.input : parsed.messages;
     if (!Array.isArray(wire)) return undefined;
@@ -1458,13 +1888,15 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
     // entries are EXCLUDED: they ride the hoisted/folded leading system (the
     // bili-ps-N slots on the openai wire; the separate `system` field on
     // anthropic), which never aligns 1:1 to a non-leading wire element.
-    const entries: Array<Record<string, unknown>> = [];
+    const entries = new Array<Record<string, unknown>>(hostMessages.length);
+    let count = 0;
     for (const m of hostMessages) {
         if (m === null || typeof m !== "object") return;
         const mm = m as Record<string, unknown>;
         if (mm.role === "system" || mm.role === "developer") continue;
-        entries.push({ type: "message", id: mm.id, message: { role: dshFpRole(mm.role), content: dshFpContent(mm.content), toolCallId: mm.toolCallId } });
+        entries[count++] = { type: "message", id: mm.id, message: dshFpMessage(mm) };
     }
+    entries.length = count;
     const wireAligned = fmt === "anthropic"
         ? laneMsgIdsForWire(wire, entries)
         : fmt === "responses"
@@ -1507,7 +1939,7 @@ function spliceEnvelopeStringField(
 /** #6525: the full-resend envelope's body field name, DUPLICATED from
  *  src/msgid-pin.ts MSG_IDS_BODY_FIELD — host code is injected into a foreign
  *  runtime and must not import server modules (same structural mirroring as
- *  hostMsgIdsOf's reject class). Kept at module level so
+ *  the reject classes in captureHostIds). Kept at module level so
  *  tests/msgid-rule-parity.test.ts can mechanically assert the two never
  *  drift (review n2). */
 export const ENVELOPE_MSG_IDS_FIELD = "biliMsgIds";
@@ -1518,8 +1950,8 @@ export const _envelopeMsgIdsForTest = resolveEnvelopeMsgIds;
 
 /** Test-only accessors (#5826 review): pins tests/msgid-rule-parity.test.ts
  *  drives these collectors directly against the shared reject-class set. */
-export const _hostMsgIdsOfForTest = hostMsgIdsOf;
-export const _pfSlotIdsOfForTest = pfSlotIdsOf;
+export const _hostMsgIdsOfForTest = (messages: unknown) => uniqueHostMsgIds(captureHostIds(messages)?.candidates);
+export const _pfSlotIdsOfForTest = (messages: unknown) => captureHostIds(messages)?.slots;
 
 /** Re-enter the dispatch scope on every iterator advance: generator bodies
  *  resume in the consumer's dynamic context, so each `next()` must run the
@@ -1532,7 +1964,10 @@ function wrapScopedIterable<T>(iter: AsyncIterable<T>, scope: LlmDispatchScope):
             const it = runLlmDispatch(scope, () => iter[Symbol.asyncIterator]());
             const run = <R>(op: () => Promise<R>): Promise<R> => runLlmDispatch(scope, op);
             return {
-                next: () => run(() => it.next()),
+                next: () => run(() => {
+                    if (scope.firstAdvanceAt === undefined) scope.firstAdvanceAt = performance.now();
+                    return it.next();
+                }),
                 return: (value?: unknown) => run(() => it.return !== undefined ? it.return(value as never) : Promise.resolve({ done: true, value: value as T })),
                 throw: (reason?: unknown) => run(() => it.throw !== undefined ? it.throw(reason as never) : Promise.reject(reason)),
             };
@@ -1800,6 +2235,126 @@ interface BodyParseRecord {
     inboundBytes: number;
 }
 const bodyParseMemo = new WeakMap<object, BodyParseRecord>();
+
+// Numeric marks only, keyed like pendingNegotiatedStamps: no request mutation,
+// references to the history, or cross-talk between overlapping dispatches.
+// toGate includes lazy iteration, adapter conversion, vendor serialization and
+// intercept work. DSH's buildRequest/deriveMessages PRECEDE llm/stream.
+interface HostTiming {
+    gateAt: number;
+    capturedAt?: number;
+    captureIdsMs?: number;
+    pfCaptureMs?: number;
+    firstAdvanceAt?: number;
+    fetchEnterAt?: number;
+    sizeStartAt?: number;
+    sizeEndAt?: number;
+    branch?: "raw" | "routed";
+    bytes?: number;
+    msgs?: number;
+    ids?: number;
+    toPlan?: number;
+    plan?: number;
+    planToGate?: number;
+    handoff?: number;
+    toGate?: number;
+    parse: number;
+    consumers: number;
+    recallEnd?: number;
+    forkEnd?: number;
+    incEnd?: number;
+    envEnd?: number;
+    prepare?: number;
+    attach?: number;
+    replay?: number;
+    encode?: number;
+    mode?: "create" | "append" | "legacy" | "refs";
+}
+const hostTimings = new WeakMap<RequestInit, HostTiming>();
+
+// A hot-reloaded DSH may still run the previous fetch wrapper. Observe the
+// local HTTP client instead. Never log a URL, header, request ID or body.
+function traceHostHop(end: number, token: object): void {
+    const created = channel("undici:request:create");
+    const sent = channel("undici:request:bodySent");
+    let request: WeakRef<object> | undefined;
+    let start = 0;
+    // Suspend can move wall time independently of the monotonic clock.
+    let createAtMs = 0;
+    const onCreate = (event: unknown) => {
+        try {
+            if (request || dispatchScope.getStore()?.hop !== token) return;
+            const r = (event as { request?: { method: string; origin: string; path: string } })?.request;
+            if (r?.method !== "POST" || !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(r.origin)) return;
+            if (!r.path.startsWith("/bili/") && !/^\/(?:v1\/)?responses(?:\?|$)/.test(r.path)) return;
+            start = performance.now();
+            createAtMs = Date.now();
+            request = new WeakRef(r);
+        } catch { /* unknown transport shape */ }
+    };
+    const onSent = (event: unknown) => {
+        try {
+            const r = request?.deref();
+            if (!r || (event as { request?: object })?.request !== r) return;
+            const finish = performance.now();
+            const sentAtMs = Date.now();
+            stop();
+            setImmediate(() => {
+                logHostEvent("info", "[dsh-client]", `host-hop-ms createAtMs=${createAtMs}` +
+                    ` sentAtMs=${sentAtMs} toCreate=${(start - end).toFixed(1)}` +
+                    ` createToSent=${(finish - start).toFixed(1)} nextTick=${(performance.now() - finish).toFixed(1)}`);
+            }).unref();
+        } catch { /* observers must never throw into the client */ }
+    };
+    const stop = () => {
+        clearTimeout(timer);
+        created.unsubscribe(onCreate);
+        sent.unsubscribe(onSent);
+    };
+    // No transport (e.g. inline mode) must not leave a listener installed.
+    const timer = setTimeout(stop, 5000);
+    timer.unref();
+    created.subscribe(onCreate);
+    sent.subscribe(onSent);
+}
+
+// Phase B can reduce multi-MiB history to a tiny tail BEFORE fetch. The
+// llm/stream array is still in ALS at takeover; never parse the tail to infer
+// its history size. Without a scope only the interceptor's byte count applies.
+function markHostGate(init: RequestInit | undefined, bytes: number | undefined, timing?: TakeoverGateTiming): void {
+    const scope = dispatchScope.getStore();
+    const first = scope && !scope.gateSeen;
+    if (scope) scope.gateSeen = true; // a retry would include previous network I/O
+    if (!init) return;
+    const msgs = Array.isArray(scope?.messages) ? scope.messages.length : undefined;
+    if ((bytes ?? 0) < 1024 * 1024 && (msgs ?? 0) < 1024) {
+        hostTimings.delete(init); // reused init after a refused or failed send
+        return;
+    }
+    const gateAt = performance.now();
+    const t: HostTiming = { gateAt, bytes, msgs, parse: 0, consumers: 0 };
+    if (timing !== undefined) {
+        t.fetchEnterAt = timing.fetchEnterAt;
+        t.sizeStartAt = timing.sizeStartAt;
+        t.sizeEndAt = timing.sizeEndAt;
+        t.branch = timing.branch;
+    }
+    if (first) {
+        t.capturedAt = scope.capturedAt;
+        t.captureIdsMs = scope.captureIdsMs;
+        t.pfCaptureMs = scope.pfCaptureMs;
+        if (scope.firstAdvanceAt !== undefined && scope.firstAdvanceAt <= gateAt) t.firstAdvanceAt = scope.firstAdvanceAt;
+        t.ids = scope.capturedAt - scope.captureStart;
+        t.toGate = gateAt - scope.capturedAt;
+        if (scope.planStart !== undefined && scope.planEnd !== undefined) {
+            t.toPlan = scope.planStart - scope.capturedAt;
+            t.plan = scope.planEnd - scope.planStart;
+            t.planToGate = gateAt - scope.planEnd;
+        }
+    }
+    hostTimings.set(init, t);
+}
+
 // #5792 test seam: genuine decode+parse invocations (a memo hit does not count).
 let bodyParseRealCount = 0;
 
@@ -1819,14 +2374,18 @@ async function parsedBodyOnce(init: RequestInit | undefined): Promise<unknown> {
         bodyParseMemo.set(init, rec);
     }
     rec.consumers += 1;
+    const timing = hostTimings.get(init);
+    if (timing) timing.consumers++;
     const cur = init.body;
     if (rec.promise !== undefined && rec.bodyRef === cur) return rec.promise;
-    const t0 = Date.now();
+    const t0 = performance.now();
     const promise = (async () => {
         bodyParseRealCount += 1;
         const value = await bodyJsonOf(init);
         const r = bodyParseMemo.get(init)!;
-        r.ms = Date.now() - t0;
+        const elapsed = performance.now() - t0;
+        r.ms = Math.round(elapsed);
+        if (timing) timing.parse += elapsed;
         r.inboundBytes = inboundBytesOf(cur);
         return value;
     })();
@@ -1835,12 +2394,40 @@ async function parsedBodyOnce(init: RequestInit | undefined): Promise<unknown> {
     return promise;
 }
 
-/** #5792: one concise diagnostic line per request into the shared bili.log
- * (same file the proxy's `request:` lines land in) so the host-side gap can be
- * split into bili's parse cost vs the DSH buildRequest residual. Skipped when no
- * hook parsed this request (tools not ready) — nothing to report. */
-function emitHostParseDiagnostic(init: RequestInit | undefined): void {
+// Keep the #5792 single append, including for large zero-parse bypasses.
+// toGate includes toPlan + plan + planToGate when the optional hook fired.
+// beforeSend = handoff + recall + fork + inc + env + warm (inclusive wall ms).
+// parse is nested in the first consumer; prepare/attach/encode are within env,
+// replay within attach. Missing stages are not measured zeros.
+function emitHostParseDiagnostic(init: RequestInit | undefined, start: number): void {
     if (init === undefined) return;
+    const t = hostTimings.get(init);
+    if (t) {
+        const end = performance.now();
+        hostTimings.delete(init);
+        const scope = dispatchScope.getStore();
+        if (scope) {
+            scope.hop = {};
+            try { traceHostHop(end, scope.hop); } catch { /* diagnostics only */ }
+        }
+        const ms = (n?: number) => n === undefined ? "-" : n.toFixed(1);
+        const span = (a?: number, b?: number) => a === undefined || b === undefined ? "-" : ms(b - a);
+        const stages = t.mode === "refs" ? "" :
+            ` recall=${span(start + (t.handoff ?? 0), t.recallEnd)} fork=${span(t.recallEnd, t.forkEnd)} inc=${span(t.forkEnd, t.incEnd)}` +
+            ` env=${span(t.incEnd, t.envEnd)} warm=${span(t.envEnd, end)} prepare=${ms(t.prepare)} attach=${ms(t.attach)}` +
+            ` replay=${ms(t.replay)} encode=${ms(t.encode)}`;
+        const iterToFetch = t.firstAdvanceAt !== undefined && t.fetchEnterAt !== undefined && t.firstAdvanceAt <= t.fetchEnterAt
+            ? ms(t.fetchEnterAt - t.firstAdvanceAt)
+            : "-";
+        logHostEvent("info", "[dsh-client]",
+            `bili-native-dsh: host-json-parse=${ms(t.parse)}ms consumers=${t.consumers} inbound=${t.bytes ?? "-"}B (#5792)` +
+            ` host-front-ms ids=${ms(t.ids)} toGate=${ms(t.toGate)} gateWait=${span(t.gateAt, start)} beforeSend=${span(start, end)}` +
+            ` idScan=${ms(t.captureIdsMs)} pfCapture=${ms(t.pfCaptureMs)} toIter=${span(t.capturedAt, t.firstAdvanceAt)} iterToGate=${span(t.firstAdvanceAt, t.gateAt)}` +
+            ` iterToFetch=${iterToFetch} fetchToSize=${span(t.fetchEnterAt, t.sizeStartAt)} byteSize=${span(t.sizeStartAt, t.sizeEndAt)} sizeToGate=${span(t.sizeEndAt, t.gateAt)} branch=${t.branch ?? "-"}` +
+            ` toPlan=${ms(t.toPlan)} plan=${ms(t.plan)} planToGate=${ms(t.planToGate)} handoff=${ms(t.handoff)}` +
+            `${stages} mode=${t.mode ?? "-"} msgs=${t.msgs ?? "-"} outChars=${typeof init.body === "string" ? init.body.length : "-"} msgInc=${messagesInc.lastPlanDiag || "-"}`);
+        return;
+    }
     const rec = bodyParseMemo.get(init);
     if (rec === undefined || rec.consumers === 0) return;
     logHostEvent("info", "[dsh-client]",
@@ -2177,6 +2764,19 @@ async function maybeRecallBeforeSend(ctx: PluginContext, url: string, init: Requ
     const attr = attributionOf(ctx);
     if (attr.state === "ok") {
         if (isResponsesEndpointUrl(url)) return;
+        const fast = fastAnthropicScanOnce(init);
+        if (fast !== undefined && fast.tailSlices.length > 0) {
+            try {
+                const tailMsgs = fast.tailSlices.map((s) => JSON.parse(s));
+                const boundary = recallBoundaryOfMessages(tailMsgs);
+                if (boundary !== undefined) {
+                    learnConversation(recallLaneKeyOf(url), attr.sid, boundary);
+                    return;
+                }
+            } catch {
+                // Fall through to full parsedBodyOnce on any unexpected slice parse error.
+            }
+        }
         const body = await parsedBodyOnce(init);
         if (body === undefined || typeof body !== "object") return;
         const messages = (body as { messages?: unknown }).messages;
@@ -2290,6 +2890,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // before JSON.stringify(params). Identity-checked cleanup on dispose so a
     // newer activation is never clobbered.
     responsesInc.clearAcked();
+    messagesInc.clearAcked();
     const sameLoopbackOrigin = (urlA: string, originB: string): boolean => {
         try {
             const a = new URL(urlA);
@@ -2337,12 +2938,21 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (!isRouted && !isModelApiUrl(candidateUrl)) return undefined;
         // Direct self-origin requests without /bili/ bypass beforeSend — never slice them.
         if (!isRouted && sameLoopbackOrigin(candidateUrl, liveOrigin)) return undefined;
-        return responsesInc.planBeforeStringify({
+        // Optional patched adapter seam. Only time the actual Phase B plan,
+        // not a second prefix walk or serialization for telemetry.
+        const scope = dispatchScope.getStore();
+        const planStart = performance.now();
+        const sliced = responsesInc.planBeforeStringify({
             sid: attr.sid,
             urlKey: normalizeUpstreamUrlKey(candidateUrl),
             params: hookCtx.params,
             canRun: true,
         });
+        if (scope && !scope.gateSeen) {
+            scope.planStart = planStart;
+            scope.planEnd = performance.now();
+        }
+        return sliced;
     };
     {
         const g = globalThis as Record<PropertyKey, unknown>;
@@ -2357,6 +2967,51 @@ export async function apply(ctx: PluginContext): Promise<void> {
                     responsesInc.clearAcked();
                 }
             }, "bili: responses beforeStringify hook");
+        }
+        // Native Messages incremental transport (Phase B beforeStringify hook
+        // for DeepSeek Messages & Anthropic Messages): same fail-open contract
+        // and attempt isolation as Responses Phase B above.
+        const messagesBeforeStringifyHandler = (hookCtx: MessagesBeforeStringifyContext): Record<string, unknown> | undefined => {
+            if (!register.toolsReady || !isMessagesIncrementalEnabled()) return undefined;
+            if (shouldYieldResponsesIncToEnvelope()) return undefined;
+            if (dispatchScope.getStore()?.purpose !== undefined) return undefined;
+            const liveOrigin = register.base ?? state.origin;
+            if (liveOrigin === undefined) return undefined;
+            const attr = attributionOf(ctx);
+            if (attr.state !== "ok") return undefined;
+            if (typeof hookCtx?.sessionId === "string" && hookCtx.sessionId.length > 0 && hookCtx.sessionId !== attr.sid) {
+                return undefined;
+            }
+            const candidateUrl = typeof hookCtx?.url === "string" && hookCtx.url.length > 0
+                ? hookCtx.url
+                : (typeof hookCtx?.baseUrl === "string" && hookCtx.baseUrl.length > 0
+                    ? hookCtx.baseUrl.replace(/\/+$/, "") + "/messages"
+                    : "");
+            if (candidateUrl.length === 0 || !isEligibleMessagesIncUrl(candidateUrl)) return undefined;
+            const isRouted = routedBiliModelUrl(candidateUrl) !== undefined;
+            if (!isRouted && !isModelApiUrl(candidateUrl)) return undefined;
+            if (!isRouted && sameLoopbackOrigin(candidateUrl, liveOrigin)) return undefined;
+            const scope = dispatchScope.getStore();
+            const planStart = performance.now();
+            const sliced = messagesInc.planBeforeStringify({
+                sid: attr.sid,
+                urlKey: normalizeUpstreamUrlKey(candidateUrl),
+                params: hookCtx.params,
+            });
+            if (scope && !scope.gateSeen) {
+                scope.planStart = planStart;
+                scope.planEnd = performance.now();
+            }
+            return sliced;
+        };
+        g[MESSAGES_BEFORE_STRINGIFY_SYMBOL] = messagesBeforeStringifyHandler;
+        if (typeof ctx.effect === "function") {
+            ctx.effect(() => () => {
+                if (g[MESSAGES_BEFORE_STRINGIFY_SYMBOL] === messagesBeforeStringifyHandler) {
+                    delete g[MESSAGES_BEFORE_STRINGIFY_SYMBOL];
+                    messagesInc.clearAcked();
+                }
+            }, "bili: messages beforeStringify hook");
         }
     }
 
@@ -2452,21 +3107,24 @@ export async function apply(ctx: PluginContext): Promise<void> {
             onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown }, next: () => AsyncIterable<unknown>) => {
                 const sid = typeof options?.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : undefined;
                 if (sid === undefined) return next();
-                // #4491: capture the host message ids riding the same options
-                // — undefined (all-or-nothing) when any message lacks a usable
-                // id, so sidecar shapes degrade to id-less turns.
                 // #6880: capture the dispatch's declared purpose the same way
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose };
+                const captureStart = performance.now();
+                const messages = options?.messages;
+                const ids = captureHostIds(messages);
+                const captureIdsMs = performance.now() - captureStart;
+                const scope: LlmDispatchScope = { sid, msgIdCandidates: ids?.candidates, messages, purpose, captureStart, capturedAt: 0, captureIdsMs };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
                 // elements without poisoning the rest. A failed resolution
                 // (no usable message list at all) CLEARS like every other
                 // adapter — never ride a stale one.
-                pfChannel.pfCaptureIds(sid, pfSlotIdsOf(options?.messages));
+                pfChannel.pfCaptureIds(sid, ids?.slots);
+                scope.capturedAt = performance.now();
+                scope.pfCaptureMs = scope.capturedAt - captureStart - captureIdsMs;
                 // next() may start the adapter's fetch eagerly (inside this
                 // call), and lazy continuations resume on each advance —
                 // runLlmDispatch covers the former, wrapScopedIterable the
@@ -2782,7 +3440,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         }
         return refuse(url, attr, body);
     };
-    state.takeoverGate = (url, body, init) => {
+    state.takeoverGate = (url, body, init, timing) => {
+        markHostGate(init, body?.bytes, timing);
         // #1295: an operator-declared endpoint is explicitly "this URL IS my
         // model API" — declaration outranks heuristic attribution (a provider
         // plugin's LLM call may run outside dsh's ALS initiator scope). The
@@ -3062,6 +3721,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
 
     state.beforeSend = async (url, init) => {
+        const timing = init && hostTimings.get(init);
+        const start = timing ? performance.now() : 0;
         // Synchronous Phase B handoff runs FIRST — before any async hook that
         // could throw or lose ALS attribution — so a pre-sliced Phase B delta
         // ALWAYS gets its x-bili-resp-inc-* headers atomically OR is restored
@@ -3080,8 +3741,55 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 init,
                 canStampDelta: canStampPhaseB,
             });
+            if (timing) timing.handoff = performance.now() - start;
             if (outcome === "stamped") {
-                emitHostParseDiagnostic(init);
+                if (timing) timing.mode = "refs";
+                emitHostParseDiagnostic(init, start);
+                return;
+            }
+        }
+        if (hasAnyPendingMessagesSlice()) {
+            const attr0 = attributionOf(ctx);
+            const canStampMessagesPhaseB = register.toolsReady
+                && isMessagesIncrementalEnabled()
+                && isEligibleMessagesIncUrl(url)
+                && dispatchScope.getStore()?.purpose === undefined
+                && !shouldYieldResponsesIncToEnvelope()
+                && attr0.state === "ok";
+            const hostMessages = dispatchScope.getStore()?.messages;
+            const handoff = messagesInc.handoffPhaseBBeforeSend({
+                sid: attr0.state === "ok" ? attr0.sid : undefined,
+                url,
+                init,
+                canStampDelta: canStampMessagesPhaseB,
+                resolveTailMsgIds: (tailWire, baseHostCount) => {
+                    if (!Array.isArray(hostMessages) || hostMessages.length === 0) return undefined;
+                    if (!hostMessagesCanHaveEnvelopeIds(hostMessages)) return undefined;
+                    const tailEntries: Record<string, unknown>[] = [];
+                    let nonSysIdx = 0;
+                    for (const m of hostMessages) {
+                        if (m === null || typeof m !== "object") return undefined;
+                        const mm = m as Record<string, unknown>;
+                        if (mm.role === "system" || mm.role === "developer") continue;
+                        if (nonSysIdx >= baseHostCount) {
+                            tailEntries.push({ type: "message", id: mm.id, message: dshFpMessage(mm) });
+                        }
+                        nonSysIdx++;
+                    }
+                    const wireAligned = laneMsgIdsForWire(tailWire, tailEntries);
+                    if (wireAligned === undefined) return undefined;
+                    return coreAlignEnvelopeIds(wireAligned, tailWire);
+                },
+                spliceTailMsgIds: (deltaBody, tailIds) => spliceEnvelopeStringFieldRaw(deltaBody, ENVELOPE_MSG_IDS_FIELD, tailIds),
+            });
+            if (timing) timing.handoff = performance.now() - start;
+            if (handoff.outcome === "stamped") {
+                if (attr0.state === "ok" && Array.isArray(handoff.tailMessages) && handoff.tailMessages.length > 0) {
+                    const boundary = recallBoundaryOfMessages(handoff.tailMessages);
+                    if (boundary !== undefined) learnConversation(recallLaneKeyOf(url), attr0.sid, boundary);
+                }
+                if (timing) timing.mode = "refs";
+                emitHostParseDiagnostic(init, start);
                 return;
             }
         }
@@ -3091,11 +3799,40 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // happens to end with the newest message today, but learning must not
         // rest on that shape).
         await maybeRecallBeforeSend(ctx, url, init);
+        if (timing) timing.recallEnd = performance.now();
         await maybeForkAdoptBeforeSend(ctx, init);
+        if (timing) timing.forkEnd = performance.now();
         maybeResponsesIncrementalBeforeSend(ctx, url, init);
         await maybeIncrementalNative(url, init);
-        await maybeStampEnvelopeMsgIds(ctx, url, init);
-        emitHostParseDiagnostic(init);
+        if (timing) timing.incEnd = performance.now();
+        const envStamped = await maybeStampEnvelopeMsgIds(ctx, url, init, timing);
+        if (timing) timing.envEnd = performance.now();
+        // Stamp x-bili-msg-inc-cap: 1 on non-delta Messages turns that captured
+        // a cold-seed snapshot in beforeStringify so the proxy seeds its prefix cache.
+        if (
+            init !== undefined
+            && register.toolsReady
+            && isMessagesIncrementalEnabled()
+            && isEligibleMessagesIncUrl(url)
+            && dispatchScope.getStore()?.purpose === undefined
+            && !shouldYieldResponsesIncToEnvelope()
+        ) {
+            const attrSeed = attributionOf(ctx);
+            const initHdrsSeed = new Headers(init.headers);
+            if (
+                attrSeed.state === "ok"
+                && !initHdrsSeed.has(INCREMENTAL_TURN_MARKER_HEADER)
+                && !initHdrsSeed.has(MESSAGES_INC_MODE_HEADER)
+            ) {
+                messagesInc.applyColdSeedBeforeSend({
+                    sid: attrSeed.sid,
+                    url,
+                    init,
+                    prefixPinned: envStamped,
+                });
+            }
+        }
+        emitHostParseDiagnostic(init, start);
     };
     // #3304: the dsh swap stamps the turn id atomically with the body, so the
     // strict shared guard applies — mutated + unrestorable ⇒ refuse locally.
@@ -3122,7 +3859,54 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (respIncTurn) {
             responsesInc.releaseTurn(respIncTurn);
         }
-        if (hasAnyPendingResponsesSlice()) {
+        const msgIncMode = hdrs?.[MESSAGES_INC_MODE_HEADER];
+        const msgIncTurn = hdrs?.[MESSAGES_INC_TURN_HEADER];
+        if (msgIncMode !== undefined) {
+            if (msgIncTurn) {
+                const hostMessages = dispatchScope.getStore()?.messages;
+                const restored = messagesInc.consumeOriginalBody(
+                    msgIncTurn,
+                    forResync === true,
+                    forResync === true
+                        ? (origParams, rawBody, prevPinned) => {
+                            // On 409 resync retry to the proxy (NOT direct upstream fallback),
+                            // re-stamp full biliMsgIds when the prefix was pinned so the retry
+                            // re-seeds with identical pin mode; align prefixPinned to what was
+                            // actually stamped so client and server never drift.
+                            if (prevPinned && Array.isArray(hostMessages) && hostMessages.length > 0) {
+                                const fullIds = resolveEnvelopeMsgIds(origParams, hostMessages, "anthropic");
+                                if (fullIds !== undefined) {
+                                    const spliced = spliceEnvelopeStringFieldRaw(rawBody, ENVELOPE_MSG_IDS_FIELD, fullIds);
+                                    if (spliced !== undefined) return { body: spliced, prefixPinned: true };
+                                }
+                            }
+                            return { body: rawBody, prefixPinned: false };
+                        }
+                        : undefined,
+                );
+                if (restored !== undefined) {
+                    return {
+                        outcome: "restored",
+                        body: restored.body,
+                        ...(restored.resyncTurnId ? { resyncTurnId: restored.resyncTurnId } : {}),
+                    };
+                }
+            }
+            return { outcome: "unrestorable" };
+        }
+        if (msgIncTurn) {
+            // If this is a 409-resync seed turn degrading to a direct upstream
+            // send (proxy died mid-409-retry), restore the raw unspliced body
+            // so proxy-only `biliMsgIds` never leaks to the real upstream.
+            if (forResync !== true) {
+                const rawDirect = messagesInc.consumeRawDirectBody(msgIncTurn);
+                if (rawDirect !== undefined) {
+                    return { outcome: "restored", body: rawDirect };
+                }
+            }
+            messagesInc.releaseTurn(msgIncTurn);
+        }
+        if (hasAnyPendingResponsesSlice() || hasAnyPendingMessagesSlice()) {
             let bodyText: string | undefined;
             if (typeof init?.body === "string") {
                 bodyText = init.body;
@@ -3130,7 +3914,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 try { bodyText = await input.clone().text(); } catch { bodyText = undefined; }
             }
             if (bodyText && bodyText.length > 0) {
-                const stagedOrig = responsesInc.consumePendingDeltaByBody(url, bodyText);
+                const stagedOrig = responsesInc.consumePendingDeltaByBody(url, bodyText) ?? messagesInc.consumePendingDeltaByBody(url, bodyText);
                 if (stagedOrig !== undefined) return { outcome: "restored", body: stagedOrig };
             }
         }
@@ -3139,6 +3923,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
     state.onSendError = (_url, headers) => {
         const respIncTurn = headers?.[RESPONSES_INC_TURN_HEADER];
         if (respIncTurn) responsesInc.releaseTurn(respIncTurn);
+        const msgIncTurn = headers?.[MESSAGES_INC_TURN_HEADER];
+        if (msgIncTurn) messagesInc.releaseTurn(msgIncTurn);
     };
 
     // #3248 incremental turns (#3370 hardened): reference wiring for the
@@ -3225,8 +4011,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // drop/reshape entries). Equal count ⇒ same order (the host renders
         // its session messages in order); anything else omits the field —
         // degrade over mis-pair, never pin a wrong id.
-        const scopedIds = dispatchScope.getStore()?.msgIds;
-        const msgIds = scopedIds !== undefined && scopedIds.length === (parsed.messages as unknown[]).length ? scopedIds : undefined;
+        const ids = dispatchScope.getStore()?.msgIdCandidates;
+        const msgIds = ids?.length === (parsed.messages as unknown[]).length ? uniqueHostMsgIds(ids) : undefined;
         const plan = planIncrementalTurn({
             cacheControlRetouch: incrementalCacheRetouchEnabled(base),
             conversationId: sid,
@@ -3251,6 +4037,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
     state.onResponse = (_url, response, headers) => {
         responsesInc.noteResponse(response.status, response.headers, headers);
+        const msgIncTurn = headers?.[MESSAGES_INC_TURN_HEADER];
+        if (msgIncTurn) messagesInc.noteResponse(msgIncTurn, response.status, response.headers);
         // #8187: new-Envelope ack bookkeeping — call unconditionally (mirroring
         // pi.ts) so 400 reanchor/malformed and 5xx responses clear stale ack
         // state instead of looping forever on a dead anchorId. Non-envelope
@@ -3314,30 +4102,61 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // strips the field before forwarding and gates the pin on pluginMode +
     // the pluginLaneServerHistory rollout (prepare-openai/anthropic).
     let envelopeStampedFor: string | undefined; // one log line per session
-    async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined): Promise<void> {
-        if (!register.toolsReady || init === undefined) return;
+    async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined, timing?: HostTiming): Promise<boolean> {
+        if (!register.toolsReady || init === undefined) return false;
         const attr = attributionOf(ctx);
-        if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
+        if (attr.state !== "ok") return false; // non-plugin traffic carries no msgid channel
         // Explicit guard (review m2): once the incremental lane diverted this
         // request it owns the body — the delta form pins msgIds itself and the
         // envelope must not re-stamp it. The marker header is set atomically
         // with the swap, so its presence IS the "lane diverted" flag (the
         // walker's delta-shape bail was the only guard before; keep both).
         const initHdrs = new Headers(init.headers);
-        if (initHdrs.has(INCREMENTAL_TURN_MARKER_HEADER) || initHdrs.has(RESPONSES_INC_MODE_HEADER)) return;
+        if (initHdrs.has(INCREMENTAL_TURN_MARKER_HEADER) || initHdrs.has(RESPONSES_INC_MODE_HEADER) || initHdrs.has(MESSAGES_INC_MODE_HEADER)) return false;
         const hostMessages = dispatchScope.getStore()?.messages;
-        if (!Array.isArray(hostMessages) || hostMessages.length === 0) return;
+        if (!Array.isArray(hostMessages) || hostMessages.length === 0) return false;
         const body = init.body;
-        if (typeof body !== "string" || body.length === 0) return; // stream/Request bodies ride content-derived
+        if (typeof body !== "string" || body.length === 0) return false; // stream/Request bodies ride content-derived
         // Zero-parse exact pre-check: if hostMessages cannot possibly pass
         // makeEntryTake (e.g. dsh-session deriveMessages() emits no `.id` on
         // host messages), bail BEFORE parsedBodyOnce(init) so we never parse a
         // multi-MiB JSON body into a ~180 MiB V8 AST just to discard it.
-        if (!hostMessagesCanHaveEnvelopeIds(hostMessages)) return;
+        if (!hostMessagesCanHaveEnvelopeIds(hostMessages)) return false;
+        // Fast path for large Anthropic full-resend bodies when the egress
+        // envelope plane is off: extract positional role + tool_result structure
+        // directly from the raw JSON string without paying JSON.parse(80 MiB)
+        // (~350 ms + ~250 MiB V8 AST). Falls back cleanly to parsedBodyOnce on
+        // any unusual shape or when the egress envelope gate is on.
+        if (!egressPlaneGateOn()) {
+            const fast = fastAnthropicScanOnce(init);
+            if (fast !== undefined && !fast.hasEnvelopeField) {
+                const prepareStart = timing ? performance.now() : 0;
+                const coreAligned = resolveAnthropicEnvelopeMsgIdsFromWire(fast.wireStubs, hostMessages);
+                if (timing) timing.prepare = performance.now() - prepareStart;
+                if (coreAligned === undefined) return false;
+                const encodeStart = timing ? performance.now() : 0;
+                const spliced = spliceEnvelopeStringFieldRaw(body, ENVELOPE_MSG_IDS_FIELD, coreAligned);
+                if (spliced !== undefined) {
+                    init.body = spliced;
+                    if (timing) {
+                        timing.encode = performance.now() - encodeStart;
+                        timing.mode = "legacy";
+                    }
+                    if (envelopeStampedFor !== attr.sid) {
+                        envelopeStampedFor = attr.sid;
+                        persistClientEvent(`bili-native-dsh: msgid envelope stamped on full-resend for ${attr.sid} (${coreAligned.length} ids, anthropic wire) — pinned prefix live from turn one (#6525)`);
+                    }
+                    return true;
+                }
+            }
+        }
         const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
-        if (parsed === undefined) return;
-        const coreAligned = resolveEnvelopeMsgIds(parsed, hostMessages);
-        if (coreAligned === undefined) return;
+        if (parsed === undefined) return false;
+        const prepareStart = timing ? performance.now() : 0;
+        const fmt = detectWireFormat(parsed);
+        const coreAligned = resolveEnvelopeMsgIds(parsed, hostMessages, fmt);
+        if (timing) timing.prepare = performance.now() - prepareStart;
+        if (coreAligned === undefined) return false;
         // #7064 §8: steady-state suppression — the pf tail-ids channel
         // (captured at the pfCaptureIds site above, same chokepoint) carries
         // anchor+new and the server pins the prefix from the ledger; the
@@ -3350,7 +4169,6 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // themselves (two-form rule: the full form is always accepted), so
         // it rides there — suppression is a per-WIRE decision, not a
         // per-session one.
-        const fmt = detectWireFormat(parsed);
         // #8187 + 4-LANE (2026-12-04 owner ruling): new-Envelope attempt —
         // the shared SDK walks the SAME wire (all four: openai/anthropic/
         // google/responses) and decides create/append from the ledger ack
@@ -3366,18 +4184,26 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // instead of going quiet.
         if (fmt !== undefined) {
             const convKey = fmt === "google" ? "contents" : fmt === "responses" ? "input" : "messages";
+            const attachStart = timing ? performance.now() : 0;
             const env = dshEnvelope.attach(
                 parsed as Record<string, unknown>,
                 attr.sid,
                 () => zipWireEntries(parsed[convKey], coreAligned, fmt),
             );
+            const attachEnd = timing ? performance.now() : 0;
+            if (timing) timing.attach = attachEnd - attachStart;
             if (env !== undefined) {
                 init.body = JSON.stringify(env);
+                if (timing) {
+                    timing.encode = performance.now() - attachEnd;
+                    const cmd = (env.x_bili_env as { cmd?: unknown } | undefined)?.cmd;
+                    if (cmd === "create" || cmd === "append") timing.mode = cmd;
+                }
                 if (envelopeStampedFor !== attr.sid) {
                     envelopeStampedFor = attr.sid;
                     persistClientEvent(`dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`);
                 }
-                return;
+                return false;
             }
             if (dshEnvelope.lastBail) logDshEnvelopeBail(attr.sid, dshEnvelope.lastBail);
         } else {
@@ -3391,12 +4217,18 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // check by L every turn once L > 1 (permanent re-anchor loop, §8
         // dead for that session). The wire array length IS the space.
         const wireLen = Array.isArray(parsed.messages) ? (parsed.messages as unknown[]).length : coreAligned.length;
-        if (fmt === "openai" && pfChannel.pfSuppressFullMsgIds(attr.sid, wireLen)) return;
+        if (fmt === "openai" && pfChannel.pfSuppressFullMsgIds(attr.sid, wireLen)) return false;
+        const encodeStart = timing ? performance.now() : 0;
         init.body = spliceEnvelopeStringField(body, parsed, ENVELOPE_MSG_IDS_FIELD, coreAligned);
+        if (timing) {
+            timing.encode = performance.now() - encodeStart;
+            timing.mode = "legacy";
+        }
         if (envelopeStampedFor !== attr.sid) {
             envelopeStampedFor = attr.sid;
             persistClientEvent(`bili-native-dsh: msgid envelope stamped on full-resend for ${attr.sid} (${coreAligned.length} ids, ${fmt} wire) — pinned prefix live from turn one (#6525)`);
         }
+        return true;
     }
 
     // #1268: arm the interceptor's toolsReady gate — the first model request
@@ -3608,6 +4440,7 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     state.onGiveUp = undefined;
     state.onSendError = undefined;
     responsesInc.clear();
+    messagesInc.resetAll();
     // #4125: a stale unavailability reason from an earlier scenario must not
     // leak into this scenario's give-up line.
     state.lastUnavailableReason = undefined;

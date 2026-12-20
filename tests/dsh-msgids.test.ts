@@ -17,7 +17,8 @@
  */
 import { strict as assert } from "node:assert";
 import http from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { channel } from "node:diagnostics_channel";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -33,11 +34,17 @@ import {
     apply,
     _resetRegisterForTest,
     _settleNativeForTest,
+    _nativeStateForTest,
     _stateBeforeSendForTest,
+    _stateTakeoverGateForTest,
+    _bodyParseStatsForTest,
     _stateOnResponseForTest,
     _stateToolsReadyForTest,
     type PluginContext,
 } from "../src/agent/dsh-native.ts";
+import { RESPONSES_BEFORE_STRINGIFY_SYMBOL, type ResponsesBeforeStringifyContext } from "../src/agent/responses-incremental.ts";
+import { installNativeFetchIntercept, _resetForTest as resetIntercept } from "../src/agent/native-intercept.ts";
+import { defaultLogFile } from "../src/paths.ts";
 import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
 import { __resetConversationRecallForTests } from "../src/agent/conversation-recall.ts";
 
@@ -384,5 +391,141 @@ test("a turn blocked by the single-flight guard does not burn its msgIds (#4491/
         const body2 = JSON.parse(turn2.init.body as string) as TurnBody;
         assert.equal(body2.sinceSeq, 2, "delta against the acked base");
         assert.deepEqual(body2.msgIds, ["u-2"], "the blocked attempt did not burn the delta ids");
+    });
+});
+
+test("DSH host-front-ms: one local line per large send, no history, extra parse or retry time", async (t) => {
+    for (const key of ["BILI_ROLLOUT_EGRESS_PLANE", "BILI_ROLLOUT_PLUGIN_ENVELOPE"]) {
+        const saved = process.env[key];
+        t.after(() => { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; });
+        process.env[key] = "1";
+    }
+    await withSetup(async (handle) => {
+        const gate = _stateTakeoverGateForTest()!;
+        const before = _stateBeforeSendForTest()!;
+        const url = "https://secret-host.invalid/v1/responses";
+        const sessionId = "secret-session";
+        const id = "secret-message-id";
+        const user = { type: "message", role: "user", content: "secret-content" + "\u754c".repeat(350_000) };
+        const body = JSON.stringify({ model: "secret-model", input: [user] });
+        const bytes = Buffer.byteLength(body);
+        assert.ok(body.length < 1024 * 1024 && bytes >= 1024 * 1024);
+        const send = async (raw: string) => {
+            const init = { method: "POST", body: raw, headers: { authorization: "Bearer secret-token" } };
+            assert.equal(await gate(url, { bytes: Buffer.byteLength(raw) }, init), true);
+            await before(url, init);
+            assert.deepEqual(init.headers, { authorization: "Bearer secret-token" });
+            return init.body;
+        };
+        const lines = () => readFileSync(defaultLogFile(), "utf8").split("\n").filter(l => l.includes("host-json-parse="));
+        const parsed = _bodyParseStatsForTest();
+        const adapter = async function* () {
+            const first = await send(body);
+            assert.deepEqual(JSON.parse(first), { model: "secret-model", x_bili_env: { v: 1, cmd: "create", entries: [{ id, msg: user }] } });
+            assert.equal(await send(body), first, "retry stays byte-identical");
+            await send(JSON.stringify({ model: "small", input: [{ role: "user", content: "short" }] }));
+            yield 1;
+        };
+        for await (const _ of runWaterfall(handle.events, { sessionId, messages: [{ ...user, id }] }, adapter)) { /* consume */ }
+        const log = lines();
+        assert.equal(log.length, 3);
+        const [first, retry, small] = log;
+        assert.match(first, /\[dsh-client\].*host-json-parse=[\d.]+ms consumers=1/);
+        assert.ok(first.includes(`inbound=${bytes}B`));
+        for (const key of ["ids", "toGate", "gateWait", "beforeSend", "recall", "fork", "inc", "env", "warm", "prepare", "attach", "encode", "outChars"]) {
+            assert.match(first, new RegExp(` ${key}=\\d+(?:\\.\\d+)?(?: |$)`));
+        }
+        assert.match(first, /replay=- .*mode=create/);
+        assert.match(retry, /host-front-ms ids=- toGate=- gateWait=\d/);
+        assert.doesNotMatch(small, /host-front-ms/);
+        assert.equal(_bodyParseStatsForTest() - parsed, 3);
+
+        // An id-less Responses request bypasses parsing; it must still be measurable.
+        const bypass = async function* () { assert.equal(await send(body), body); yield 1; };
+        for await (const _ of runWaterfall(handle.events, { sessionId, messages: [user] }, bypass)) { /* consume */ }
+        assert.equal(_bodyParseStatsForTest() - parsed, 3);
+        assert.equal(lines().length, 4);
+        assert.match(lines()[3], /host-json-parse=0\.0ms consumers=0 .*host-front-ms .*prepare=- attach=- replay=- encode=- mode=-/);
+        assert.doesNotMatch(lines().join("\n"), /secret|NaN|Infinity|undefined/);
+    });
+});
+
+test("DSH Phase B: 1024 host messages trigger timing on a tiny refs tail before the early return", async (t) => {
+    for (const [key, value] of Object.entries({ BILI_ROLLOUT_EGRESS_PLANE: "0", BILI_RESPONSES_PREFIX_CACHE: "1", BILI_RESPONSES_INCREMENTAL: "1" })) {
+        const saved = process.env[key];
+        t.after(() => { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; });
+        process.env[key] = value;
+    }
+    await withSetup(async (handle) => {
+        const plan = (globalThis as Record<PropertyKey, unknown>)[RESPONSES_BEFORE_STRINGIFY_SYMBOL] as
+            (ctx: ResponsesBeforeStringifyContext) => Record<string, unknown> | undefined;
+        const gate = _stateTakeoverGateForTest()!;
+        const before = _stateBeforeSendForTest()!;
+        const ack = _stateOnResponseForTest()!;
+        const sessionId = "secret-refs-session";
+        const baseUrl = "https://secret-host.invalid/v1";
+        const url = `${baseUrl}/responses`;
+        const parsed = _bodyParseStatsForTest();
+        const seed = Array.from({ length: 1023 }, (_, i) => ({ type: "message", role: "user", content: `secret-${i}` }));
+        const tail = { type: "message", role: "user", content: "secret-tail" };
+        for (const input of [seed, [...seed, tail]]) {
+            const hit = input !== seed;
+            const adapter = async function* () {
+                const params = { model: "secret-model", input };
+                const sliced = plan({ params, sessionId, baseUrl });
+                assert.deepEqual(sliced, hit ? { model: params.model, input: [tail] } : undefined);
+                const body = JSON.stringify(sliced ?? params);
+                const bytes = Buffer.byteLength(body);
+                assert.ok(bytes < (hit ? 128 : 1024 * 1024));
+                const init: RequestInit = { method: "POST", body };
+                assert.equal(await gate(url, { bytes }, init), true);
+                await before(url, init);
+                assert.equal(init.body, body);
+                const headers = new Headers(init.headers);
+                assert.equal(headers.get("x-bili-resp-inc-mode"), hit ? "refs" : null);
+                assert.doesNotMatch([...headers.keys()].join(" "), /timing|front|plan|handoff/);
+                ack(url, new Response(null, { headers: {
+                    "x-bili-resp-inc-ack-count": String(input.length), "x-bili-resp-inc-ack-hash": "secret-hash",
+                } }), Object.fromEntries(headers));
+                yield 1;
+            };
+            for await (const _ of runWaterfall(handle.events, { sessionId, messages: input }, adapter)) { /* consume */ }
+        }
+        assert.equal(_bodyParseStatsForTest(), parsed, "neither seed nor refs needed a body parse");
+        const lines = readFileSync(defaultLogFile(), "utf8").split("\n").filter(l => l.includes("host-front-ms"));
+        assert.equal(lines.length, 1, "the short seed (1023 messages) stays quiet");
+        assert.match(lines[0], /host-json-parse=0\.0ms consumers=0 .*toPlan=[\d.]+ plan=[\d.]+ planToGate=[\d.]+ handoff=[\d.]+ mode=refs msgs=1024 /);
+        assert.doesNotMatch(lines[0], /secret|rinc_|NaN|undefined|warm=|env=/);
+    });
+});
+
+test("DSH large proxy dispatch: one timing per local request, no tiny sends or payload in the local trace", async () => {
+    await withSetup(async (handle) => {
+        const state = _nativeStateForTest();
+        const channels = [channel("undici:request:create"), channel("undici:request:bodySent")];
+        const observed = channels.map(c => c.hasSubscribers);
+        const origin = process.env.BILLION_CONTEXT_PROXY!;
+        const sid = "secret-host-hop";
+        const url = `${origin}/bili/https://secret.invalid/v1/responses`;
+        const init = { method: "POST", body: JSON.stringify({ model: "test", input: [{ type: "message", role: "user", content: "secret" }] }) };
+        installNativeFetchIntercept(state);
+        try {
+            const adapter = async function* () {
+                const response = await fetch(url, init);
+                assert.equal(response.status, 404, "local mock received this dispatch");
+                await response.text();
+                yield 1;
+            };
+            for (const count of [1024, 1]) {
+                const messages = Array.from({ length: count }, (_, i) => ({ id: `secret-${i}`, role: "user", content: "secret" }));
+                for await (const _ of runWaterfall(handle.events, { sessionId: sid, messages }, adapter)) { /* consume */ }
+            }
+            await new Promise<void>(resolve => setImmediate(resolve));
+            const lines = readFileSync(defaultLogFile(), "utf8").split("\n").filter(l => l.includes("host-hop-ms"));
+            assert.equal(lines.length, 1);
+            assert.match(lines[0], /createAtMs=\d+ sentAtMs=\d+ toCreate=[\d.]+ createToSent=[\d.]+ nextTick=[\d.]+/);
+            assert.doesNotMatch(lines[0], /secret|NaN|undefined/);
+            assert.deepEqual(channels.map(c => c.hasSubscribers), observed);
+        } finally { resetIntercept(); }
     });
 });

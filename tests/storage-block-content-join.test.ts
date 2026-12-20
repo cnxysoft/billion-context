@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { UnifiedStore, sha256Hex, type IngestSessionInput } from "../src/storage/store.ts";
 
 function input(sessionId = "target"): IngestSessionInput {
@@ -126,6 +126,15 @@ for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
         const fixture = setup(engine, t);
         if (!fixture) return;
         const { store, writer } = fixture;
+        const db = (store as unknown as { db: SqliteDatabase }).db;
+        const prepare = db.prepare.bind(db);
+        const sql: string[] = [];
+        t.mock.method(db, "prepare", (q: string) => {
+            sql.push(q);
+            return prepare(q);
+        });
+        const scanned = () => sql.some(q => q.startsWith("SELECT msg_id, seq FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq LIMIT"));
+        const probed = () => sql.some(q => q.includes("FROM messages WHERE session_id = ? LIMIT 1 OFFSET ?"));
         const plan = input();
         const block = plan.blocks[0];
         const ids = ["m0", "m2", ...Array.from({ length: 8192 }, (_, i) => `missing-${i}`)];
@@ -139,6 +148,7 @@ for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
         store.ingestSession({ ...plan, messages: [], blocks: [block] });
         const bounds = () => store.getBlocks("target").map(({ startSeq, endSeq }) => [startSeq, endSeq]);
         assert.deepEqual(bounds(), [[0, 9]]);
+        assert.ok(scanned() && probed());
 
         writer.prepare(`WITH RECURSIVE filler(seq) AS (
             SELECT 10 UNION ALL SELECT seq + 1 FROM filler WHERE seq < 16410
@@ -146,8 +156,12 @@ for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
             SELECT session_id, filler.seq, 'uncovered-' || filler.seq, role, kind, content_hash
             FROM filler CROSS JOIN messages WHERE session_id = ? AND messages.seq = 0`).run("target");
         writer.prepare("UPDATE messages SET seq = ? WHERE session_id = ? AND msg_id = ?").run(100_000, "target", "later");
+        writer.prepare("UPDATE messages SET retired_at = 1 WHERE session_id = ? AND seq BETWEEN 10 AND 16410").run("target");
+        sql.length = 0;
         store.ingestSession({ ...plan, messages: [], blocks: [block] });
         assert.deepEqual(bounds(), [[0, 100_000]]);
+        assert.ok(probed() && !scanned(), "tombstones count toward the cap without materializing the overflow page");
+        assert.ok(sql.some(q => q.includes("FROM messages WHERE session_id = ? AND msg_id IN")));
 
         writer.prepare("UPDATE messages SET retired_at = ? WHERE session_id = ? AND msg_id = ?").run(1, "target", "later");
         store.ingestSession({ ...plan, messages: [], blocks: [block] });

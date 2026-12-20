@@ -34,6 +34,7 @@ billion-context/
 │   │   ├── request-cost.ts       #   Per-request local-cost line (outbound measured at the real wire body) + #5408 heartbeat + wall-clock slow-session advisory, facts only (#903/#4528/#5744)
 │   │   ├── responses-ordering.ts #   #564 Responses assistant-run ordering repair + producer-owned turn-separator provenance (#2627)
 │   │   ├── responses-prefix-cache.ts #   Byte-exact SHA-256 Responses input[] prefix fastpath (skips full JSON.parse + responsesToCore on warm resends)
+│   │   ├── anthropic-prefix-cache.ts #   Bounded LRU+TTL Anthropic/DeepSeek Messages prefix cache for Phase B delta fastpath (skips full JSON.parse + anthropicToCore + full pin/reconcile)
 │   │   ├── responses-separator.ts #   Canonical Responses turn-separator literal and carrier predicates (#2627)
 │   │   ├── session-lane.ts       #   Wire-lane switch recorder: one loud line per session wire-lane switch (bounded cross-wire loss list), previous lane persisted in session metadata (#7439 C5 / #7684)
 │   │   ├── side-request.ts       #   Tool-surface check for auxiliary side requests
@@ -258,6 +259,7 @@ billion-context/
 │   │   ├── inline-engine-ref.ts  #   Lazy runtime loader for dist/inline-engine.js (opaque specifier; host entries never pull the engine graph at import, #8074/KDD#26)
 │   │   ├── inline-origin.ts      #   Single definition of the INLINE_ORIGIN marker URL (shared by fetch chain + engine loader, #8074)
 │   │   ├── responses-incremental.ts #   Native Responses incremental transport: Phase B beforeStringify deep-snapshot + Phase A zero-parse string slicing, streaming SHA-256, and content-bound restore
+│   │   ├── messages-incremental.ts #   Native Anthropic/DeepSeek Messages incremental transport: Phase B beforeStringify frozen-ref + non-frozen exact prefix verification, delta chain hash, and content-bound restore
 │   │   ├── opencode-msgids.ts    #   Opencode msgid harvest + wire alignment (#4491)
 │   │   ├── opencode-v2-msgids.ts #   Opencode V2 per-turn msgid extraction + header stamp (#5825)
 │   │   ├── pf-channel.ts         #   Watermark channel client state machine: learn, capture, emit (#5403)

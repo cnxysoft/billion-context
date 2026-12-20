@@ -1942,6 +1942,7 @@ export function resetSessionCompression(session: Session): void {
     // deletes the on-disk envelope on the next save.
     session.contentStore = undefined;
     session.contentStoreDirty = true;
+    session.incomingImageIndex = undefined;
     // #1343: rebase wipes both the queued injections and their acks (context
     // rebuilt), so clear the durable ledger too — otherwise a later
     // reconcileReloadedRetrievals would misattribute this expected loss as a
@@ -2256,6 +2257,21 @@ interface RewriteDetection {
      *  not a client rewrite. The destructive boundary is suppressed and
      *  callers record an adoption event instead of marking one. */
     churnExplained: boolean;
+}
+
+/** Capture the pre-turn ref set only if #1001's incoming ratio can still
+ *  collapse. Count occurrences (not unique ids), just like the detector.
+ *  An enumerable own key is exactly what Object.keys would have captured. */
+export function snapshotRewriteRefs(
+    byRaw: Session["state"]["messageRefs"]["byRaw"],
+    incoming: readonly { id: string }[],
+): ReadonlySet<string> | undefined {
+    const threshold = incoming.length * REWRITE_MAX_KNOWN_RATIO;
+    let known = 0;
+    for (const m of incoming) {
+        if (typeof m.id === "string" && Object.prototype.propertyIsEnumerable.call(byRaw, m.id) && ++known >= threshold) return undefined;
+    }
+    return new Set(Object.keys(byRaw));
 }
 
 export function detectUnannouncedHistoryRewrite(
