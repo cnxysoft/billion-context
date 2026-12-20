@@ -4057,11 +4057,14 @@ export class UnifiedStore {
         };
         if (wanted.size >= SEQ_SPAN_SCAN_MIN_IDS) {
             const limit = Math.min(wanted.size * 2, SEQ_SPAN_SCAN_MAX_ROWS);
-            // Count tombstones toward the scan limit so even a heavily retired transcript bounds the work.
-            const rows = this.db.prepare("SELECT msg_id, seq, retired_at FROM messages WHERE session_id = ? ORDER BY seq LIMIT ?")
-                .all(sessionId, limit + 1) as (SeqRow & { retired_at: number | null })[];
-            if (rows.length <= limit) {
-                for (const row of rows) if (row.retired_at === null && wanted.has(row.msg_id)) add(row);
+            // Probe the covering index inside the ingest transaction. Count tombstones
+            // toward the cap without materializing up to 100k rows just to discard them.
+            const overflow = this.db.prepare("SELECT 1 FROM messages WHERE session_id = ? LIMIT 1 OFFSET ?")
+                .get(sessionId, limit);
+            if (!overflow) {
+                const rows = this.db.prepare("SELECT msg_id, seq FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq LIMIT ?")
+                    .all(sessionId, limit) as SeqRow[];
+                for (const row of rows) if (wanted.has(row.msg_id)) add(row);
                 return;
             }
         }

@@ -2258,6 +2258,21 @@ interface RewriteDetection {
     churnExplained: boolean;
 }
 
+/** Capture the pre-turn ref set only if #1001's incoming ratio can still
+ *  collapse. Count occurrences (not unique ids), just like the detector.
+ *  An enumerable own key is exactly what Object.keys would have captured. */
+export function snapshotRewriteRefs(
+    byRaw: Session["state"]["messageRefs"]["byRaw"],
+    incoming: readonly { id: string }[],
+): ReadonlySet<string> | undefined {
+    const threshold = incoming.length * REWRITE_MAX_KNOWN_RATIO;
+    let known = 0;
+    for (const m of incoming) {
+        if (typeof m.id === "string" && Object.prototype.propertyIsEnumerable.call(byRaw, m.id) && ++known >= threshold) return undefined;
+    }
+    return new Set(Object.keys(byRaw));
+}
+
 export function detectUnannouncedHistoryRewrite(
     session: Session,
     knownRefsBefore: ReadonlySet<string>,

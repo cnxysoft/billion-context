@@ -931,7 +931,8 @@ test("delta saves reuse unchanged block coverage bounds and committed ref prefix
         }), true);
         assert.equal(queries.some((sql) => sql.includes("json_group_array(json_array(ord")), false, "delta append skips full ref prefix JSON aggregation");
         assert.equal(queries.some((sql) => sql.includes("FROM messages WHERE session_id = ? AND msg_id IN")), false, "unchanged block skips covered-seq query");
-        assert.equal(queries.some((sql) => sql.includes("SELECT msg_id, seq, retired_at FROM messages")), false, "unchanged block skips full messages scan");
+        assert.equal(queries.some((sql) => sql.includes("FROM messages WHERE session_id = ? LIMIT 1 OFFSET ?") ||
+            sql.includes("SELECT msg_id, seq FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq LIMIT")), false, "unchanged block skips span probe and scan");
         assert.deepEqual(store.getRefs(legacy.id), deltaPlan1.refs);
 
         // Counterfactual 1: adding a new block on a delta save resolves its seq bounds accurately.
@@ -1002,7 +1003,8 @@ test("delta saves reuse unchanged block coverage bounds and committed ref prefix
         queries.length = 0;
         store.ingestSession(planIngest(legacy), undefined, { completeLog: true });
         assert.equal(queries.some((sql) => sql.includes("SELECT seq, msg_id, identity, retired_at FROM messages WHERE session_id = ?")), false, "completeLog sweep reuses remap rows");
-        assert.equal(queries.some((sql) => sql.includes("SELECT msg_id, seq, retired_at FROM messages WHERE session_id = ?")), false, "full ingest covered-seq bounds reuse remap + inserted rows");
+        assert.equal(queries.some((sql) => sql.includes("FROM messages WHERE session_id = ? LIMIT 1 OFFSET ?") ||
+            sql.includes("SELECT msg_id, seq FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq LIMIT")), false, "full ingest covered-seq bounds reuse remap + inserted rows");
         assert.equal(queries.some((sql) => sql.includes("SELECT msg_id, seq FROM messages WHERE session_id = ? AND msg_id IN")), false, "full ingest covered-seq bounds skip batched IN queries");
         const liveAfterFull = store.getMessages(legacy.id).map((row) => row.msgId);
         assert.equal(liveAfterFull.includes(m5.id), false, "dropped m5 retired by reused sweep");

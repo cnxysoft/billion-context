@@ -20,7 +20,7 @@ import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, registerPendingDurability, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, registerPendingDurability, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, snapshotRewriteRefs, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
@@ -408,7 +408,8 @@ export async function prepareAnthropic(
         });
         // #1001: pre-turn snapshot — processTurn below assigns fresh refs to every
         // previously-unknown id, which would make rewrite detection read 1.0.
-        const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
+        const knownRefsBefore = dsh ? snapshotRewriteRefs(session.state.messageRefs.byRaw, msgs)
+            : new Set(Object.keys(session.state.messageRefs.byRaw));
         // tokenCount drives the nudge decision ("should we compress?"). It MUST
         // be the real context size, never an estimate — estimates undercount
         // CJK text 3-4x and never trigger compression for Chinese sessions.
@@ -471,10 +472,11 @@ export async function prepareAnthropic(
         }
         let dshRebased = false;
         const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
-        if (!anthropicTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
+        if (!anthropicTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)
+            && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs))) {
             const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
             const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
-            if (dshGap && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs))) {
+            if (dshGap) {
                 const missing = dshGap.expected - dshGap.matched;
                 if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
                     // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
@@ -630,7 +632,7 @@ export async function prepareAnthropic(
         // (#2432/#2658): it is already recorded as "native-compaction" and
         // rebased — a second "unannounced-rewrite" entry beside it would present
         // the substrate destruction as "another compressor fighting you".
-        if (!dshRebased) {
+        if (!dshRebased && knownRefsBefore) {
             const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {
                 // #4131: cross-build id re-mint (#3642) — fold-reconcile found every
@@ -649,7 +651,10 @@ export async function prepareAnthropic(
                 markCompactionBoundary(session);
             }
         }
-        applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
+        const pendingBoundary = session.metadata.compactionBoundary;
+        if (pendingBoundary && typeof pendingBoundary === "object" && (pendingBoundary as Record<string, unknown>).pending) {
+            applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
+        }
         reapOrphansLogged(session, msgs, log, sessionId);
         // [#1271/#1343] plugin mode: acp_retrieve already acked via the tool API; snapshot
         // the queued full text onto THIS forward (stays in the queue until commit/drop, so an
@@ -925,15 +930,14 @@ export async function prepareAnthropic(
     // blinded to a system+tools-only floor. The image reserve is shared by
     // both calibers below (one tree walk instead of two).
     const imageReserve = imageReserveFor(session, "anthropic", rebuilt, opts, upstreamOrigin);
+    const overhead = countSystemAndToolsTokens(extractSystem(systemOut), toolsOut);
     session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
-        + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
-        + imageReserve;
+        + overhead + imageReserve;
     // #1933 F1: billed-caliber twin of the row above (chars/4 instead of
     // char-count upper bound) — settleUsageReport pairs it with this turn's
     // usage report to learn the per-route estimate-calibration factor k̂.
     session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
-        + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
-        + imageReserve;
+        + overhead + imageReserve;
     // #4805: id-membership evidence for the settle gate — the envelope ids
     // when the lane sends them (any rollout state), else the tool-call ids
     // resent in the history. Placed after the payload row above so the

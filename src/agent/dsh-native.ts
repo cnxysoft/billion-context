@@ -1272,6 +1272,9 @@ type GateAttribution =
 interface LlmDispatchScope {
     captureStart: number;
     capturedAt: number;
+    captureIdsMs?: number;
+    pfCaptureMs?: number;
+    firstAdvanceAt?: number;
     planStart?: number;
     planEnd?: number;
     gateSeen?: boolean;
@@ -1529,7 +1532,10 @@ function wrapScopedIterable<T>(iter: AsyncIterable<T>, scope: LlmDispatchScope):
             const it = runLlmDispatch(scope, () => iter[Symbol.asyncIterator]());
             const run = <R>(op: () => Promise<R>): Promise<R> => runLlmDispatch(scope, op);
             return {
-                next: () => run(() => it.next()),
+                next: () => run(() => {
+                    if (scope.firstAdvanceAt === undefined) scope.firstAdvanceAt = performance.now();
+                    return it.next();
+                }),
                 return: (value?: unknown) => run(() => it.return !== undefined ? it.return(value as never) : Promise.resolve({ done: true, value: value as T })),
                 throw: (reason?: unknown) => run(() => it.throw !== undefined ? it.throw(reason as never) : Promise.reject(reason)),
             };
@@ -1804,6 +1810,10 @@ const bodyParseMemo = new WeakMap<object, BodyParseRecord>();
 // intercept work. DSH's buildRequest/deriveMessages PRECEDE llm/stream.
 interface HostTiming {
     gateAt: number;
+    capturedAt?: number;
+    captureIdsMs?: number;
+    pfCaptureMs?: number;
+    firstAdvanceAt?: number;
     bytes?: number;
     msgs?: number;
     ids?: number;
@@ -1888,6 +1898,10 @@ function markHostGate(init: RequestInit | undefined, bytes: number | undefined):
     const gateAt = performance.now();
     const t: HostTiming = { gateAt, bytes, msgs, parse: 0, consumers: 0 };
     if (first) {
+        t.capturedAt = scope.capturedAt;
+        t.captureIdsMs = scope.captureIdsMs;
+        t.pfCaptureMs = scope.pfCaptureMs;
+        if (scope.firstAdvanceAt !== undefined && scope.firstAdvanceAt <= gateAt) t.firstAdvanceAt = scope.firstAdvanceAt;
         t.ids = scope.capturedAt - scope.captureStart;
         t.toGate = gateAt - scope.capturedAt;
         if (scope.planStart !== undefined && scope.planEnd !== undefined) {
@@ -1963,6 +1977,7 @@ function emitHostParseDiagnostic(init: RequestInit | undefined, start: number): 
         logHostEvent("info", "[dsh-client]",
             `bili-native-dsh: host-json-parse=${ms(t.parse)}ms consumers=${t.consumers} inbound=${t.bytes ?? "-"}B (#5792)` +
             ` host-front-ms ids=${ms(t.ids)} toGate=${ms(t.toGate)} gateWait=${span(t.gateAt, start)} beforeSend=${span(start, end)}` +
+            ` idScan=${ms(t.captureIdsMs)} pfCapture=${ms(t.pfCaptureMs)} toIter=${span(t.capturedAt, t.firstAdvanceAt)} iterToGate=${span(t.firstAdvanceAt, t.gateAt)}` +
             ` toPlan=${ms(t.toPlan)} plan=${ms(t.plan)} planToGate=${ms(t.planToGate)} handoff=${ms(t.handoff)}` +
             `${stages} mode=${t.mode ?? "-"} msgs=${t.msgs ?? "-"} outChars=${typeof init.body === "string" ? init.body.length : "-"}`);
         return;
@@ -2594,7 +2609,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 const captureStart = performance.now();
                 const messages = options?.messages;
                 const ids = captureHostIds(messages);
-                const scope: LlmDispatchScope = { sid, msgIdCandidates: ids?.candidates, messages, purpose, captureStart, capturedAt: 0 };
+                const captureIdsMs = performance.now() - captureStart;
+                const scope: LlmDispatchScope = { sid, msgIdCandidates: ids?.candidates, messages, purpose, captureStart, capturedAt: 0, captureIdsMs };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
@@ -2603,6 +2619,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // adapter — never ride a stale one.
                 pfChannel.pfCaptureIds(sid, ids?.slots);
                 scope.capturedAt = performance.now();
+                scope.pfCaptureMs = scope.capturedAt - captureStart - captureIdsMs;
                 // next() may start the adapter's fetch eagerly (inside this
                 // call), and lazy continuations resume on each advance —
                 // runLlmDispatch covers the former, wrapScopedIterable the

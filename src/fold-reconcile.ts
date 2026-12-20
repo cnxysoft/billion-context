@@ -876,7 +876,56 @@ function digestsFor(m: CoreMessage): DriftDigests {
     return entry;
 }
 
-function candidateWordEvidence<C extends { message: CoreMessage }>(candidates: readonly C[], reuseDigests: boolean) {
+// DSH can rebuild CoreMessage objects on every full resend. Memoize only
+// candidate evidence, checked against all of its inputs before use. Caps are
+// process-wide; a short or non-DSH plan never populates this larger memo.
+const CANDIDATE_DIGEST_MIN_COUNT = 8_192;
+const CANDIDATE_DIGEST_MEMO_MAX = 24_576;
+const CANDIDATE_DIGEST_TEXT_MAX = 12 * 1024 * 1024; // UTF-16 code units
+const candidateDigestMemo = new Map<string, DriftDigests & { lastUsed: number; units: number }>();
+let candidateDigestText = 0;
+let candidateDigestTurn = 0;
+let candidateDigestSaturated = false;
+
+function candidateDigestLookup(): (m: CoreMessage) => DriftDigests {
+    const turn = ++candidateDigestTurn;
+    if (candidateDigestSaturated && turn % 4 === 0) {
+        for (const [key, entry] of candidateDigestMemo) {
+            if (turn - entry.lastUsed < 4) continue;
+            candidateDigestText -= entry.units;
+            candidateDigestMemo.delete(key);
+        }
+        candidateDigestSaturated = false;
+    }
+    return (m) => {
+        const { id, role, contentType, toolName, toolCallId, text } = m;
+        if (typeof id !== "string" || (text?.length ?? 0) > MAX_MEMO_TEXT) return digestsFor(m);
+        const hit = candidateDigestMemo.get(id);
+        if (hit !== undefined && hit.role === role && hit.contentType === contentType
+            && hit.toolName === toolName && hit.toolCallId === toolCallId && hit.text === text) {
+            hit.lastUsed = turn;
+            return hit;
+        }
+        const units = id.length + (role?.length ?? 0) + (contentType?.length ?? 0)
+            + (toolName?.length ?? 0) + (toolCallId?.length ?? 0) + (text?.length ?? 0);
+        const entry = { id, role, contentType, toolName, toolCallId, text, lastUsed: turn, units };
+        const nextText = candidateDigestText + units - (hit?.units ?? 0);
+        // Keep frequently reused entries when a history exceeds the budget
+        // rather than evict on every miss and re-fill with the same history.
+        if (units <= MAX_MEMO_TEXT && (hit !== undefined || candidateDigestMemo.size < CANDIDATE_DIGEST_MEMO_MAX)
+            && nextText <= CANDIDATE_DIGEST_TEXT_MAX) {
+            candidateDigestMemo.set(id, entry);
+            candidateDigestText = nextText;
+        } else {
+            candidateDigestSaturated = true;
+        }
+        return entry;
+    };
+}
+
+function candidateWordEvidence<C extends { message: CoreMessage }>(
+    candidates: readonly C[], lookupDigests: ((message: CoreMessage) => DriftDigests) | undefined,
+) {
     const canon = new WeakMap<CoreMessage, string>();
     const bags = new WeakMap<CoreMessage, number>();
     const sketches = new WeakMap<CoreMessage, string>();
@@ -886,8 +935,8 @@ function candidateWordEvidence<C extends { message: CoreMessage }>(candidates: r
         return text;
     };
     const wordBag = (m: CoreMessage): number => {
-        if (reuseDigests && (m.text?.length ?? 0) <= MAX_MEMO_TEXT) {
-            return digestsFor(m).wh ??= wordBagDigest(canonicalOf(m));
+        if (lookupDigests !== undefined && (m.text?.length ?? 0) <= MAX_MEMO_TEXT) {
+            return lookupDigests(m).wh ??= wordBagDigest(canonicalOf(m));
         }
         let wh = bags.get(m);
         if (wh !== undefined) return wh;
@@ -1096,6 +1145,8 @@ export function planReconciliation(
     /** The session writer only consumes the retained canon window and only
      *  reports resyncs on claims. Direct callers and debug need the full plan. */
     sessionPlan?: "write-back" | "debug",
+    /** Exact per-candidate evidence reuse for large DSH full resends. */
+    memoizeCandidates = false,
 ): ReconciliationPlan {
     const plan: ReconciliationPlan = { claims: new Map(), byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, unmatched: [], idRewriteSuspects: 0, newOrder: [], nextCanon: undefined, resyncs: 0, byShape: 0, absentEverywhere: [], nearDupResidual: [] };
     // #2480: the positional copy is built on EVERY pass, so the first pass
@@ -1273,9 +1324,13 @@ export function planReconciliation(
     }
     const claimedCandidates = new Set<string>();
     const reuseDigests = sessionPlan === "write-back" && displaced.size > 0 && deferredHeadCanon > 0;
-    const evidence = candidateWordEvidence(candidates, reuseDigests);
-    const twinOf = (m: CoreMessage): string => reuseDigests
-        ? (digestsFor(m).twin ??= normalizedIdentityNoToolCallId(m)) : normalizedIdentityNoToolCallId(m);
+    let candidateLookup: ReturnType<typeof candidateDigestLookup> | undefined;
+    const lookupDigests = memoizeCandidates && candidates.length >= CANDIDATE_DIGEST_MIN_COUNT
+        ? (message: CoreMessage) => (candidateLookup ??= candidateDigestLookup())(message)
+        : reuseDigests ? digestsFor : undefined;
+    const evidence = candidateWordEvidence(candidates, lookupDigests);
+    const twinOf = (m: CoreMessage): string => lookupDigests
+        ? (lookupDigests(m).twin ??= normalizedIdentityNoToolCallId(m)) : normalizedIdentityNoToolCallId(m);
 
     // Missing covered ids inside the churn region, in previous-pass order.
     const missingMiddle: string[] = [];
@@ -1505,7 +1560,7 @@ export function planReconciliation(
         const normGroups = new Map<string, { ids: string[]; anchors: FoldAnchor[] }>();
         for (const cand of candidates) {
             if (claimedCandidates.has(cand.id)) continue;
-            const norm = reuseDigests ? (digestsFor(cand.message).norm ??= normalizedIdentity(cand.message))
+            const norm = lookupDigests ? (lookupDigests(cand.message).norm ??= normalizedIdentity(cand.message))
                 : normalizedIdentity(cand.message);
             const g = normGroups.get(norm);
             if (g === undefined) normGroups.set(norm, { ids: [cand.id], anchors: [] });
@@ -2375,11 +2430,15 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // Active coverage first (the anchor cap's survivor order, #2334), then the
     // retained view-deactivated lineage re-fed into the claim ladder (#4050);
     // see recoveryCandidateIds for what is excluded and why. activeCovered keeps
-    // the active-only caliber intact (a separate object, never mutated) so the
-    // #5715 surviving-majority test below can run on live substrate alone.
+    // the active-only caliber intact so the #5715 surviving-majority test
+    // can run on live substrate alone. Only copy it when adding recovery ids.
     const activeCovered = coveredIdsOf(blocks);
-    const covered = new Set(activeCovered);
-    for (const id of recoveryCandidateIds(blocks)) covered.add(id);
+    const recovery = recoveryCandidateIds(blocks);
+    let covered = activeCovered;
+    if (recovery.size > 0) {
+        covered = new Set(activeCovered);
+        for (const id of recovery) covered.add(id);
+    }
     if (covered.size === 0) {
         resetFoldDriftState(session);
         return { kind: "noop", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: 0 };
@@ -2566,7 +2625,8 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     if (diag) diag.path = "full";
     const planStart = diag ? performance.now() : 0;
     const debugPlan = process.env.FOLD_RECONCILE_DEBUG === "1";
-    const plan = planReconciliation(oldOrder, anchors, msgs, covered, positions, expectedKeys, byId, debugPlan ? "debug" : "write-back");
+    const memoizeCandidates = !debugPlan && session.metadata.pluginAgent === "dsh" && msgs.length > MAX_ORDER;
+    const plan = planReconciliation(oldOrder, anchors, msgs, covered, positions, expectedKeys, byId, debugPlan ? "debug" : "write-back", memoizeCandidates);
     if (diag) {
         diag.planMs = performance.now() - planStart;
         diag.skippedHeadCanon = plan.skippedHeadCanon ?? 0;
@@ -2609,8 +2669,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         if (checkedNegative === undefined) scopes.set(agentScope, checkedNegative = new Set());
         const needed: string[] = [];
         for (const id of plan.unmatched) {
-            if (expected[id] !== undefined || offloadPending[id] !== undefined) continue;
-            if (checkedNegative.has(id)) continue;
+            if (checkedNegative.has(id) || expected[id] !== undefined || offloadPending[id] !== undefined) continue;
             if (needed.length >= MAX_REBASE_LOOKUP_PER_PASS) {
                 rebaseLookupPending = "row-limit";
                 break;
@@ -2925,16 +2984,31 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         const w = continuityBaseline;
         const inboundSet = byId; // Same defined wire ids as plan.newOrder, including duplicates.
         const witnessSet = new Set(w);
-        const commonWitness = w.filter((id) => inboundSet.has(id));
-        const commonInbound = plan.newOrder.filter((id) => witnessSet.has(id));
-        const wireContinuity = commonWitness.length > 0
-            && w.slice(w.length - commonWitness.length).every((id) => inboundSet.has(id))
-            && plan.newOrder.slice(0, commonInbound.length).every((id) => witnessSet.has(id));
-        const commonPrefix = commonInbound;
-        const tailTruncated = commonPrefix.length > 0
-            && commonPrefix.length < w.length
-            && w.slice(0, commonPrefix.length).every((id) => inboundSet.has(id))
-            && plan.newOrder.slice(0, commonPrefix.length).every((id) => witnessSet.has(id));
+        // Count occurrences, not unique ids: a duplicate contributes to the
+        // same intersection lengths as the filtered arrays used to. The first
+        // and last misses tell whether the original ranges were all matches.
+        let commonWitness = 0;
+        let firstWitnessMiss = w.length;
+        let lastWitnessMiss = -1;
+        for (let i = 0; i < w.length; i++) {
+            if (!(i in w)) continue; // match filter/every's sparse-array semantics
+            if (inboundSet.has(w[i])) commonWitness++;
+            else {
+                if (firstWitnessMiss === w.length) firstWitnessMiss = i;
+                lastWitnessMiss = i;
+            }
+        }
+        let commonInbound = 0;
+        let firstInboundMiss = plan.newOrder.length;
+        for (let i = 0; i < plan.newOrder.length; i++) {
+            if (witnessSet.has(plan.newOrder[i])) commonInbound++;
+            else if (firstInboundMiss === plan.newOrder.length) firstInboundMiss = i;
+        }
+        const inboundPrefixMatches = firstInboundMiss >= commonInbound;
+        const wireContinuity = commonWitness > 0
+            && lastWitnessMiss < w.length - commonWitness && inboundPrefixMatches;
+        const tailTruncated = commonInbound > 0 && commonInbound < w.length
+            && firstWitnessMiss >= commonInbound && inboundPrefixMatches;
         continuityResult = { wireContinuity, tailTruncated };
         return continuityResult;
     };
@@ -2962,34 +3036,28 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // escalation.
     // #5142: expected-rebase ids (host-retired carriers / offload rewrites)
     // get their own accounting line below — they never count toward
-    // destruction thresholds or residual classification.
-    const realUnmatched = plan.unmatched.filter((id) => expected[id] === undefined);
+    // destruction thresholds or residual classification. Reasoning-only loss
+    // is sanctioned. Count only known non-reasoning classes toward destruction:
+    // legacy anchors without c are still unmatched but carry no class evidence.
+    const realUnmatched: string[] = [];
+    const classCarryingResidual: string[] = [];
+    let allResidualReasoning = true;
+    for (const id of plan.unmatched) {
+        if (expected[id] !== undefined) continue;
+        realUnmatched.push(id);
+        const cls = anchors[id]?.c;
+        if (cls !== "reasoning") {
+            allResidualReasoning = false;
+            if (cls !== undefined) classCarryingResidual.push(id);
+        }
+    }
     // #5142: every report below states POST-ACCOUNTING numbers — expected
     // rebases never "re-enter the wire", so counting them as unmatched would
     // contradict the clean-pass return (which reports unmatched: 0 for the
     // same logical state) and re-misdirect debugging toward data loss.
     const accountedHere = plan.unmatched.length - realUnmatched.length;
     const expectedNote = accountedHere > 0 ? `; ${accountedHere} more covered id(s) accounted as expected host behavior (#5142)` : "";
-    const reasoningOnlyDrop = plan.claims.size === 0 && realUnmatched.length > 0
-        && realUnmatched.every((id) => anchors[id]?.c === "reasoning");
-    // Dead reasoning ids after a sanctioned drop are permanent residents of
-    // the unmatched set; they must not count toward the destroy threshold
-    // either — otherwise "model switch + one honest user edit" (10 dead
-    // reasoning ids + 1 dead user id) would cry destruction three passes
-    // later while the fold is healthy.
-    // #2903: also exclude LEGACY anchors — persisted by ≤0.1.191 builds before
-    // FoldAnchor.c existed (no content-type class). Their keys sit outside the
-    // current id space, so they read as missing every pass and can never be
-    // backfilled once off the wire (the #2732 backfill needs live bytes). The
-    // old `!== "reasoning"` classified that permanent bili self-debt as
-    // non-reasoning and latched foldDriftEscalated on healthy long sessions
-    // after 3 passes. Only a KNOWN non-reasoning class counts: a genuine
-    // client-side rewrite/deletion still carries a concrete `c`, so real loss
-    // still escalates — pure-legacy debt alone never does.
-    const classCarryingResidual = realUnmatched.filter((id) => {
-        const cls = anchors[id]?.c;
-        return cls !== undefined && cls !== "reasoning";
-    });
+    const reasoningOnlyDrop = plan.claims.size === 0 && realUnmatched.length > 0 && allResidualReasoning;
     const nonReasoningUnmatched = classCarryingResidual.length;
     // #3641 verdict classifier — the census evidence names the phenomenon
     // before any streak accrues:
