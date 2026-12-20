@@ -50,7 +50,7 @@ export const MESSAGES_INC_ALL_HOP_HEADERS: readonly string[] = [
 ];
 
 const DEFAULT_MIN_SEED_MESSAGES = 16;
-const MAX_NON_FROZEN_PREFIX_MSGS = 256;
+const MAX_NON_FROZEN_PREFIX_MSGS = 8_192;
 const PENDING_DELTA_TTL_MS = 15_000;
 const COLD_SEED_TTL_MS = 15_000;
 const INFLIGHT_TTL_MS = 60_000;
@@ -116,7 +116,12 @@ export interface MessagesBeforeStringifyContext {
 
 interface FrozenMessageRef {
     role: string;
-    content: unknown;
+    /** Present when `m.content` itself is a string or deeply frozen array/object. */
+    content?: unknown;
+    /** Present for merged wire messages (e.g. parallel tool_results in dsh-llm-deepseek)
+     *  whose outer `content` array is newly allocated each turn (`[...a, ...b]`),
+     *  while EVERY element block inside is a deeply frozen cached object ref. */
+    blocks?: readonly unknown[];
 }
 
 interface AckedMessagesState {
@@ -125,10 +130,10 @@ interface AckedMessagesState {
     baseCount: number;
     baseHash: string;
     prefixByteLen: number;
-    /** Frozen-ref pointers for fast O(1) verification (null at indices tracked in nonFrozenJson). */
+    /** Frozen-ref pointers (whole-content or element-wise blocks) for O(1) verification (null at indices tracked in nonFrozenHashes). */
     frozenRefs: Array<FrozenMessageRef | null>;
-    /** Exact serialized JSON for the small handful (<= 256) of non-frozen prefix messages. */
-    nonFrozenJson: Map<number, string>;
+    /** SHA-256(JSON.stringify(msg)) hashes for genuinely non-deep-frozen prefix messages (images / system-updates / degraded replay). */
+    nonFrozenHashes: Map<number, string>;
     /** Non-system host message count consumed by wire messages [0..baseCount-1], or -1 if unalignable. */
     baseHostCount: number;
     /** Whether the cached server prefix was pinned with client biliMsgIds. */
@@ -141,7 +146,7 @@ interface ColdSeedSnapshot {
     urlKey: string;
     count: number;
     frozenRefs: Array<FrozenMessageRef | null>;
-    nonFrozenJson: Map<number, string>;
+    nonFrozenHashes: Map<number, string>;
     baseHostCount: number;
     at: number;
 }
@@ -158,7 +163,7 @@ interface PendingMessagesDelta {
     /** SHA-256 of the exact serialized sliced request body returned by beforeStringify. */
     slicedBodyHash: string;
     tailFrozenRefs: Array<FrozenMessageRef | null>;
-    tailNonFrozenJson: Map<number, string>;
+    tailNonFrozenHashes: Map<number, string>;
     baseHostCount: number;
     tailHostCount: number;
     prefixPinned: boolean;
@@ -179,7 +184,7 @@ interface PendingMessagesTurn {
         baseCount: number;
         baseHash: string;
         tailFrozenRefs: Array<FrozenMessageRef | null>;
-        tailNonFrozenJson: Map<number, string>;
+        tailNonFrozenHashes: Map<number, string>;
         tailHostCount: number;
     };
     prefixPinned: boolean;
@@ -262,20 +267,34 @@ function hostCandidatesForWireMessage(m: unknown): number {
     return -1;
 }
 
+function isPlainArrayOfDeepFrozenBlocks(val: unknown): val is unknown[] {
+    if (!Array.isArray(val) || val.length === 0) return false;
+    // Reject arrays with custom non-index properties or getters/toJSON.
+    if (Object.getOwnPropertyNames(val).length !== val.length + 1) return false;
+    for (let i = 0; i < val.length; i++) {
+        const d = Object.getOwnPropertyDescriptor(val, i);
+        if (d === undefined || d.get !== undefined || d.set !== undefined || !("value" in d)) return false;
+        if (!isDeepFrozenPlain(d.value)) return false;
+    }
+    return true;
+}
+
 /** Snapshot a slice of wire messages `[start .. end)` into frozen-ref pointers
- *  plus exact serialized JSON for any non-frozen entries. Returns `undefined`
+ *  (whole-content or element-wise frozen block arrays for merged messages)
+ *  plus SHA-256 hashes for any genuinely non-frozen entries. Returns `undefined`
  *  if non-frozen count exceeds `maxNonFrozen` (caller degrades to full resend). */
 function snapshotMessagesSlice(
     messages: readonly unknown[],
     start: number,
     end: number,
     maxNonFrozen: number,
-): { frozenRefs: Array<FrozenMessageRef | null>; nonFrozenJson: Map<number, string>; hostCount: number } | undefined {
+): { frozenRefs: Array<FrozenMessageRef | null>; nonFrozenHashes: Map<number, string>; hostCount: number; mergedCount: number } | undefined {
     const count = end - start;
     const frozenRefs = new Array<FrozenMessageRef | null>(count);
-    const nonFrozenJson = new Map<number, string>();
+    const nonFrozenHashes = new Map<number, string>();
     let hostCount = 0;
     let alignable = true;
+    let mergedCount = 0;
     for (let idx = 0; idx < count; idx++) {
         const i = start + idx;
         const m = messages[i];
@@ -286,43 +305,58 @@ function snapshotMessagesSlice(
         }
         if (isPlainTwoKeyMessage(m) && (typeof m.content === "string" || (typeof m.content === "object" && m.content !== null && isDeepFrozenPlain(m.content)))) {
             // Deeply frozen plain content array/object OR immutable primitive string.
-            // Require message object itself to be plain 2-key `{ role, content }`;
-            // strings are value-equal in JS (`===`).
             frozenRefs[idx] = { role: m.role, content: m.content };
+        } else if (isPlainTwoKeyMessage(m) && isPlainArrayOfDeepFrozenBlocks(m.content)) {
+            // Merged wire message (e.g. consecutive parallel tool_results): outer
+            // array is newly allocated each turn, but every element block is a
+            // deeply frozen cached reference.
+            frozenRefs[idx] = { role: m.role, blocks: m.content.slice() };
+            mergedCount++;
         } else {
-            if (nonFrozenJson.size >= maxNonFrozen) return undefined;
+            if (nonFrozenHashes.size >= maxNonFrozen) return undefined;
             try {
-                nonFrozenJson.set(i, JSON.stringify(m));
+                nonFrozenHashes.set(i, sha256Hex(JSON.stringify(m)));
             } catch {
                 return undefined;
             }
             frozenRefs[idx] = null;
         }
     }
-    return { frozenRefs, nonFrozenJson, hostCount: alignable ? hostCount : -1 };
+    return { frozenRefs, nonFrozenHashes, hostCount: alignable ? hostCount : -1, mergedCount };
 }
 
 /** Verify exact prefix equality of `messages[0 .. acked.baseCount - 1]` against
  *  the acked snapshot. Zero head/tail guessing: checks EVERY element in O(N)
- *  (~0.4 ms for 55k frozen-ref messages) plus exact JSON equality for any
- *  non-frozen prefix elements (images / merged turns). */
+ *  (~0.5 ms for 55k frozen-ref / merged-block messages) plus exact SHA-256
+ *  equality for any genuinely non-frozen prefix elements (images / system updates). */
 function verifyPrefixExact(messages: readonly unknown[], acked: AckedMessagesState): boolean {
     const n = acked.baseCount;
     if (messages.length < n) return false;
     const refs = acked.frozenRefs;
-    const nonFrozen = acked.nonFrozenJson;
+    const nonFrozen = acked.nonFrozenHashes;
     for (let i = 0; i < n; i++) {
         const cur = messages[i];
         const ref = refs[i];
         if (ref !== null && ref !== undefined) {
             if (!isPlainTwoKeyMessage(cur)) return false;
-            if (cur.role !== ref.role || cur.content !== ref.content) return false;
-            if (typeof cur.content === "object" && cur.content !== null && !deepFrozenVerified.has(cur.content)) return false;
+            if (cur.role !== ref.role) return false;
+            if (ref.blocks !== undefined) {
+                if (!Array.isArray(cur.content) || cur.content.length !== ref.blocks.length) return false;
+                if (Object.getOwnPropertyNames(cur.content).length !== cur.content.length + 1) return false;
+                for (let j = 0; j < ref.blocks.length; j++) {
+                    const b = cur.content[j];
+                    if (b !== ref.blocks[j]) return false;
+                    if (typeof b === "object" && b !== null && !deepFrozenVerified.has(b)) return false;
+                }
+            } else {
+                if (cur.content !== ref.content) return false;
+                if (typeof cur.content === "object" && cur.content !== null && !deepFrozenVerified.has(cur.content)) return false;
+            }
         } else {
-            const expectedJson = nonFrozen.get(i);
-            if (expectedJson === undefined) return false;
+            const expectedHash = nonFrozen.get(i);
+            if (expectedHash === undefined) return false;
             try {
-                if (JSON.stringify(cur) !== expectedJson) return false;
+                if (sha256Hex(JSON.stringify(cur)) !== expectedHash) return false;
             } catch {
                 return false;
             }
@@ -369,6 +403,8 @@ export class MessagesIncrementalClient {
     private readonly pendingTurns = new Map<string, PendingMessagesTurn>();
     private readonly inFlightBySid = new Map<string, { turnId: string; at: number }>();
     private sweepTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Last plan outcome diagnostic token for host-front-ms logging (never contains user text). */
+    lastPlanDiag = "";
 
     private syncPendingDeltaRegistry(): void {
         if (this.pendingDeltas.size > 0) clientsWithPendingMessagesDelta.add(this);
@@ -457,10 +493,17 @@ export class MessagesIncrementalClient {
         }
     }
 
-    private saveColdSeed(sid: string, urlKey: string, messages: readonly unknown[]): void {
-        if (messages.length < messagesMinSeedCount()) return;
+    private saveColdSeed(sid: string, urlKey: string, messages: readonly unknown[], reason: string): void {
+        if (messages.length < messagesMinSeedCount()) {
+            this.lastPlanDiag = `${reason}:too-short(${messages.length})`;
+            return;
+        }
         const snap = snapshotMessagesSlice(messages, 0, messages.length, MAX_NON_FROZEN_PREFIX_MSGS);
-        if (snap === undefined) return;
+        if (snap === undefined) {
+            this.lastPlanDiag = `${reason}:seed-cap(${messages.length},cap=${MAX_NON_FROZEN_PREFIX_MSGS})`;
+            return;
+        }
+        this.lastPlanDiag = `${reason}:seed-ok(n=${messages.length},m=${snap.mergedCount},nf=${snap.nonFrozenHashes.size})`;
         const key = `${sid}\0${urlKey}`;
         this.pendingColdSeeds.delete(key);
         this.pendingColdSeeds.set(key, {
@@ -468,7 +511,7 @@ export class MessagesIncrementalClient {
             urlKey,
             count: messages.length,
             frozenRefs: snap.frozenRefs,
-            nonFrozenJson: snap.nonFrozenJson,
+            nonFrozenHashes: snap.nonFrozenHashes,
             baseHostCount: snap.hostCount,
             at: Date.now(),
         });
@@ -503,6 +546,7 @@ export class MessagesIncrementalClient {
         const inFlight = this.inFlightBySid.get(sid);
         if (inFlight !== undefined) {
             if (now - inFlight.at < INFLIGHT_TTL_MS) {
+                this.lastPlanDiag = "in-flight";
                 return undefined;
             }
             this.inFlightBySid.delete(sid);
@@ -514,25 +558,27 @@ export class MessagesIncrementalClient {
             now - acked.at >= ackTtlMs ||
             messages.length < acked.baseCount
         ) {
+            const missWhy = acked === undefined ? "cold" : acked.urlKey !== urlKey ? "url-chg" : now - acked.at >= ackTtlMs ? "ttl" : "shrunk";
             if (acked !== undefined && (acked.urlKey !== urlKey || now - acked.at >= ackTtlMs)) {
                 this.ackedBySid.delete(sid);
             }
-            this.saveColdSeed(sid, urlKey, messages);
+            this.saveColdSeed(sid, urlKey, messages, missWhy);
             return undefined;
         }
 
         if (!verifyPrefixExact(messages, acked)) {
             // Mid-prefix mutation or compaction detected — invalidate stale baseline and cold-seed fresh.
             this.ackedBySid.delete(sid);
-            this.saveColdSeed(sid, urlKey, messages);
+            this.saveColdSeed(sid, urlKey, messages, "prefix-diff");
             return undefined;
         }
 
         const tailMessages = messages.slice(acked.baseCount);
-        const remainingNonFrozenBudget = MAX_NON_FROZEN_PREFIX_MSGS - acked.nonFrozenJson.size;
+        const remainingNonFrozenBudget = MAX_NON_FROZEN_PREFIX_MSGS - acked.nonFrozenHashes.size;
         const tailSnap = snapshotMessagesSlice(messages, acked.baseCount, messages.length, Math.max(0, remainingNonFrozenBudget));
         if (tailSnap === undefined) {
             this.ackedBySid.delete(sid);
+            this.lastPlanDiag = "tail-cap";
             return undefined;
         }
 
@@ -548,6 +594,7 @@ export class MessagesIncrementalClient {
         const slicedBodyHash = sha256Hex(slicedBodyJson);
         const nextChainHash = sha256Hex(`${acked.baseHash}:${tailJson}`);
         const slotId = randomUUID();
+        this.lastPlanDiag = `delta-ok(base=${acked.baseCount},tail=${tailMessages.length})`;
 
         this.pendingDeltas.set(slotId, {
             slotId,
@@ -560,7 +607,7 @@ export class MessagesIncrementalClient {
             tailMessages,
             slicedBodyHash,
             tailFrozenRefs: tailSnap.frozenRefs,
-            tailNonFrozenJson: tailSnap.nonFrozenJson,
+            tailNonFrozenHashes: tailSnap.nonFrozenHashes,
             baseHostCount: acked.baseHostCount,
             tailHostCount: tailSnap.hostCount,
             prefixPinned: acked.prefixPinned,
@@ -665,7 +712,7 @@ export class MessagesIncrementalClient {
                 baseCount: delta.baseCount,
                 baseHash: delta.baseHash,
                 tailFrozenRefs: delta.tailFrozenRefs,
-                tailNonFrozenJson: delta.tailNonFrozenJson,
+                tailNonFrozenHashes: delta.tailNonFrozenHashes,
                 tailHostCount: delta.tailHostCount,
             },
             prefixPinned: delta.prefixPinned,
@@ -770,7 +817,7 @@ export class MessagesIncrementalClient {
                         urlKey,
                         count: origParams.messages.length,
                         frozenRefs: snap.frozenRefs,
-                        nonFrozenJson: snap.nonFrozenJson,
+                        nonFrozenHashes: snap.nonFrozenHashes,
                         baseHostCount: snap.hostCount,
                         at: now,
                     },
@@ -848,7 +895,7 @@ export class MessagesIncrementalClient {
                 baseHash: ackHash,
                 prefixByteLen: Number.isSafeInteger(ackBytes) && ackBytes > 0 ? ackBytes : 0,
                 frozenRefs: pending.seedSnapshot.frozenRefs,
-                nonFrozenJson: pending.seedSnapshot.nonFrozenJson,
+                nonFrozenHashes: pending.seedSnapshot.nonFrozenHashes,
                 baseHostCount: pending.seedSnapshot.baseHostCount,
                 prefixPinned: pending.prefixPinned,
                 at: now,
@@ -863,7 +910,7 @@ export class MessagesIncrementalClient {
                 (pending.expectedChainHash === undefined || ackHash === pending.expectedChainHash)
             ) {
                 for (const r of pending.deltaAppend.tailFrozenRefs) cur.frozenRefs.push(r);
-                for (const [idx, json] of pending.deltaAppend.tailNonFrozenJson) cur.nonFrozenJson.set(idx, json);
+                for (const [idx, hash] of pending.deltaAppend.tailNonFrozenHashes) cur.nonFrozenHashes.set(idx, hash);
                 cur.baseCount = ackCount;
                 cur.baseHash = ackHash;
                 cur.baseHostCount =

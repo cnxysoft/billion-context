@@ -3808,11 +3808,19 @@ async function handleRequest(
                     // pre-prepare responsesToCore pass here.
                     const deferResponsesImageIndex = protocol === "responses" && !responsesCompact;
                     const imagePass: AnthropicImagePass | undefined = protocol === "anthropic" && bodyMayCarryImages && pluginMode && pluginAgent === "dsh" ? {} : undefined;
-                    const reuseIncomingImageIndex = deferResponsesImageIndex
+                    const reuseIncomingImageIndex = (
+                        deferResponsesImageIndex
                         && responsesFastpathHit !== undefined
                         && responsesFastpathHit.entry.sessionId === session.id
                         && session.incomingImageIndex !== undefined
-                        && session.incomingImageIndex.size > 0;
+                        && session.incomingImageIndex.size > 0
+                    ) || (
+                        protocol === "anthropic"
+                        && anthropicFastpathHit !== undefined
+                        && anthropicFastpathHit.entry.sessionId === session.id
+                        && session.incomingImageIndex !== undefined
+                        && !bodyMightCarryImages(anthropicFastpathHit.tailMessagesJson, "anthropic")
+                    );
                     if (protocol && !countTokens) {
                         if (!reuseIncomingImageIndex) {
                             session.incomingImageIndex = bodyMayCarryImages && !deferResponsesImageIndex

@@ -2425,7 +2425,7 @@ function emitHostParseDiagnostic(init: RequestInit | undefined, start: number): 
             ` idScan=${ms(t.captureIdsMs)} pfCapture=${ms(t.pfCaptureMs)} toIter=${span(t.capturedAt, t.firstAdvanceAt)} iterToGate=${span(t.firstAdvanceAt, t.gateAt)}` +
             ` iterToFetch=${iterToFetch} fetchToSize=${span(t.fetchEnterAt, t.sizeStartAt)} byteSize=${span(t.sizeStartAt, t.sizeEndAt)} sizeToGate=${span(t.sizeEndAt, t.gateAt)} branch=${t.branch ?? "-"}` +
             ` toPlan=${ms(t.toPlan)} plan=${ms(t.plan)} planToGate=${ms(t.planToGate)} handoff=${ms(t.handoff)}` +
-            `${stages} mode=${t.mode ?? "-"} msgs=${t.msgs ?? "-"} outChars=${typeof init.body === "string" ? init.body.length : "-"}`);
+            `${stages} mode=${t.mode ?? "-"} msgs=${t.msgs ?? "-"} outChars=${typeof init.body === "string" ? init.body.length : "-"} msgInc=${messagesInc.lastPlanDiag || "-"}`);
         return;
     }
     const rec = bodyParseMemo.get(init);

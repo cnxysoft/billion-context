@@ -912,3 +912,60 @@ test("Messages Phase 2 server invariants: preflight re-prepare on delta hit, pro
     assert.ok(rawTok > 1500 && rawTok < 3500, `rawInputTokens (${rawTok}) must NOT inflate by repeating system prompt across 5 delta turns`);
     assert.equal(liveSess.transient?.requestMembership?.member, true, "pinned delta turn must stay member=true (not foreign)");
 });
+
+test("MessagesIncrementalClient: merged parallel-tool-result messages (unfrozen outer array, frozen blocks) & >256 non-frozen hashed messages", (t) => {
+    const savedMin = process.env.BILI_MESSAGES_INC_MIN_MSGS;
+    process.env.BILI_MESSAGES_INC_MIN_MSGS = "4";
+    t.after(() => {
+        if (savedMin === undefined) delete process.env.BILI_MESSAGES_INC_MIN_MSGS;
+        else process.env.BILI_MESSAGES_INC_MIN_MSGS = savedMin;
+    });
+
+    const client = new MessagesIncrementalClient();
+    t.after(() => client.resetAll());
+    const url = "https://api.deepseek.com/anthropic/v1/messages";
+
+    // Build 300 genuinely non-frozen image/system messages (> old 256 cap!) + 50 merged messages
+    // whose outer content arrays are freshly allocated (unfrozen) each turn while inner blocks are deep-frozen.
+    const blockA = Object.freeze({ type: "tool_result", tool_use_id: "c1", content: Object.freeze([Object.freeze({ type: "text", text: "r1" })]) });
+    const blockB = Object.freeze({ type: "tool_result", tool_use_id: "c2", content: Object.freeze([Object.freeze({ type: "text", text: "r2" })]) });
+    const blockC = Object.freeze({ type: "tool_result", tool_use_id: "c3", content: Object.freeze([Object.freeze({ type: "text", text: "r3" })]) });
+    const makeMerged = () => ({ role: "user", content: [blockA, blockB] });
+    const makeNonFrozen = (i: number) => ({ role: "user", content: [{ type: "text", text: `nf-${i}` }] });
+
+    const seedMsgs = [
+        ...Array.from({ length: 50 }, () => makeMerged()),
+        ...Array.from({ length: 300 }, (_, i) => makeNonFrozen(i)),
+    ];
+    const p1 = Object.freeze({ model: "deepseek-reasoner", system: "sys", messages: seedMsgs });
+    assert.equal(client.planBeforeStringify({ sid: "s-merge", urlKey: url, params: p1 }), undefined);
+    assert.match(client.lastPlanDiag, /seed-ok\(n=350,m=50,nf=300\)/);
+    const t1 = client.applyColdSeedBeforeSend({ sid: "s-merge", url, init: { method: "POST", body: "{}" }, prefixPinned: false })!;
+    client.noteResponse(t1, 200, new Headers({ [MESSAGES_INC_ACK_COUNT_HEADER]: "350", [MESSAGES_INC_ACK_HASH_HEADER]: "h-merge-1" }));
+
+    // Turn 2: brand-new unfrozen outer arrays for all 50 merged messages + cloned non-frozen messages + 1 new tail!
+    const turn2Msgs: unknown[] = [
+        ...Array.from({ length: 50 }, () => makeMerged()),
+        ...Array.from({ length: 300 }, (_, i) => makeNonFrozen(i)),
+        makeFrozenMsg("assistant", "new-tail"),
+    ];
+    const p2 = Object.freeze({ model: "deepseek-reasoner", system: "sys", messages: turn2Msgs });
+    const sliced2 = client.planBeforeStringify({ sid: "s-merge", urlKey: url, params: p2 });
+    assert.ok(sliced2, "merged frozen-block messages + 300 hashed non-frozen messages MUST hit delta");
+    assert.equal((sliced2.messages as unknown[]).length, 1);
+
+    // Clear pending delta before mutation checks
+    client.discardPendingDeltaByBody(url, JSON.stringify(sliced2));
+
+    // Mutation A: swap blockB -> blockC inside merged message #25 -> MUST detect and return undefined!
+    const mutMerged = turn2Msgs.slice();
+    mutMerged[25] = { role: "user", content: [blockA, blockC] };
+    assert.equal(client.planBeforeStringify({ sid: "s-merge", urlKey: url, params: Object.freeze({ model: "deepseek-reasoner", system: "sys", messages: mutMerged }) }), undefined, "block change inside merged message MUST invalidate prefix");
+
+    // Re-seed and test Mutation B: 1-byte mutation inside non-frozen message #299 -> MUST detect!
+    const t2 = client.applyColdSeedBeforeSend({ sid: "s-merge", url, init: { method: "POST", body: "{}" }, prefixPinned: false })!;
+    client.noteResponse(t2, 200, new Headers({ [MESSAGES_INC_ACK_COUNT_HEADER]: "351", [MESSAGES_INC_ACK_HASH_HEADER]: "h-merge-2" }));
+    const mutNf = mutMerged.slice();
+    mutNf[349] = { role: "user", content: [{ type: "text", text: "nf-299-mutated" }] };
+    assert.equal(client.planBeforeStringify({ sid: "s-merge", urlKey: url, params: Object.freeze({ model: "deepseek-reasoner", system: "sys", messages: mutNf }) }), undefined, "1-byte mutation in non-frozen hashed message MUST invalidate prefix");
+});
