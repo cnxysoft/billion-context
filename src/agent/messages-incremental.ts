@@ -329,40 +329,42 @@ function snapshotMessagesSlice(
  *  the acked snapshot. Zero head/tail guessing: checks EVERY element in O(N)
  *  (~0.5 ms for 55k frozen-ref / merged-block messages) plus exact SHA-256
  *  equality for any genuinely non-frozen prefix elements (images / system updates). */
-function verifyPrefixExact(messages: readonly unknown[], acked: AckedMessagesState): boolean {
+function verifyPrefixExact(messages: readonly unknown[], acked: AckedMessagesState): { index: number; kind: string } | null {
     const n = acked.baseCount;
-    if (messages.length < n) return false;
+    if (messages.length < n) return { index: messages.length, kind: "len" };
     const refs = acked.frozenRefs;
     const nonFrozen = acked.nonFrozenHashes;
     for (let i = 0; i < n; i++) {
         const cur = messages[i];
         const ref = refs[i];
         if (ref !== null && ref !== undefined) {
-            if (!isPlainTwoKeyMessage(cur)) return false;
-            if (cur.role !== ref.role) return false;
+            if (!isPlainTwoKeyMessage(cur)) return { index: i, kind: "nonplain" };
+            if (cur.role !== ref.role) return { index: i, kind: `role(${ref.role}->${cur.role})` };
             if (ref.blocks !== undefined) {
-                if (!Array.isArray(cur.content) || cur.content.length !== ref.blocks.length) return false;
-                if (Object.getOwnPropertyNames(cur.content).length !== cur.content.length + 1) return false;
+                if (!Array.isArray(cur.content) || cur.content.length !== ref.blocks.length) {
+                    return { index: i, kind: `blen(${ref.blocks.length}->${Array.isArray(cur.content) ? cur.content.length : typeof cur.content})` };
+                }
+                if (Object.getOwnPropertyNames(cur.content).length !== cur.content.length + 1) return { index: i, kind: "bprops" };
                 for (let j = 0; j < ref.blocks.length; j++) {
                     const b = cur.content[j];
-                    if (b !== ref.blocks[j]) return false;
-                    if (typeof b === "object" && b !== null && !deepFrozenVerified.has(b)) return false;
+                    if (b !== ref.blocks[j]) return { index: i, kind: `bref(${j}/${ref.blocks.length})` };
+                    if (typeof b === "object" && b !== null && !deepFrozenVerified.has(b)) return { index: i, kind: `bfrz(${j})` };
                 }
             } else {
-                if (cur.content !== ref.content) return false;
-                if (typeof cur.content === "object" && cur.content !== null && !deepFrozenVerified.has(cur.content)) return false;
+                if (cur.content !== ref.content) return { index: i, kind: "ref" };
+                if (typeof cur.content === "object" && cur.content !== null && !deepFrozenVerified.has(cur.content)) return { index: i, kind: "frz" };
             }
         } else {
             const expectedHash = nonFrozen.get(i);
-            if (expectedHash === undefined) return false;
+            if (expectedHash === undefined) return { index: i, kind: "nf-miss" };
             try {
-                if (sha256Hex(JSON.stringify(cur)) !== expectedHash) return false;
+                if (sha256Hex(JSON.stringify(cur)) !== expectedHash) return { index: i, kind: "nf-hash" };
             } catch {
-                return false;
+                return { index: i, kind: "nf-err" };
             }
         }
     }
-    return true;
+    return null;
 }
 
 // Process-wide registry of MessagesIncrementalClient instances that currently
@@ -566,10 +568,11 @@ export class MessagesIncrementalClient {
             return undefined;
         }
 
-        if (!verifyPrefixExact(messages, acked)) {
+        const prefixDiff = verifyPrefixExact(messages, acked);
+        if (prefixDiff !== null) {
             // Mid-prefix mutation or compaction detected — invalidate stale baseline and cold-seed fresh.
             this.ackedBySid.delete(sid);
-            this.saveColdSeed(sid, urlKey, messages, "prefix-diff");
+            this.saveColdSeed(sid, urlKey, messages, `prefix-diff@${prefixDiff.index}/${acked.baseCount}(${prefixDiff.kind})`);
             return undefined;
         }
 
